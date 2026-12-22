@@ -21,6 +21,7 @@ type testHarness struct {
 	agentBaseURL string
 	adminBaseURL string
 	adminToken   string
+	sapperSerial string
 	starfortHTTP *http.Client
 	sapperHTTP   *http.Client
 	adminHTTP    *http.Client
@@ -131,6 +132,7 @@ func startTestControlPlane(t *testing.T) (*testHarness, *crypto.InternalCA, []by
 		agentBaseURL: "https://" + agentLn.Addr().String(),
 		adminBaseURL: "http://" + adminLn.Addr().String(),
 		adminToken:   adminToken,
+		sapperSerial: crypto.CertificateSerialHex(sapperIssued.Certificate),
 		starfortHTTP: newClient(starfortClientTLS),
 		sapperHTTP:   newClient(sapperClientTLS),
 		adminHTTP:    &http.Client{Timeout: 5 * time.Second},
@@ -487,5 +489,87 @@ func TestEndToEndControlPlaneWorkflow(t *testing.T) {
 	status, _ = doJSONRequest(t, h.adminHTTP, http.MethodPost, h.adminBaseURL+"/api/v1/admin/tasks", h.adminToken, tampered)
 	if status != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 on tampered pre-signed task submission, got %d", status)
+	}
+
+	// 10. Audit Regression Checks (High #1, High #2, Medium #8):
+	// (a) Server refuses to construct without a strong mandatory AdminToken.
+	stEmpty, _ := store.Open(":memory:")
+	defer stEmpty.Close()
+	if _, err := New(Config{Store: stEmpty, AdminToken: ""}); err == nil {
+		t.Fatalf("expected ErrMissingAdminToken when AdminToken is empty")
+	}
+
+	// (b) DNS rebinding Host header rejected with HTTP 403 Forbidden.
+	rebindReq, _ := http.NewRequest(http.MethodGet, h.adminBaseURL+"/api/v1/admin/inventories", nil)
+	rebindReq.Host = "evil-dns-rebind.attacker.example"
+	rebindReq.Header.Set("Authorization", "Bearer "+h.adminToken)
+	rebindResp, err := h.adminHTTP.Do(rebindReq)
+	if err != nil {
+		t.Fatalf("rebind request failed: %v", err)
+	}
+	_ = rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 on DNS-rebinding Host header, got %d", rebindResp.StatusCode)
+	}
+
+	// (c) Cross-origin Origin header and non-JSON Content-Type CSRF rejected.
+	csrfOriginReq, _ := http.NewRequest(http.MethodPost, h.adminBaseURL+"/api/v1/admin/policies", bytes.NewReader([]byte(`{}`)))
+	csrfOriginReq.Header.Set("Authorization", "Bearer "+h.adminToken)
+	csrfOriginReq.Header.Set("Content-Type", "application/json")
+	csrfOriginReq.Header.Set("Origin", "https://malicious.site.example")
+	csrfOriginResp, err := h.adminHTTP.Do(csrfOriginReq)
+	if err != nil {
+		t.Fatalf("csrf origin request failed: %v", err)
+	}
+	_ = csrfOriginResp.Body.Close()
+	if csrfOriginResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 on cross-origin Origin header, got %d", csrfOriginResp.StatusCode)
+	}
+
+	csrfFormReq, _ := http.NewRequest(http.MethodPost, h.adminBaseURL+"/api/v1/admin/policies", bytes.NewReader([]byte(`agent_id=x`)))
+	csrfFormReq.Header.Set("Authorization", "Bearer "+h.adminToken)
+	csrfFormReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfFormResp, err := h.adminHTTP.Do(csrfFormReq)
+	if err != nil {
+		t.Fatalf("csrf form request failed: %v", err)
+	}
+	_ = csrfFormResp.Body.Close()
+	if csrfFormResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected HTTP 415 on non-JSON Content-Type, got %d", csrfFormResp.StatusCode)
+	}
+
+	// (d) Compromised sapper cannot submit invented job_id (404) or overwrite completed report (409).
+	status, _ = doJSONRequest(t, h.sapperHTTP, http.MethodPost, h.agentBaseURL+"/api/v1/sapper/reports", "", protocol.PerimeterAuditReport{
+		JobID:       "job-invented-by-rogue-sapper",
+		AgentID:     "sapper-01",
+		TargetHost:  "app.vauban.example.com",
+		AuditedAt:   time.Now().UTC(),
+		PortResults: []protocol.PortReachability{{Port: 443, Reachable: false}},
+	})
+	if status != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 on invented sapper report job_id, got %d", status)
+	}
+	status, _ = doJSONRequest(t, h.sapperHTTP, http.MethodPost, h.agentBaseURL+"/api/v1/sapper/reports", "", protocol.PerimeterAuditReport{
+		JobID:       "job-e2e-001",
+		AgentID:     "sapper-01",
+		TargetHost:  "app.vauban.example.com",
+		AuditedAt:   time.Now().UTC(),
+		PortResults: []protocol.PortReachability{{Port: 5432, Reachable: false}},
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 on write-once report overwrite attempt, got %d", status)
+	}
+
+	// (e) Certificate revocation immediately locks out compromised sapper-01 with HTTP 403!
+	status, body = doJSONRequest(t, h.adminHTTP, http.MethodPost, h.adminBaseURL+"/api/v1/admin/revocations", h.adminToken, map[string]string{
+		"serial_hex": h.sapperSerial,
+		"reason":     "compromised external VPS",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/admin/revocations failed: %d %s", status, string(body))
+	}
+	status, _ = doJSONRequest(t, h.sapperHTTP, http.MethodGet, h.agentBaseURL+"/api/v1/sapper/jobs", "", nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 for revoked sapper certificate, got %d", status)
 	}
 }

@@ -1,8 +1,8 @@
 // Package server implements Vauban's dual-listener HTTP control plane:
 //  1. An agent-facing strict TLS 1.3 mTLS listener enforcing OrganizationalUnit role
-//     isolation between role:starfort and role:sapper.
-//  2. A separate local/VPN management listener serving /api/v1/admin/* and the
-//     embedded web/ dashboard.
+//     isolation, certificate revocation checks, and per-agent rate limiting.
+//  2. A separate local/VPN management listener requiring mandatory Bearer token auth,
+//     Host/Origin/Content-Type validation against CSRF & DNS rebinding, and optional TLS 1.3.
 package server
 
 import (
@@ -16,9 +16,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tekdwn/Vauban/internal/correlator"
@@ -28,7 +33,18 @@ import (
 	"github.com/tekdwn/Vauban/web"
 )
 
-const maxJSONBodyBytes = 2 << 20 // 2 MiB request body ceiling
+const (
+	maxJSONBodyBytes    = 2 << 20 // 2 MiB request body ceiling
+	MinAdminTokenLength = 16
+	defaultAgentRPS     = 10.0
+	defaultAgentBurst   = 25.0
+)
+
+var (
+	// ErrMissingAdminToken is returned when attempting to start vauban-server without
+	// a strong mandatory admin Bearer token.
+	ErrMissingAdminToken = errors.New("server: AdminToken of at least 16 characters is required")
+)
 
 type contextKey int
 
@@ -36,8 +52,9 @@ const agentIdentityContextKey contextKey = iota
 
 // AgentIdentity holds the verified X.509 client certificate identity extracted on every mTLS request.
 type AgentIdentity struct {
-	AgentID string
-	Role    crypto.CertRole
+	AgentID   string
+	Role      crypto.CertRole
+	SerialHex string
 }
 
 // AgentIdentityFromContext retrieves the authenticated AgentIdentity from ctx.
@@ -48,36 +65,52 @@ func AgentIdentityFromContext(ctx context.Context) (AgentIdentity, bool) {
 
 // Config configures a ControlPlane instance.
 type Config struct {
-	Store           *store.Store
-	Correlator      *correlator.Engine
-	AgentTLSConfig  *tls.Config
-	AgentListenAddr string // e.g., "0.0.0.0:8443"
-	AdminListenAddr string // e.g., "127.0.0.1:9444"
-	AdminToken      string // Optional Bearer token required on /api/v1/admin/*
-	AdminEd25519Pub ed25519.PublicKey
-	NowFn           func() time.Time
+	Store             *store.Store
+	Correlator        *correlator.Engine
+	AgentTLSConfig    *tls.Config
+	AdminTLSConfig    *tls.Config // Optional TLS 1.3 configuration for the admin listener
+	AgentListenAddr   string      // e.g., "0.0.0.0:8443"
+	AdminListenAddr   string      // e.g., "127.0.0.1:9444"
+	AllowedAdminHosts []string    // Optional extra Host header names permitted on the admin listener
+	AdminToken        string      // Mandatory Bearer token (>= 16 chars) required on /api/v1/admin/*
+	AdminEd25519Pub   ed25519.PublicKey
+	IssuingCA         *crypto.InternalCA // Optional Intermediate Issuing CA for mTLS leaf renewal (Root CA key stays offline)
+	RenewalLeafTTL    time.Duration
+	AgentRateRPS      float64
+	AgentRateBurst    float64
+	NowFn             func() time.Time
 }
 
 // ControlPlane hosts the isolated mTLS agent router and local management router.
 type ControlPlane struct {
-	store      *store.Store
-	correlator *correlator.Engine
-	agentTLS   *tls.Config
-	agentAddr  string
-	adminAddr  string
-	adminToken string
-	adminPub   ed25519.PublicKey
-	nowFn      func() time.Time
+	store             *store.Store
+	correlator        *correlator.Engine
+	agentTLS          *tls.Config
+	adminTLS          *tls.Config
+	agentAddr         string
+	adminAddr         string
+	allowedAdminHosts map[string]struct{}
+	adminToken        string
+	adminPub          ed25519.PublicKey
+	issuingCA         *crypto.InternalCA
+	renewalTTL        time.Duration
+	nowFn             func() time.Time
+	agentLimiter      *perAgentRateLimiter
 
 	agentHTTP *http.Server
 	adminHTTP *http.Server
 }
 
-// New constructs a ControlPlane from cfg.
+// New constructs a ControlPlane from cfg, enforcing mandatory admin authentication.
 func New(cfg Config) (*ControlPlane, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("server: Store is required")
 	}
+	trimmedToken := strings.TrimSpace(cfg.AdminToken)
+	if len(trimmedToken) < MinAdminTokenLength {
+		return nil, ErrMissingAdminToken
+	}
+
 	corr := cfg.Correlator
 	if corr == nil {
 		corr = correlator.New(cfg.Store, cfg.NowFn)
@@ -87,15 +120,54 @@ func New(cfg Config) (*ControlPlane, error) {
 		nowFn = time.Now
 	}
 
+	rps := cfg.AgentRateRPS
+	if rps <= 0 {
+		rps = defaultAgentRPS
+	}
+	burst := cfg.AgentRateBurst
+	if burst <= 0 {
+		burst = defaultAgentBurst
+	}
+
+	allowedHosts := map[string]struct{}{
+		"localhost": {},
+		"127.0.0.1": {},
+		"::1":       {},
+	}
+	if cfg.AdminListenAddr != "" {
+		if h, _, err := net.SplitHostPort(cfg.AdminListenAddr); err == nil {
+			h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")
+			if h != "" && h != "0.0.0.0" && h != "::" {
+				allowedHosts[h] = struct{}{}
+			}
+		}
+	}
+	for _, h := range cfg.AllowedAdminHosts {
+		norm := strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")
+		if norm != "" {
+			allowedHosts[norm] = struct{}{}
+		}
+	}
+
+	renewalTTL := cfg.RenewalLeafTTL
+	if renewalTTL <= 0 {
+		renewalTTL = crypto.DefaultLeafValidity
+	}
+
 	cp := &ControlPlane{
-		store:      cfg.Store,
-		correlator: corr,
-		agentTLS:   cfg.AgentTLSConfig,
-		agentAddr:  cfg.AgentListenAddr,
-		adminAddr:  cfg.AdminListenAddr,
-		adminToken: cfg.AdminToken,
-		adminPub:   cfg.AdminEd25519Pub,
-		nowFn:      nowFn,
+		store:             cfg.Store,
+		correlator:        corr,
+		agentTLS:          cfg.AgentTLSConfig,
+		adminTLS:          cfg.AdminTLSConfig,
+		agentAddr:         cfg.AgentListenAddr,
+		adminAddr:         cfg.AdminListenAddr,
+		allowedAdminHosts: allowedHosts,
+		adminToken:        trimmedToken,
+		adminPub:          cfg.AdminEd25519Pub,
+		issuingCA:         cfg.IssuingCA,
+		renewalTTL:        renewalTTL,
+		nowFn:             nowFn,
+		agentLimiter:      newPerAgentRateLimiter(rps, burst),
 	}
 
 	cp.agentHTTP = &http.Server{
@@ -110,6 +182,7 @@ func New(cfg Config) (*ControlPlane, error) {
 	cp.adminHTTP = &http.Server{
 		Addr:              cfg.AdminListenAddr,
 		Handler:           cp.AdminHandler(),
+		TLSConfig:         cfg.AdminTLSConfig,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -119,7 +192,7 @@ func New(cfg Config) (*ControlPlane, error) {
 }
 
 // Start binds both the mTLS agent listener and the separate local/VPN admin management
-// listener and serves until ctx is cancelled or either server fails.
+// listener (optionally wrapped in TLS 1.3) and serves until ctx is cancelled.
 func (cp *ControlPlane) Start(ctx context.Context) error {
 	if cp.agentTLS == nil {
 		return errors.New("server: AgentTLSConfig is required to start mTLS listener")
@@ -134,10 +207,14 @@ func (cp *ControlPlane) Start(ctx context.Context) error {
 	}
 	agentLn := tls.NewListener(agentRawLn, cp.agentTLS)
 
-	adminLn, err := net.Listen("tcp", cp.adminAddr)
+	adminRawLn, err := net.Listen("tcp", cp.adminAddr)
 	if err != nil {
 		_ = agentLn.Close()
 		return fmt.Errorf("server: listen admin %q: %w", cp.adminAddr, err)
+	}
+	var adminLn net.Listener = adminRawLn
+	if cp.adminTLS != nil {
+		adminLn = tls.NewListener(adminRawLn, cp.adminTLS)
 	}
 
 	return cp.ServeListeners(ctx, agentLn, adminLn)
@@ -181,10 +258,6 @@ func (cp *ControlPlane) Shutdown(ctx context.Context) error {
 }
 
 // AgentHandler returns the HTTP handler mounted on the strict mTLS agent listener.
-// Every request undergoes X.509 CN + OU role extraction and strict prefix isolation:
-//   - /api/v1/starfort/* -> role:starfort ONLY
-//   - /api/v1/sapper/*   -> role:sapper ONLY
-//   - all other routes (including /api/v1/admin/*) -> 403 Forbidden
 func (cp *ControlPlane) AgentHandler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -193,10 +266,12 @@ func (cp *ControlPlane) AgentHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/starfort/inventory", cp.handleStarfortInventory)
 	mux.HandleFunc("GET /api/v1/starfort/tasks", cp.handleStarfortPollTasks)
 	mux.HandleFunc("POST /api/v1/starfort/tasks", cp.handleStarfortCompleteTask)
+	mux.HandleFunc("POST /api/v1/starfort/renew", cp.handleAgentRenewCertificate)
 
 	// sapper external perimeter auditor endpoints
 	mux.HandleFunc("GET /api/v1/sapper/jobs", cp.handleSapperPollJobs)
 	mux.HandleFunc("POST /api/v1/sapper/reports", cp.handleSapperSubmitReport)
+	mux.HandleFunc("POST /api/v1/sapper/renew", cp.handleAgentRenewCertificate)
 
 	return cp.agentRoleMiddleware(mux)
 }
@@ -217,6 +292,8 @@ func (cp *ControlPlane) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/findings", cp.handleAdminListFindings)
 	mux.HandleFunc("GET /api/v1/admin/tasks", cp.handleAdminListTasks)
 	mux.HandleFunc("POST /api/v1/admin/tasks", cp.handleAdminEnqueueTask)
+	mux.HandleFunc("GET /api/v1/admin/revocations", cp.handleAdminListRevocations)
+	mux.HandleFunc("POST /api/v1/admin/revocations", cp.handleAdminRevokeCertificate)
 
 	staticSub, err := fs.Sub(web.StaticFS, "static")
 	if err == nil {
@@ -235,8 +312,24 @@ func (cp *ControlPlane) agentRoleMiddleware(next http.Handler) http.Handler {
 		}
 		leaf := r.TLS.PeerCertificates[0]
 		agentID := strings.TrimSpace(leaf.Subject.CommonName)
-		if agentID == "" || protocol.ContainsShellMetacharacters(agentID) {
+		if !protocol.IsValidIdentifier(agentID) {
 			writeJSONError(w, http.StatusForbidden, "invalid client certificate CommonName")
+			return
+		}
+
+		serialHex := crypto.CertificateSerialHex(leaf)
+		revoked, err := cp.store.IsCertificateRevoked(r.Context(), serialHex)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "certificate revocation check failed")
+			return
+		}
+		if revoked {
+			writeJSONError(w, http.StatusForbidden, "client certificate has been revoked")
+			return
+		}
+
+		if !cp.agentLimiter.Allow(agentID, cp.nowFn()) {
+			writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
 		}
 
@@ -253,14 +346,14 @@ func (cp *ControlPlane) agentRoleMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		default:
-			// Explicitly deny /api/v1/admin/* and all non-agent paths on the mTLS listener with 403.
 			writeJSONError(w, http.StatusForbidden, "forbidden: route not accessible with agent client certificate")
 			return
 		}
 
 		ctx := context.WithValue(r.Context(), agentIdentityContextKey, AgentIdentity{
-			AgentID: agentID,
-			Role:    role,
+			AgentID:   agentID,
+			Role:      role,
+			SerialHex: serialHex,
 		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -268,19 +361,44 @@ func (cp *ControlPlane) agentRoleMiddleware(next http.Handler) http.Handler {
 
 func (cp *ControlPlane) adminAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Apply strict baseline security headers to the embedded dashboard and admin API.
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
-		// Invariant 2: Administrative and dashboard routes cannot be accessed with agent certificates.
+		// 1. Invariant 2: Administrative and dashboard routes cannot be accessed with agent certificates.
 		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 			writeJSONError(w, http.StatusForbidden, "forbidden: agent client certificates cannot access admin listener")
 			return
 		}
 
-		if cp.adminToken != "" && strings.HasPrefix(r.URL.Path, "/api/v1/admin/") {
+		// 2. Host header validation defeats DNS rebinding attacks against 127.0.0.1 / VPN listeners.
+		reqHost := extractHostname(r.Host)
+		if !cp.isAllowedAdminHost(reqHost) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: unrecognized Host header")
+			return
+		}
+
+		// 3. Origin & Fetch Metadata checks defeat cross-origin browser CSRF requests.
+		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+			writeJSONError(w, http.StatusForbidden, "forbidden: cross-site request blocked")
+			return
+		}
+		if originHdr := strings.TrimSpace(r.Header.Get("Origin")); originHdr != "" {
+			u, err := url.Parse(originHdr)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+				writeJSONError(w, http.StatusForbidden, "forbidden: invalid Origin header")
+				return
+			}
+			originHost := extractHostname(u.Host)
+			if !strings.EqualFold(originHost, reqHost) || !cp.isAllowedAdminHost(originHost) {
+				writeJSONError(w, http.StatusForbidden, "forbidden: cross-origin request blocked")
+				return
+			}
+		}
+
+		// 4. Mandatory constant-time Bearer token check on all /api/v1/admin/* routes.
+		if r.URL.Path == "/api/v1/admin" || strings.HasPrefix(r.URL.Path, "/api/v1/admin/") {
 			const prefix = "Bearer "
 			hdr := r.Header.Get("Authorization")
 			if !strings.HasPrefix(hdr, prefix) {
@@ -298,35 +416,55 @@ func (cp *ControlPlane) adminAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (cp *ControlPlane) isAllowedAdminHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	_, ok := cp.allowedAdminHosts[strings.ToLower(host)]
+	return ok
+}
+
+func extractHostname(hostPort string) string {
+	raw := strings.TrimSpace(hostPort)
+	if raw == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.Trim(strings.ToLower(h), "[]")
+	}
+	return strings.Trim(strings.ToLower(raw), "[]")
+}
+
 // --- Starfort mTLS Handlers ---
 
 func (cp *ControlPlane) handleStarfortHeartbeat(w http.ResponseWriter, r *http.Request) {
 	id, _ := AgentIdentityFromContext(r.Context())
 	var req protocol.HeartbeatRequest
 	if r.ContentLength != 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+		code, err := decodeJSON(w, r, &req)
+		if err != nil {
+			writeJSONError(w, code, err.Error())
 			return
 		}
 		if err := req.Validate(); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeJSONError(w, http.StatusBadRequest, "invalid heartbeat payload")
 			return
 		}
 	}
 
 	now := cp.nowFn().UTC()
 	if err := cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), req.Hostname, req.Version, now); err != nil {
-		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrAgentRoleConflict) {
-			status = http.StatusForbidden
+			writeJSONError(w, http.StatusForbidden, "agent role conflict")
+			return
 		}
-		writeJSONError(w, status, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
 	pending, err := cp.store.CountPendingRemediationTasks(r.Context(), id.AgentID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to count pending tasks")
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -341,8 +479,8 @@ func (cp *ControlPlane) handleStarfortHeartbeat(w http.ResponseWriter, r *http.R
 func (cp *ControlPlane) handleStarfortInventory(w http.ResponseWriter, r *http.Request) {
 	id, _ := AgentIdentityFromContext(r.Context())
 	var inv protocol.HostInventory
-	if err := decodeJSON(w, r, &inv); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if code, err := decodeJSON(w, r, &inv); err != nil {
+		writeJSONError(w, code, err.Error())
 		return
 	}
 	if inv.AgentID == "" {
@@ -352,23 +490,27 @@ func (cp *ControlPlane) handleStarfortInventory(w http.ResponseWriter, r *http.R
 		return
 	}
 	if err := inv.Validate(); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeJSONError(w, http.StatusBadRequest, "invalid host inventory payload")
 		return
 	}
 
 	now := cp.nowFn().UTC()
 	if err := cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), inv.Hostname, "", now); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		if errors.Is(err, store.ErrAgentRoleConflict) {
+			writeJSONError(w, http.StatusForbidden, "agent role conflict")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	if err := cp.store.SaveHostInventory(r.Context(), inv); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
 	findings, err := cp.correlator.CorrelateAll(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -382,11 +524,18 @@ func (cp *ControlPlane) handleStarfortInventory(w http.ResponseWriter, r *http.R
 func (cp *ControlPlane) handleStarfortPollTasks(w http.ResponseWriter, r *http.Request) {
 	id, _ := AgentIdentityFromContext(r.Context())
 	now := cp.nowFn().UTC()
-	_ = cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), "", "", now)
+	if err := cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), "", "", now); err != nil {
+		if errors.Is(err, store.ErrAgentRoleConflict) {
+			writeJSONError(w, http.StatusForbidden, "agent role conflict")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
 
 	tasks, err := cp.store.ClaimRemediationTasks(r.Context(), id.AgentID, 10, now)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to claim remediation tasks")
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	if tasks == nil {
@@ -398,8 +547,8 @@ func (cp *ControlPlane) handleStarfortPollTasks(w http.ResponseWriter, r *http.R
 func (cp *ControlPlane) handleStarfortCompleteTask(w http.ResponseWriter, r *http.Request) {
 	id, _ := AgentIdentityFromContext(r.Context())
 	var res protocol.RemediationTaskResult
-	if err := decodeJSON(w, r, &res); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if code, err := decodeJSON(w, r, &res); err != nil {
+		writeJSONError(w, code, err.Error())
 		return
 	}
 	if res.AgentID == "" {
@@ -412,7 +561,7 @@ func (cp *ControlPlane) handleStarfortCompleteTask(w http.ResponseWriter, r *htt
 		res.CompletedAt = cp.nowFn().UTC()
 	}
 	if err := res.Validate(); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeJSONError(w, http.StatusBadRequest, "invalid task result payload")
 		return
 	}
 
@@ -420,18 +569,20 @@ func (cp *ControlPlane) handleStarfortCompleteTask(w http.ResponseWriter, r *htt
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			writeJSONError(w, http.StatusNotFound, err.Error())
+			writeJSONError(w, http.StatusNotFound, "unknown remediation task")
 		case errors.Is(err, store.ErrTaskOwnership):
-			writeJSONError(w, http.StatusForbidden, err.Error())
+			writeJSONError(w, http.StatusForbidden, "task ownership mismatch")
+		case errors.Is(err, store.ErrTaskAlreadyCompleted), errors.Is(err, store.ErrInvalidTaskState):
+			writeJSONError(w, http.StatusConflict, "remediation task is not in dispatched state")
 		default:
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		}
 		return
 	}
 
 	verificationJobs, err := cp.correlator.OnRemediationCompleted(r.Context(), *task, res)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -442,16 +593,52 @@ func (cp *ControlPlane) handleStarfortCompleteTask(w http.ResponseWriter, r *htt
 	})
 }
 
+func (cp *ControlPlane) handleAgentRenewCertificate(w http.ResponseWriter, r *http.Request) {
+	if cp.issuingCA == nil {
+		writeJSONError(w, http.StatusNotImplemented, "certificate renewal CA is not enabled on this server")
+		return
+	}
+	id, _ := AgentIdentityFromContext(r.Context())
+	var req protocol.CertRenewalRequest
+	if code, err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	if len(req.CSRPEM) == 0 || len(req.CSRPEM) > 16384 {
+		writeJSONError(w, http.StatusBadRequest, "invalid CSR payload")
+		return
+	}
+
+	certChainPEM, leaf, err := cp.issuingCA.RenewClientCSR([]byte(req.CSRPEM), id.AgentID, id.Role, cp.renewalTTL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "CSR validation failed")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, protocol.CertRenewalResponse{
+		CertificatePEM: string(certChainPEM),
+		SerialHex:      crypto.CertificateSerialHex(leaf),
+		ExpiresAt:      leaf.NotAfter.UTC(),
+	})
+}
+
 // --- Sapper mTLS Handlers ---
 
 func (cp *ControlPlane) handleSapperPollJobs(w http.ResponseWriter, r *http.Request) {
 	id, _ := AgentIdentityFromContext(r.Context())
 	now := cp.nowFn().UTC()
-	_ = cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), "", "", now)
+	if err := cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), "", "", now); err != nil {
+		if errors.Is(err, store.ErrAgentRoleConflict) {
+			writeJSONError(w, http.StatusForbidden, "agent role conflict")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
 
-	jobs, err := cp.store.ClaimPerimeterJobs(r.Context(), id.AgentID, 5, now)
+	jobs, err := cp.store.ClaimPerimeterJobs(r.Context(), id.AgentID, store.MaxActiveLeasesPerSapper, now)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to claim perimeter jobs")
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	if jobs == nil {
@@ -463,8 +650,8 @@ func (cp *ControlPlane) handleSapperPollJobs(w http.ResponseWriter, r *http.Requ
 func (cp *ControlPlane) handleSapperSubmitReport(w http.ResponseWriter, r *http.Request) {
 	id, _ := AgentIdentityFromContext(r.Context())
 	var rep protocol.PerimeterAuditReport
-	if err := decodeJSON(w, r, &rep); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if code, err := decodeJSON(w, r, &rep); err != nil {
+		writeJSONError(w, code, err.Error())
 		return
 	}
 	if rep.AgentID == "" {
@@ -474,21 +661,37 @@ func (cp *ControlPlane) handleSapperSubmitReport(w http.ResponseWriter, r *http.
 		return
 	}
 	if err := rep.Validate(); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeJSONError(w, http.StatusBadRequest, "invalid perimeter report payload")
 		return
 	}
 
 	now := cp.nowFn().UTC()
-	_ = cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), "", "", now)
+	if err := cp.store.UpsertAgent(r.Context(), id.AgentID, string(id.Role), "", "", now); err != nil {
+		if errors.Is(err, store.ErrAgentRoleConflict) {
+			writeJSONError(w, http.StatusForbidden, "agent role conflict")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
 
-	if err := cp.store.SavePerimeterReport(r.Context(), rep); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	if err := cp.store.SavePerimeterReport(r.Context(), rep, now); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "unknown perimeter job")
+		case errors.Is(err, store.ErrJobLeaseMismatch), errors.Is(err, store.ErrJobTargetMismatch):
+			writeJSONError(w, http.StatusForbidden, "report does not match leased perimeter job")
+		case errors.Is(err, store.ErrJobAlreadyCompleted), errors.Is(err, store.ErrInvalidJobState):
+			writeJSONError(w, http.StatusConflict, "perimeter job is not in an active leased state")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		}
 		return
 	}
 
 	findings, err := cp.correlator.CorrelateAll(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -504,7 +707,7 @@ func (cp *ControlPlane) handleSapperSubmitReport(w http.ResponseWriter, r *http.
 func (cp *ControlPlane) handleAdminListAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := cp.store.ListAgents(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list agents")
 		return
 	}
 	if agents == nil {
@@ -516,7 +719,7 @@ func (cp *ControlPlane) handleAdminListAgents(w http.ResponseWriter, r *http.Req
 func (cp *ControlPlane) handleAdminListInventories(w http.ResponseWriter, r *http.Request) {
 	invs, err := cp.store.ListHostInventories(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list inventories")
 		return
 	}
 	if invs == nil {
@@ -528,7 +731,7 @@ func (cp *ControlPlane) handleAdminListInventories(w http.ResponseWriter, r *htt
 func (cp *ControlPlane) handleAdminListPolicies(w http.ResponseWriter, r *http.Request) {
 	pols, err := cp.store.ListHostPolicies(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list policies")
 		return
 	}
 	if pols == nil {
@@ -539,8 +742,8 @@ func (cp *ControlPlane) handleAdminListPolicies(w http.ResponseWriter, r *http.R
 
 func (cp *ControlPlane) handleAdminUpsertPolicy(w http.ResponseWriter, r *http.Request) {
 	var pol protocol.HostExposurePolicy
-	if err := decodeJSON(w, r, &pol); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if code, err := decodeJSON(w, r, &pol); err != nil {
+		writeJSONError(w, code, err.Error())
 		return
 	}
 	pol.UpdatedAt = cp.nowFn().UTC()
@@ -549,11 +752,15 @@ func (cp *ControlPlane) handleAdminUpsertPolicy(w http.ResponseWriter, r *http.R
 		return
 	}
 	if err := cp.store.UpsertHostPolicy(r.Context(), pol); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		if errors.Is(err, store.ErrPolicyTargetConflict) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to save policy")
 		return
 	}
 	if _, err := cp.correlator.CorrelateAll(r.Context()); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to run correlation")
 		return
 	}
 	writeJSON(w, http.StatusOK, pol)
@@ -562,7 +769,7 @@ func (cp *ControlPlane) handleAdminUpsertPolicy(w http.ResponseWriter, r *http.R
 func (cp *ControlPlane) handleAdminListJobs(w http.ResponseWriter, r *http.Request) {
 	jobs, err := cp.store.ListPerimeterJobs(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list jobs")
 		return
 	}
 	if jobs == nil {
@@ -573,8 +780,8 @@ func (cp *ControlPlane) handleAdminListJobs(w http.ResponseWriter, r *http.Reque
 
 func (cp *ControlPlane) handleAdminEnqueueJob(w http.ResponseWriter, r *http.Request) {
 	var job protocol.PerimeterAuditJob
-	if err := decodeJSON(w, r, &job); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if code, err := decodeJSON(w, r, &job); err != nil {
+		writeJSONError(w, code, err.Error())
 		return
 	}
 	if job.CreatedAt.IsZero() {
@@ -585,11 +792,11 @@ func (cp *ControlPlane) handleAdminEnqueueJob(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := cp.store.EnqueuePerimeterJob(r.Context(), job, ""); err != nil {
-		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrDuplicateID) {
-			status = http.StatusConflict
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
 		}
-		writeJSONError(w, status, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to enqueue job")
 		return
 	}
 	writeJSON(w, http.StatusCreated, job)
@@ -598,7 +805,7 @@ func (cp *ControlPlane) handleAdminEnqueueJob(w http.ResponseWriter, r *http.Req
 func (cp *ControlPlane) handleAdminListReports(w http.ResponseWriter, r *http.Request) {
 	reps, err := cp.store.ListLatestPerimeterReports(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list reports")
 		return
 	}
 	if reps == nil {
@@ -615,7 +822,7 @@ func (cp *ControlPlane) handleAdminListFindings(w http.ResponseWriter, r *http.R
 	}
 	findings, err := cp.store.ListFindings(r.Context(), statusFilter)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list findings")
 		return
 	}
 	if findings == nil {
@@ -627,7 +834,7 @@ func (cp *ControlPlane) handleAdminListFindings(w http.ResponseWriter, r *http.R
 func (cp *ControlPlane) handleAdminListTasks(w http.ResponseWriter, r *http.Request) {
 	tasks, err := cp.store.ListRemediationTasks(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to list tasks")
 		return
 	}
 	if tasks == nil {
@@ -638,8 +845,8 @@ func (cp *ControlPlane) handleAdminListTasks(w http.ResponseWriter, r *http.Requ
 
 func (cp *ControlPlane) handleAdminEnqueueTask(w http.ResponseWriter, r *http.Request) {
 	var task protocol.SignedRemediationTask
-	if err := decodeJSON(w, r, &task); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if code, err := decodeJSON(w, r, &task); err != nil {
+		writeJSONError(w, code, err.Error())
 		return
 	}
 	if err := task.Validate(); err != nil {
@@ -647,12 +854,10 @@ func (cp *ControlPlane) handleAdminEnqueueTask(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Optional control-plane pre-flight verification using the pinned admin Ed25519 PUBLIC key
-	// (vauban-server never holds the private signing key; starfort still verifies independently).
 	if len(cp.adminPub) == ed25519.PublicKeySize {
 		verifier, err := crypto.NewRemediationVerifier(cp.adminPub, crypto.WithClock(cp.nowFn))
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "verifier init failed")
 			return
 		}
 		if err := verifier.Verify(&task); err != nil {
@@ -660,7 +865,6 @@ func (cp *ControlPlane) handleAdminEnqueueTask(w http.ResponseWriter, r *http.Re
 			return
 		}
 	} else {
-		// Still ensure signature base64 decodes cleanly.
 		if _, err := base64.StdEncoding.DecodeString(task.Signature); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid base64 signature")
 			return
@@ -668,30 +872,71 @@ func (cp *ControlPlane) handleAdminEnqueueTask(w http.ResponseWriter, r *http.Re
 	}
 
 	if err := cp.store.EnqueueRemediationTask(r.Context(), task); err != nil {
-		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrDuplicateID) {
-			status = http.StatusConflict
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
 		}
-		writeJSONError(w, status, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to enqueue task")
 		return
 	}
 	writeJSON(w, http.StatusCreated, task)
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+func (cp *ControlPlane) handleAdminListRevocations(w http.ResponseWriter, r *http.Request) {
+	recs, err := cp.store.ListRevokedCertificates(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to list revoked certificates")
+		return
+	}
+	if recs == nil {
+		recs = []store.RevokedCertRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revocations": recs})
+}
+
+func (cp *ControlPlane) handleAdminRevokeCertificate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SerialHex string `json:"serial_hex"`
+		Reason    string `json:"reason,omitempty"`
+	}
+	if code, err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	now := cp.nowFn().UTC()
+	if err := cp.store.RevokeCertificate(r.Context(), req.SerialHex, req.Reason, now); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status":     "revoked",
+		"serial_hex": strings.TrimLeft(strings.ToLower(strings.TrimSpace(req.SerialHex)), "0x"),
+		"revoked_at": now,
+	})
+}
+
+// decodeJSON enforces Content-Type: application/json (mitigating browser simple-request CSRF),
+// bounds the body size to 2 MiB, and rejects unknown or trailing JSON tokens.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (int, error) {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return http.StatusUnsupportedMediaType, errors.New("Content-Type must be application/json")
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	defer r.Body.Close()
 
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		return http.StatusBadRequest, fmt.Errorf("invalid JSON payload: %w", err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return errors.New("unexpected trailing data after JSON object")
+		return http.StatusBadRequest, errors.New("unexpected trailing data after JSON object")
 	}
-	return nil
+	return http.StatusOK, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -703,4 +948,70 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// LoadSecretTokenFile reads a trimmed secret token from path while rejecting group- or
+// world-accessible files on Unix platforms.
+func LoadSecretTokenFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" && (info.Mode().Perm()&0o077) != 0 {
+		return "", fmt.Errorf("token file %q has insecure mode %04o (expected 0600 or 0400)", path, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// Note: os is used by LoadSecretTokenFile above; keep helper self-contained.
+type tokenBucket struct {
+	tokens   float64
+	lastSync time.Time
+}
+
+type perAgentRateLimiter struct {
+	rps     float64
+	burst   float64
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+}
+
+func newPerAgentRateLimiter(rps, burst float64) *perAgentRateLimiter {
+	return &perAgentRateLimiter{
+		rps:     rps,
+		burst:   burst,
+		buckets: make(map[string]*tokenBucket),
+	}
+}
+
+func (l *perAgentRateLimiter) Allow(agentID string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, ok := l.buckets[agentID]
+	if !ok {
+		l.buckets[agentID] = &tokenBucket{
+			tokens:   l.burst - 1.0,
+			lastSync: now,
+		}
+		return true
+	}
+
+	elapsed := now.Sub(b.lastSync).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * l.rps
+		if b.tokens > l.burst {
+			b.tokens = l.burst
+		}
+		b.lastSync = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
 }

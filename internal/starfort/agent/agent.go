@@ -17,7 +17,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tekdwn/Vauban/internal/starfort/collector"
@@ -37,23 +39,46 @@ type Options struct {
 	NowFn     func() time.Time
 }
 
-// Agent coordinates outbound mTLS polling, inventory push, and verified task execution.
+// Agent coordinates outbound mTLS polling, automated certificate renewal, inventory push,
+// and verified task execution.
 type Agent struct {
-	agentID      string
-	serverURL    string
-	pollInterval time.Duration
-	pollJitter   float64
-	readOnly     bool
-	httpClient   *http.Client
-	collector    *collector.Collector
-	executor     *executor.Executor
-	logOut       io.Writer
-	nowFn        func() time.Time
+	agentID        string
+	serverURL      string
+	clientCertPath string
+	clientKeyPath  string
+	pollInterval   time.Duration
+	pollJitter     float64
+	readOnly       bool
+	httpClient     *http.Client
+	transport      *http.Transport
+	collector      *collector.Collector
+	executor       *executor.Executor
+	logOut         io.Writer
+	nowFn          func() time.Time
+
+	certMu     sync.RWMutex
+	activeCert tls.Certificate
 }
 
 // New initializes a starfort Agent from cfg and explicit readOnly flag.
 func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	// Medium #4: Persistent on-disk replay protection is mandatory when remediation is enabled.
+	if !readOnly && strings.TrimSpace(cfg.NonceStatePath) == "" {
+		return nil, executor.ErrNonceStatePathRequired
+	}
+	if err := verifyFileMode(cfg.CACertPath, 0o022); err != nil {
+		return nil, err
+	}
+	if err := verifyFileMode(cfg.ClientCertPath, 0o022); err != nil {
+		return nil, err
+	}
+	if err := verifyFileMode(cfg.ClientKeyPath, 0o077); err != nil {
+		return nil, err
+	}
+	if err := verifyFileMode(cfg.AdminEd25519PubPath, 0o022); err != nil {
 		return nil, err
 	}
 
@@ -80,7 +105,18 @@ func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 		return nil, errors.New("starfort/agent: client certificate CommonName (agent ID) is empty")
 	}
 
-	tlsCfg, err := crypto.BuildClientTLSConfig(caPool, clientCert, cfg.ServerName)
+	ag := &Agent{
+		agentID:        agentID,
+		serverURL:      cfg.ServerURL,
+		clientCertPath: cfg.ClientCertPath,
+		clientKeyPath:  cfg.ClientKeyPath,
+		pollInterval:   cfg.PollInterval(),
+		pollJitter:     cfg.PollJitter(),
+		readOnly:       readOnly,
+		activeCert:     clientCert,
+	}
+
+	tlsCfg, err := crypto.BuildDynamicClientTLSConfig(caPool, ag.getActiveCert, cfg.ServerName)
 	if err != nil {
 		return nil, fmt.Errorf("starfort/agent: build TLS 1.3 mTLS client config: %w", err)
 	}
@@ -122,25 +158,105 @@ func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 		logOut = io.Discard
 	}
 
-	return &Agent{
-		agentID:      agentID,
-		serverURL:    cfg.ServerURL,
-		pollInterval: cfg.PollInterval(),
-		pollJitter:   cfg.PollJitter(),
-		readOnly:     readOnly,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig:     tlsCfg,
-				ForceAttemptHTTP2:   true,
-				MaxIdleConnsPerHost: 2,
-			},
-		},
-		collector: coll,
-		executor:  execEngine,
-		logOut:    logOut,
-		nowFn:     nowFn,
-	}, nil
+	tr := &http.Transport{
+		TLSClientConfig:     tlsCfg,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 2,
+	}
+	ag.transport = tr
+	ag.httpClient = &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+	}
+	ag.collector = coll
+	ag.executor = execEngine
+	ag.logOut = logOut
+	ag.nowFn = nowFn
+
+	return ag, nil
+}
+
+func (a *Agent) getActiveCert() (*tls.Certificate, error) {
+	a.certMu.RLock()
+	defer a.certMu.RUnlock()
+	c := a.activeCert
+	return &c, nil
+}
+
+// ActiveCertificateSerialHex returns the lowercase hexadecimal serial number of the
+// currently active mTLS client certificate (reflecting live hot-reloaded renewals).
+func (a *Agent) ActiveCertificateSerialHex() string {
+	a.certMu.RLock()
+	defer a.certMu.RUnlock()
+	return crypto.CertificateSerialHex(a.activeCert.Leaf)
+}
+
+// RenewCertificate requests a renewed short-lived ECDSA P-256 certificate from
+// POST /api/v1/starfort/renew over the existing authenticated mTLS channel and
+// hot-swaps it in memory (plus best-effort atomic persistence on disk) with zero restart.
+func (a *Agent) RenewCertificate(ctx context.Context) error {
+	csrPEM, keyPEM, err := crypto.GenerateClientCSR(a.agentID, crypto.RoleStarfort)
+	if err != nil {
+		return err
+	}
+	var resp protocol.CertRenewalResponse
+	if err := a.doJSON(ctx, http.MethodPost, "/api/v1/starfort/renew", protocol.CertRenewalRequest{
+		CSRPEM: string(csrPEM),
+	}, &resp); err != nil {
+		return err
+	}
+	newTLSCert, err := tls.X509KeyPair([]byte(resp.CertificatePEM), keyPEM)
+	if err != nil {
+		return fmt.Errorf("starfort/agent: parse renewed keypair: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(newTLSCert.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("starfort/agent: parse renewed leaf cert: %w", err)
+	}
+	newTLSCert.Leaf = leaf
+
+	a.certMu.Lock()
+	a.activeCert = newTLSCert
+	a.certMu.Unlock()
+	a.transport.CloseIdleConnections()
+
+	// Best-effort atomic persistence when certificate paths reside on a writable filesystem.
+	_ = atomicReplaceFile(a.clientKeyPath, keyPEM, 0o600)
+	_ = atomicReplaceFile(a.clientCertPath, []byte(resp.CertificatePEM), 0o644)
+	return nil
+}
+
+func (a *Agent) maybeRenewCertificate(ctx context.Context) {
+	a.certMu.RLock()
+	leaf := a.activeCert.Leaf
+	a.certMu.RUnlock()
+	if leaf == nil {
+		return
+	}
+	now := a.nowFn().UTC()
+	total := leaf.NotAfter.Sub(leaf.NotBefore)
+	remaining := leaf.NotAfter.Sub(now)
+	if total > 0 && remaining <= total/3 {
+		if err := a.RenewCertificate(ctx); err != nil {
+			fmt.Fprintf(a.logOut, "starfort certificate renewal skipped/failed: %v\n", err)
+		}
+	}
+}
+
+func atomicReplaceFile(path string, data []byte, perm os.FileMode) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	tmp := path + ".renew.tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, perm)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // AgentID returns the agent identity extracted from the mTLS client certificate CN.
@@ -177,6 +293,8 @@ func (a *Agent) Run(ctx context.Context) error {
 //  4. Polls GET /api/v1/starfort/tasks, evaluates each task via Executor (which rejects
 //     all tasks when --read-only=true), and reports execution receipts via POST /api/v1/starfort/tasks.
 func (a *Agent) PollOnce(ctx context.Context) error {
+	a.maybeRenewCertificate(ctx)
+
 	inv, err := a.collector.Collect(ctx, a.agentID)
 	if err != nil {
 		return fmt.Errorf("collect inventory: %w", err)
@@ -272,6 +390,17 @@ func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, re
 		if err := json.Unmarshal(respBytes, respDst); err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
+	}
+	return nil
+}
+
+func verifyFileMode(path string, forbiddenMask os.FileMode) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("starfort/agent: stat %q: %w", path, err)
+	}
+	if runtime.GOOS != "windows" && (info.Mode().Perm()&forbiddenMask) != 0 {
+		return fmt.Errorf("starfort/agent: file %q has insecure permissions %04o", path, info.Mode().Perm())
 	}
 	return nil
 }

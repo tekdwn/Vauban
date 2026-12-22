@@ -19,12 +19,13 @@ docker compose -f deploy/docker-compose.yml up --build -d
 Open the dark-mode operational console at **`http://127.0.0.1:9444`** and enter the lab Admin Bearer Token:
 
 ```text
-vauban-lab-admin-token
+vauban-lab-admin-token-2026
 ```
 
 Within ~5–10 seconds, you will see:
 - **Topology & Diff Matrix**: `starfort-lab-01` listening on `127.0.0.1:5432` (Loopback Bound), `0.0.0.0:8080` (Intended Public), and `0.0.0.0:9090` (**UNEXPECTED EXPOSURE** highlighted in red because `sapper-lab-01` confirmed external reachability while policy only marks `8080` as `intended_public`).
-- **TLS & Header Posture**: Missing baseline HTTP security headers (`HSTS`, `CSP`, `X-Frame-Options`, `X-Content-Type-Options`) and exposed `Server: lab-httpd/1.0` banner on `172.28.10.20:8080`.
+- **TLS & Header Posture**: Missing baseline HTTP security headers (`HSTS`, `CSP`, `X-Frame-Options`, `X-Content-Type-Options`) and exposed `Server: lab-httpd/1.0` banner on `172.29.20.20:8080`.
+- **Network Isolation**: `sapper` sits strictly on `perimeter_net` (`172.29.20.0/24`) and cannot reach the admin API bound on `internal_net` (`172.28.10.10:9444`).
 
 ### Reviewing Findings & Offline Signing with `vauban-ctl`
 
@@ -33,16 +34,17 @@ Run `vauban-ctl` using the isolated `operator_keys` volume (which is never mount
 ```bash
 # 1. List open correlated findings and recommended offline sign commands
 docker compose -f deploy/docker-compose.yml run --rm \
-  --entrypoint /usr/local/bin/vauban-ctl vauban-server \
-  findings -server http://vauban-server:9444 -token vauban-lab-admin-token
+  -v vauban-lab_operator_keys:/keys:ro \
+  --entrypoint /usr/local/bin/vauban-ctl lab-seed \
+  findings -server http://172.28.10.10:9444 -token-file /keys/admin.token
 
 # 2. Sign an allowlisted remediation task offline and submit to vauban-server
 docker compose -f deploy/docker-compose.yml run --rm \
   -v vauban-lab_operator_keys:/keys:ro \
-  --entrypoint /usr/local/bin/vauban-ctl vauban-server \
+  --entrypoint /usr/local/bin/vauban-ctl lab-seed \
   sign -key /keys/admin_ed25519.key \
        -agent starfort-lab-01 \
        -action ACTION_APPLY_FIREWALL_RULE \
        -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port 9090 \
-       -server http://vauban-server:9444 -token vauban-lab-admin-token -submit
+       -server http://172.28.10.10:9444 -token-file /keys/admin.token -submit
 ```

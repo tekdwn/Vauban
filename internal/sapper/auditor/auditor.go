@@ -45,6 +45,9 @@ type Auditor struct {
 	tlsRootCAs     *x509.CertPool
 	nowFn          func() time.Time
 	limiter        *ratePacer
+	perTargetRPS   float64
+	targetMu       sync.Mutex
+	targetLimiters map[string]*ratePacer
 }
 
 // New constructs an Auditor enforcing the supplied Guard and rate/concurrency ceilings.
@@ -79,6 +82,11 @@ func New(opts Options) (*Auditor, error) {
 		nowFn = time.Now
 	}
 
+	targetRPS := rps / 2.0
+	if targetRPS < 1.0 {
+		targetRPS = rps
+	}
+
 	return &Auditor{
 		guard:          opts.Guard,
 		maxConcurrency: conc,
@@ -87,7 +95,24 @@ func New(opts Options) (*Auditor, error) {
 		tlsRootCAs:     opts.TLSRootCAs,
 		nowFn:          nowFn,
 		limiter:        newRatePacer(rps),
+		perTargetRPS:   targetRPS,
+		targetLimiters: make(map[string]*ratePacer),
 	}, nil
+}
+
+func (a *Auditor) waitRateLimit(ctx context.Context, targetKey string) error {
+	a.targetMu.Lock()
+	tl, ok := a.targetLimiters[targetKey]
+	if !ok {
+		tl = newRatePacer(a.perTargetRPS)
+		a.targetLimiters[targetKey] = tl
+	}
+	a.targetMu.Unlock()
+
+	if err := tl.Wait(ctx); err != nil {
+		return err
+	}
+	return a.limiter.Wait(ctx)
 }
 
 type perPortOutcome struct {
@@ -199,7 +224,7 @@ func (a *Auditor) auditSinglePort(
 }
 
 func (a *Auditor) probeTCPReachability(ctx context.Context, addr netip.Addr, port uint16) protocol.PortReachability {
-	if err := a.limiter.Wait(ctx); err != nil {
+	if err := a.waitRateLimit(ctx, addr.String()); err != nil {
 		return protocol.PortReachability{Port: port, Reachable: false, Error: err.Error()}
 	}
 
@@ -228,7 +253,7 @@ func (a *Auditor) probeTCPReachability(ctx context.Context, addr netip.Addr, por
 }
 
 func (a *Auditor) inspectTLS(ctx context.Context, target *guard.AuthorizedTarget, port uint16) (*protocol.TLSCertificateMetadata, bool) {
-	if err := a.limiter.Wait(ctx); err != nil {
+	if err := a.waitRateLimit(ctx, target.DialAddr.String()); err != nil {
 		return nil, false
 	}
 
@@ -324,7 +349,7 @@ func (a *Auditor) probeHTTPScheme(
 	port uint16,
 	scheme string,
 ) (*protocol.HTTPSecurityHeaderFindings, bool) {
-	if err := a.limiter.Wait(ctx); err != nil {
+	if err := a.waitRateLimit(ctx, target.DialAddr.String()); err != nil {
 		return nil, false
 	}
 
@@ -365,7 +390,7 @@ func (a *Auditor) probeHTTPScheme(
 	}
 	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
 		// Fall back once to a passive GET / if HEAD is unsupported.
-		if err := a.limiter.Wait(ctx); err == nil {
+		if err := a.waitRateLimit(ctx, target.DialAddr.String()); err == nil {
 			if getResp, gErr := a.sendPassiveRequest(ctx, client, http.MethodGet, reqURL); gErr == nil {
 				resp = getResp
 			}

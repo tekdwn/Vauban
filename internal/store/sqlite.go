@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -17,10 +18,17 @@ import (
 
 // Sentinel errors returned by Store operations.
 var (
-	ErrNotFound          = errors.New("store: record not found")
-	ErrDuplicateID       = errors.New("store: duplicate identifier")
-	ErrAgentRoleConflict = errors.New("store: agent_id already registered under a different certificate role")
-	ErrTaskOwnership     = errors.New("store: remediation task does not belong to reporting agent")
+	ErrNotFound              = errors.New("store: record not found")
+	ErrDuplicateID           = errors.New("store: duplicate identifier")
+	ErrAgentRoleConflict     = errors.New("store: agent_id already registered under a different certificate role")
+	ErrTaskOwnership         = errors.New("store: remediation task does not belong to reporting agent")
+	ErrInvalidTaskState      = errors.New("store: remediation task must be in dispatched state")
+	ErrTaskAlreadyCompleted  = errors.New("store: remediation task has already been completed")
+	ErrJobLeaseMismatch      = errors.New("store: perimeter job is not leased to reporting sapper agent")
+	ErrJobTargetMismatch     = errors.New("store: perimeter report target_host does not match job target_host")
+	ErrJobAlreadyCompleted   = errors.New("store: perimeter job report has already been submitted")
+	ErrInvalidJobState       = errors.New("store: perimeter job is not currently leased")
+	ErrPolicyTargetConflict  = errors.New("store: external_target is already assigned to another host policy")
 )
 
 // RemediationTaskState tracks server-side lifecycle of a SignedRemediationTask.
@@ -36,6 +44,17 @@ const (
 	JobStateQueued    = "queued"
 	JobStateLeased    = "leased"
 	JobStateCompleted = "completed"
+)
+
+// Queue leasing bounds mitigating rogue-sapper queue draining, starvation, and slow-job expiry.
+// Each poll claims 1 job (MaxActiveLeasesPerSapper = 1) with a 3-minute lease (vs. 60s default job
+// timeout, leaving a 2-minute margin). A sapper that lets a lease expire without reporting is barred
+// from re-claiming that same job for SameSapperReclaimCooldown (9m), giving healthy sappers an
+// exclusive 6-minute window so a fast-polling rogue sapper cannot starve the oldest job.
+const (
+	PerimeterJobLeaseTTL      = 3 * time.Minute
+	SameSapperReclaimCooldown = 3 * PerimeterJobLeaseTTL
+	MaxActiveLeasesPerSapper  = 1
 )
 
 // AgentRecord represents a registered starfort or sapper agent in SQLite.
@@ -69,6 +88,13 @@ type PerimeterJobRecord struct {
 	CompletedAt       *time.Time                 `json:"completed_at,omitempty"`
 }
 
+// RevokedCertRecord records a revoked X.509 certificate serial number.
+type RevokedCertRecord struct {
+	SerialHex string    `json:"serial_hex"`
+	Reason    string    `json:"reason,omitempty"`
+	RevokedAt time.Time `json:"revoked_at"`
+}
+
 // Store persists Vauban control-plane state in SQLite.
 type Store struct {
 	db *sql.DB
@@ -84,8 +110,6 @@ func Open(dsn string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite %q: %w", dsn, err)
 	}
-	// Single connection guarantees consistent ":memory:" state across goroutines
-	// and eliminates SQLITE_BUSY writer contention.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
@@ -106,10 +130,21 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) initSchema(ctx context.Context) error {
-	const schema = `
+	const corePragmas = `
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+`
+	if _, err := s.db.ExecContext(ctx, corePragmas); err != nil {
+		return fmt.Errorf("store: set pragmas: %w", err)
+	}
 
+	// Migrate pre-existing v1 perimeter_reports tables (which lacked report_seq) before
+	// creating indexes referencing report_seq.
+	if err := s.migrateLegacyPerimeterReports(ctx); err != nil {
+		return err
+	}
+
+	const schema = `
 CREATE TABLE IF NOT EXISTS agents (
 	agent_id      TEXT PRIMARY KEY,
 	role          TEXT NOT NULL,
@@ -162,15 +197,16 @@ CREATE INDEX IF NOT EXISTS idx_perimeter_jobs_status
 	ON perimeter_jobs(status, created_at);
 
 CREATE TABLE IF NOT EXISTS perimeter_reports (
-	job_id       TEXT PRIMARY KEY,
+	report_seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+	job_id       TEXT NOT NULL UNIQUE,
 	agent_id     TEXT NOT NULL,
 	target_host  TEXT NOT NULL,
 	audited_at   TEXT NOT NULL,
 	payload_json TEXT NOT NULL,
 	stored_at    TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_perimeter_reports_target
-	ON perimeter_reports(target_host, audited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_perimeter_reports_target_seq
+	ON perimeter_reports(target_host, report_seq DESC);
 
 CREATE TABLE IF NOT EXISTS security_findings (
 	finding_id         TEXT PRIMARY KEY,
@@ -191,11 +227,140 @@ CREATE TABLE IF NOT EXISTS security_findings (
 );
 CREATE INDEX IF NOT EXISTS idx_security_findings_status
 	ON security_findings(status, target_host);
+
+CREATE TABLE IF NOT EXISTS revoked_certificates (
+	serial_hex TEXT PRIMARY KEY,
+	reason     TEXT NOT NULL DEFAULT '',
+	revoked_at TEXT NOT NULL
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) migrateLegacyPerimeterReports(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(perimeter_reports)`)
+	if err != nil {
+		return fmt.Errorf("store: inspect perimeter_reports schema: %w", err)
+	}
+	var tableExists bool
+	var hasReportSeq bool
+	for rows.Next() {
+		tableExists = true
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if strings.EqualFold(name, "report_seq") {
+			hasReportSeq = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !tableExists || hasReportSeq {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const migrateSQL = `
+CREATE TABLE perimeter_reports_v2 (
+	report_seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+	job_id       TEXT NOT NULL UNIQUE,
+	agent_id     TEXT NOT NULL,
+	target_host  TEXT NOT NULL,
+	audited_at   TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	stored_at    TEXT NOT NULL
+);
+INSERT INTO perimeter_reports_v2 (job_id, agent_id, target_host, audited_at, payload_json, stored_at)
+	SELECT job_id, agent_id, target_host, audited_at, payload_json, stored_at
+	FROM perimeter_reports
+	ORDER BY stored_at ASC, rowid ASC;
+DROP TABLE perimeter_reports;
+ALTER TABLE perimeter_reports_v2 RENAME TO perimeter_reports;
+`
+	if _, err := tx.ExecContext(ctx, migrateSQL); err != nil {
+		return fmt.Errorf("store: migrate legacy perimeter_reports table: %w", err)
+	}
+	return tx.Commit()
+}
+
+// RevokeCertificate adds a lowercase hex X.509 certificate serial number to the revocation table.
+func (s *Store) RevokeCertificate(ctx context.Context, serialHex, reason string, now time.Time) error {
+	clean := strings.TrimLeft(strings.ToLower(strings.TrimSpace(serialHex)), "0x")
+	if clean == "" || protocol.ContainsShellMetacharacters(clean) {
+		return errors.New("store: invalid certificate serial_hex")
+	}
+	for _, r := range clean {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return errors.New("store: certificate serial_hex must be hexadecimal")
+		}
+	}
+	if len(reason) > 512 {
+		reason = reason[:512]
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO revoked_certificates (serial_hex, reason, revoked_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(serial_hex) DO UPDATE SET
+		   reason     = excluded.reason,
+		   revoked_at = excluded.revoked_at`,
+		clean, reason, formatTime(now),
+	)
+	return err
+}
+
+// IsCertificateRevoked reports whether serialHex is recorded in revoked_certificates.
+func (s *Store) IsCertificateRevoked(ctx context.Context, serialHex string) (bool, error) {
+	clean := strings.TrimLeft(strings.ToLower(strings.TrimSpace(serialHex)), "0x")
+	if clean == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM revoked_certificates WHERE serial_hex = ?`, clean,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ListRevokedCertificates returns all revoked X.509 certificate serial numbers.
+func (s *Store) ListRevokedCertificates(ctx context.Context) ([]RevokedCertRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT serial_hex, reason, revoked_at FROM revoked_certificates ORDER BY revoked_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []RevokedCertRecord
+	for rows.Next() {
+		var rec RevokedCertRecord
+		var revStr string
+		if err := rows.Scan(&rec.SerialHex, &rec.Reason, &revStr); err != nil {
+			return nil, err
+		}
+		rec.RevokedAt, _ = parseTime(revStr)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }
 
 // UpsertAgent registers or refreshes an agent's heartbeat while preventing role spoofing across CNs.
@@ -340,7 +505,8 @@ func (s *Store) ListHostInventories(ctx context.Context) ([]protocol.HostInvento
 	return out, rows.Err()
 }
 
-// UpsertHostPolicy stores or updates administrative exposure policy for policy.AgentID.
+// UpsertHostPolicy stores or updates administrative exposure policy for policy.AgentID,
+// ensuring no ExternalTarget is claimed by two different agents simultaneously.
 func (s *Store) UpsertHostPolicy(ctx context.Context, policy protocol.HostExposurePolicy) error {
 	if err := policy.Validate(); err != nil {
 		return err
@@ -348,19 +514,60 @@ func (s *Store) UpsertHostPolicy(ctx context.Context, policy protocol.HostExposu
 	if policy.UpdatedAt.IsZero() {
 		policy.UpdatedAt = time.Now().UTC()
 	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(policy.ExternalTargets) > 0 {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT agent_id, payload_json FROM host_policies WHERE agent_id != ?`,
+			policy.AgentID,
+		)
+		if err != nil {
+			return err
+		}
+		claimed := make(map[string]string)
+		for rows.Next() {
+			var otherAgent, raw string
+			if err := rows.Scan(&otherAgent, &raw); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			var otherPol protocol.HostExposurePolicy
+			if err := json.Unmarshal([]byte(raw), &otherPol); err == nil {
+				for _, t := range otherPol.ExternalTargets {
+					claimed[strings.ToLower(strings.TrimSpace(t))] = otherAgent
+				}
+			}
+		}
+		_ = rows.Close()
+
+		for _, t := range policy.ExternalTargets {
+			norm := strings.ToLower(strings.TrimSpace(t))
+			if owner, exists := claimed[norm]; exists {
+				return fmt.Errorf("%w: %q already assigned to %q", ErrPolicyTargetConflict, t, owner)
+			}
+		}
+	}
+
 	raw, err := json.Marshal(policy)
 	if err != nil {
 		return fmt.Errorf("store: marshal HostExposurePolicy: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO host_policies (agent_id, payload_json, updated_at)
 		 VALUES (?, ?, ?)
 		 ON CONFLICT(agent_id) DO UPDATE SET
 		   payload_json = excluded.payload_json,
 		   updated_at   = excluded.updated_at`,
 		policy.AgentID, string(raw), formatTime(policy.UpdatedAt),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetHostPolicy retrieves the configured HostExposurePolicy for agentID.
@@ -382,7 +589,7 @@ func (s *Store) GetHostPolicy(ctx context.Context, agentID string) (*protocol.Ho
 	return &pol, nil
 }
 
-// ListHostPolicies returns all configured HostExposurePolicy records.
+// ListHostPolicies returns all configured HostExposurePolicy records ordered by agent_id.
 func (s *Store) ListHostPolicies(ctx context.Context) ([]protocol.HostExposurePolicy, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT payload_json FROM host_policies ORDER BY agent_id ASC`,
@@ -458,7 +665,7 @@ func (s *Store) ClaimRemediationTasks(ctx context.Context, agentID string, limit
 	rows, err := tx.QueryContext(ctx,
 		`SELECT task_id, payload_json FROM remediation_tasks
 		 WHERE target_agent_id = ? AND status = ?
-		 ORDER BY created_at ASC LIMIT ?`,
+		 ORDER BY created_at ASC, task_id ASC LIMIT ?`,
 		agentID, TaskStateQueued, limit,
 	)
 	if err != nil {
@@ -502,8 +709,9 @@ func (s *Store) ClaimRemediationTasks(ctx context.Context, agentID string, limit
 	return tasks, nil
 }
 
-// CompleteRemediationTask records terminal execution outcome reported by starfort
-// and returns the original SignedRemediationTask payload.
+// CompleteRemediationTask records terminal execution outcome reported by starfort.
+// Enforces write-once state transition strictly from TaskStateDispatched -> (succeeded|failed),
+// preventing duplicate completions from flooding verification jobs or rewriting history.
 func (s *Store) CompleteRemediationTask(ctx context.Context, res protocol.RemediationTaskResult) (*protocol.SignedRemediationTask, error) {
 	if err := res.Validate(); err != nil {
 		return nil, err
@@ -514,11 +722,11 @@ func (s *Store) CompleteRemediationTask(ctx context.Context, res protocol.Remedi
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var targetAgent, raw string
+	var targetAgent, curStatus, raw string
 	err = tx.QueryRowContext(ctx,
-		`SELECT target_agent_id, payload_json FROM remediation_tasks WHERE task_id = ?`,
+		`SELECT target_agent_id, status, payload_json FROM remediation_tasks WHERE task_id = ?`,
 		res.TaskID,
-	).Scan(&targetAgent, &raw)
+	).Scan(&targetAgent, &curStatus, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -527,6 +735,12 @@ func (s *Store) CompleteRemediationTask(ctx context.Context, res protocol.Remedi
 	}
 	if targetAgent != res.AgentID {
 		return nil, fmt.Errorf("%w: task %q bound to %q, reported by %q", ErrTaskOwnership, res.TaskID, targetAgent, res.AgentID)
+	}
+	if curStatus == TaskStateSucceeded || curStatus == TaskStateFailed {
+		return nil, fmt.Errorf("%w: task %q already in %q state", ErrTaskAlreadyCompleted, res.TaskID, curStatus)
+	}
+	if curStatus != TaskStateDispatched {
+		return nil, fmt.Errorf("%w: task %q is in %q state", ErrInvalidTaskState, res.TaskID, curStatus)
 	}
 
 	var task protocol.SignedRemediationTask
@@ -537,8 +751,8 @@ func (s *Store) CompleteRemediationTask(ctx context.Context, res protocol.Remedi
 	_, err = tx.ExecContext(ctx,
 		`UPDATE remediation_tasks
 		 SET status = ?, result_detail = ?, completed_at = ?
-		 WHERE task_id = ?`,
-		string(res.Status), res.Detail, formatTime(res.CompletedAt), res.TaskID,
+		 WHERE task_id = ? AND status = ?`,
+		string(res.Status), res.Detail, formatTime(res.CompletedAt), res.TaskID, TaskStateDispatched,
 	)
 	if err != nil {
 		return nil, err
@@ -612,10 +826,11 @@ func (s *Store) EnqueuePerimeterJob(ctx context.Context, job protocol.PerimeterA
 	return nil
 }
 
-// ClaimPerimeterJobs atomically leases up to limit queued perimeter audit jobs to sapperAgentID.
+// ClaimPerimeterJobs atomically leases queued (or expired-lease) perimeter audit jobs to
+// sapperAgentID while capping concurrent active leases per sapper to prevent queue draining.
 func (s *Store) ClaimPerimeterJobs(ctx context.Context, sapperAgentID string, limit int, now time.Time) ([]protocol.PerimeterAuditJob, error) {
-	if limit <= 0 {
-		limit = 5
+	if limit <= 0 || limit > MaxActiveLeasesPerSapper {
+		limit = MaxActiveLeasesPerSapper
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -623,11 +838,41 @@ func (s *Store) ClaimPerimeterJobs(ctx context.Context, sapperAgentID string, li
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	expiryCutoff := formatTime(now.Add(-PerimeterJobLeaseTTL))
+	sameAgentReclaimCutoff := formatTime(now.Add(-SameSapperReclaimCooldown))
+
+	// Enforce per-sapper active lease ceiling so a single rogue sapper cannot drain the queue.
+	var activeLeases int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM perimeter_jobs
+		 WHERE status = ? AND leased_by = ? AND leased_at > ?`,
+		JobStateLeased, sapperAgentID, expiryCutoff,
+	).Scan(&activeLeases); err != nil {
+		return nil, err
+	}
+	remaining := MaxActiveLeasesPerSapper - activeLeases
+	if remaining <= 0 {
+		return []protocol.PerimeterAuditJob{}, nil
+	}
+	if limit > remaining {
+		limit = remaining
+	}
+
+	// Anti-starvation rule:
+	// - Fresh queued jobs are eligible immediately.
+	// - Expired leases abandoned by a DIFFERENT sapper are eligible after PerimeterJobLeaseTTL (3m).
+	// - Expired leases abandoned by THIS SAME sapper are held in cooldown until SameSapperReclaimCooldown (9m),
+	//   preventing a fast-polling rogue sapper from repeatedly re-leasing and starving the oldest job.
 	rows, err := tx.QueryContext(ctx,
 		`SELECT job_id, payload_json FROM perimeter_jobs
 		 WHERE status = ?
-		 ORDER BY created_at ASC LIMIT ?`,
-		JobStateQueued, limit,
+		    OR (status = ? AND leased_by != ? AND leased_at <= ?)
+		    OR (status = ? AND leased_by = ?  AND leased_at <= ?)
+		 ORDER BY created_at ASC, job_id ASC LIMIT ?`,
+		JobStateQueued,
+		JobStateLeased, sapperAgentID, expiryCutoff,
+		JobStateLeased, sapperAgentID, sameAgentReclaimCutoff,
+		limit,
 	)
 	if err != nil {
 		return nil, err
@@ -707,15 +952,19 @@ func (s *Store) ListPerimeterJobs(ctx context.Context) ([]PerimeterJobRecord, er
 	return out, rows.Err()
 }
 
-// SavePerimeterReport stores a PerimeterAuditReport submitted by sapper and marks
-// its corresponding PerimeterAuditJob completed.
-func (s *Store) SavePerimeterReport(ctx context.Context, report protocol.PerimeterAuditReport) error {
+// SavePerimeterReport enforces strict job authorization and write-once semantics:
+//  1. report.JobID must exist in perimeter_jobs.
+//  2. The job must currently be in JobStateLeased (not queued and not already completed).
+//  3. The job must be leased to report.AgentID (matching the authenticated sapper CN)
+//     with an unexpired lease.
+//  4. report.TargetHost must match the job's target_host.
+//  5. Reports are write-once (no ON CONFLICT overwrite) and ordered strictly by server receipt sequence.
+func (s *Store) SavePerimeterReport(ctx context.Context, report protocol.PerimeterAuditReport, serverNow time.Time) error {
 	if err := report.Validate(); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(report)
-	if err != nil {
-		return fmt.Errorf("store: marshal PerimeterAuditReport: %w", err)
+	if serverNow.IsZero() {
+		serverNow = time.Now().UTC()
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -724,27 +973,59 @@ func (s *Store) SavePerimeterReport(ctx context.Context, report protocol.Perimet
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	nowStr := formatTime(time.Now().UTC())
-	auditedStr := formatTime(report.AuditedAt)
+	var jobTarget, jobStatus, leasedBy, leasedAtStr string
+	err = tx.QueryRowContext(ctx,
+		`SELECT target_host, status, leased_by, leased_at FROM perimeter_jobs WHERE job_id = ?`,
+		report.JobID,
+	).Scan(&jobTarget, &jobStatus, &leasedBy, &leasedAtStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
 
+	if jobStatus == JobStateCompleted {
+		return fmt.Errorf("%w: job %q", ErrJobAlreadyCompleted, report.JobID)
+	}
+	if jobStatus != JobStateLeased {
+		return fmt.Errorf("%w: job %q is %q", ErrInvalidJobState, report.JobID, jobStatus)
+	}
+	if leasedBy != report.AgentID {
+		return fmt.Errorf("%w: job %q leased to %q, submitted by %q", ErrJobLeaseMismatch, report.JobID, leasedBy, report.AgentID)
+	}
+	if leasedAt, err := parseTime(leasedAtStr); err == nil {
+		if serverNow.Sub(leasedAt) > PerimeterJobLeaseTTL {
+			return fmt.Errorf("%w: lease for job %q expired", ErrInvalidJobState, report.JobID)
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(jobTarget), strings.TrimSpace(report.TargetHost)) {
+		return fmt.Errorf("%w: job target %q vs report target %q", ErrJobTargetMismatch, jobTarget, report.TargetHost)
+	}
+
+	// Stamp report with authoritative server receipt time so sapper-supplied future
+	// timestamps can never poison ordering or correlation expiry checks.
+	report.TargetHost = jobTarget
+	report.AuditedAt = serverNow.UTC()
+
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return fmt.Errorf("store: marshal PerimeterAuditReport: %w", err)
+	}
+
+	serverTimeStr := formatTime(serverNow)
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO perimeter_reports (job_id, agent_id, target_host, audited_at, payload_json, stored_at)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(job_id) DO UPDATE SET
-		   agent_id     = excluded.agent_id,
-		   target_host  = excluded.target_host,
-		   audited_at   = excluded.audited_at,
-		   payload_json = excluded.payload_json,
-		   stored_at    = excluded.stored_at`,
-		report.JobID, report.AgentID, report.TargetHost, auditedStr, string(raw), nowStr,
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		report.JobID, report.AgentID, report.TargetHost, serverTimeStr, string(raw), serverTimeStr,
 	)
 	if err != nil {
-		return fmt.Errorf("store: upsert perimeter report: %w", err)
+		return fmt.Errorf("store: insert perimeter report: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`UPDATE perimeter_jobs SET status = ?, completed_at = ? WHERE job_id = ?`,
-		JobStateCompleted, auditedStr, report.JobID,
+		`UPDATE perimeter_jobs SET status = ?, completed_at = ? WHERE job_id = ? AND status = ?`,
+		JobStateCompleted, serverTimeStr, report.JobID, JobStateLeased,
 	)
 	if err != nil {
 		return fmt.Errorf("store: complete perimeter job: %w", err)
@@ -752,25 +1033,25 @@ func (s *Store) SavePerimeterReport(ctx context.Context, report protocol.Perimet
 	return tx.Commit()
 }
 
-// ListLatestPerimeterReports returns the most recent PerimeterAuditReport per target_host.
+// ListLatestPerimeterReports returns the most recent PerimeterAuditReport per target_host
+// ordered strictly by server-assigned monotonic report_seq (never by sapper-supplied audited_at).
 func (s *Store) ListLatestPerimeterReports(ctx context.Context) ([]protocol.PerimeterAuditReport, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT r.payload_json
 		 FROM perimeter_reports r
 		 INNER JOIN (
-		   SELECT target_host, MAX(audited_at) AS max_audited
+		   SELECT LOWER(target_host) AS norm_target, MAX(report_seq) AS max_seq
 		   FROM perimeter_reports
-		   GROUP BY target_host
+		   GROUP BY LOWER(target_host)
 		 ) latest
-		 ON r.target_host = latest.target_host AND r.audited_at = latest.max_audited
-		 ORDER BY r.target_host ASC`,
+		 ON r.report_seq = latest.max_seq
+		 ORDER BY LOWER(r.target_host) ASC`,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	seenTargets := make(map[string]struct{})
 	var out []protocol.PerimeterAuditReport
 	for rows.Next() {
 		var raw string
@@ -781,10 +1062,6 @@ func (s *Store) ListLatestPerimeterReports(ctx context.Context) ([]protocol.Peri
 		if err := json.Unmarshal([]byte(raw), &rep); err != nil {
 			return nil, err
 		}
-		if _, dup := seenTargets[rep.TargetHost]; dup {
-			continue
-		}
-		seenTargets[rep.TargetHost] = struct{}{}
 		out = append(out, rep)
 	}
 	return out, rows.Err()
@@ -821,8 +1098,8 @@ func (s *Store) UpsertFinding(ctx context.Context, f protocol.SecurityFinding) e
 		 ON CONFLICT(finding_id) DO UPDATE SET
 		   severity           = excluded.severity,
 		   status             = excluded.status,
-		   agent_id           = CASE WHEN excluded.agent_id != '' THEN excluded.agent_id ELSE security_findings.agent_id END,
-		   hostname           = CASE WHEN excluded.hostname != '' THEN excluded.hostname ELSE security_findings.hostname END,
+		   agent_id           = excluded.agent_id,
+		   hostname           = excluded.hostname,
 		   title              = excluded.title,
 		   description        = excluded.description,
 		   last_seen_at       = excluded.last_seen_at,

@@ -1,7 +1,7 @@
 // Package executor implements starfort's cryptographically verified, allowlisted
 // defensive remediation task executor. It enforces read-only mode by default,
 // offline Ed25519 signature verification, target binding, expiration & replay
-// protection, local allowlist checks, and shell-free exec.CommandContext execution.
+// protection, local allowlist checks, and shell-free absolute-path command execution.
 package executor
 
 import (
@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,12 +26,17 @@ import (
 	"github.com/tekdwn/Vauban/pkg/protocol"
 )
 
+// DefaultPackageUpdateTimeout provides an extended execution window for package
+// managers so apt-get/dnf are not killed mid-transaction leaving dpkg unconfigured.
+const DefaultPackageUpdateTimeout = 5 * time.Minute
+
 // Sentinel errors returned by Executor.
 var (
-	ErrReadOnlyMode    = errors.New("starfort/executor: remediation rejected in --read-only mode")
-	ErrNotAllowlisted  = errors.New("starfort/executor: target resource is not permitted by local allowlist")
-	ErrForbiddenBinary = errors.New("starfort/executor: shell interpreter invocation is forbidden")
-	ErrUnsafeArgument  = errors.New("starfort/executor: unsafe or malformed command argument")
+	ErrReadOnlyMode           = errors.New("starfort/executor: remediation rejected in --read-only mode")
+	ErrNonceStatePathRequired = errors.New("starfort/executor: nonce_state_path is mandatory when --read-only=false")
+	ErrNotAllowlisted         = errors.New("starfort/executor: target resource is not permitted by local allowlist")
+	ErrForbiddenBinary        = errors.New("starfort/executor: shell interpreter invocation is forbidden")
+	ErrUnsafeArgument         = errors.New("starfort/executor: unsafe or malformed command argument")
 )
 
 var forbiddenShellBinaries = map[string]struct{}{
@@ -46,36 +52,71 @@ var forbiddenShellBinaries = map[string]struct{}{
 	"pwsh":       {},
 }
 
-// CommandRunner executes an allowlisted binary with explicit arguments (never a shell).
+// trustedRemediationBinaries maps each compiled remediation tool to verified absolute
+// system paths so execution never relies on the parent process's untrusted PATH.
+var trustedRemediationBinaries = map[string][]string{
+	"/usr/bin/systemctl":  {"/usr/bin/systemctl", "/bin/systemctl"},
+	"/usr/bin/apt-get":    {"/usr/bin/apt-get"},
+	"/usr/bin/dnf":        {"/usr/bin/dnf"},
+	"/usr/sbin/ufw":       {"/usr/sbin/ufw", "/sbin/ufw"},
+	"/usr/sbin/iptables":  {"/usr/sbin/iptables", "/sbin/iptables"},
+	"/usr/sbin/ip6tables": {"/usr/sbin/ip6tables", "/sbin/ip6tables"},
+}
+
+// CommandRunner executes an allowlisted binary via its absolute path with explicit arguments.
 type CommandRunner interface {
 	Run(ctx context.Context, binary string, args ...string) ([]byte, error)
 }
 
-// ExecRunner executes binaries directly via os/exec.CommandContext with sanitized environment
-// and an explicit block against shell interpreters.
+// ExecRunner executes binaries directly via os/exec.CommandContext using verified
+// absolute system paths (never searching PATH and never invoking a shell).
 type ExecRunner struct{}
 
-// Run executes binary with args via exec.CommandContext without shell interpolation.
+// Run resolves binary against trustedRemediationBinaries, verifies it is not group/world-writable,
+// and executes it via exec.CommandContext.
 func (ExecRunner) Run(ctx context.Context, binary string, args ...string) ([]byte, error) {
 	if err := ValidateArgv(binary, args...); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	candidates, ok := trustedRemediationBinaries[binary]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q is not in compiled trusted binary table", ErrUnsafeArgument, binary)
+	}
+	var resolved string
+	for _, absPath := range candidates {
+		info, err := os.Stat(absPath)
+		if err == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || (info.Mode().Perm()&0o022) == 0) {
+			resolved = absPath
+			break
+		}
+	}
+	if resolved == "" {
+		return nil, fmt.Errorf("starfort/executor: trusted binary %q not found on host", binary)
+	}
+	cmd := exec.CommandContext(ctx, resolved, args...)
+	cmd.Env = []string{
+		"LC_ALL=C",
+		"DEBIAN_FRONTEND=noninteractive",
+		"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	}
 	return cmd.CombinedOutput()
 }
 
-// ValidateArgv ensures binary is not a shell interpreter and that neither binary nor any
-// argument contains NUL/newline/control characters or shell metacharacters.
+// ValidateArgv ensures binary is an explicit absolute path, is not a shell interpreter,
+// and that neither binary nor any argument contains control characters or shell metacharacters.
 func ValidateArgv(binary string, args ...string) error {
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(binary)))
+	trimmed := strings.TrimSpace(binary)
+	base := strings.ToLower(filepath.Base(trimmed))
 	if base == "" || base == "." {
 		return fmt.Errorf("%w: empty binary", ErrUnsafeArgument)
 	}
 	if _, forbidden := forbiddenShellBinaries[base]; forbidden {
 		return fmt.Errorf("%w: %q", ErrForbiddenBinary, binary)
 	}
-	if protocol.ContainsShellMetacharacters(binary) {
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("%w: binary %q must be an absolute path", ErrUnsafeArgument, binary)
+	}
+	if protocol.ContainsShellMetacharacters(trimmed) {
 		return fmt.Errorf("%w: metacharacter in binary %q", ErrUnsafeArgument, binary)
 	}
 	for i, arg := range args {
@@ -107,7 +148,7 @@ func WithClock(nowFn func() time.Time) Option {
 	}
 }
 
-// WithNonceStateFile enables on-disk persistence of executed nonces and task IDs
+// WithNonceStateFile configures on-disk persistence of executed nonces and task IDs
 // so replay mitigation survives starfort daemon restarts.
 func WithNonceStateFile(path string) Option {
 	return func(e *Executor) {
@@ -115,7 +156,7 @@ func WithNonceStateFile(path string) Option {
 	}
 }
 
-// WithCommandTimeout sets the maximum execution duration per remediation action.
+// WithCommandTimeout sets the default execution duration for service/firewall remediation actions.
 func WithCommandTimeout(d time.Duration) Option {
 	return func(e *Executor) {
 		if d > 0 {
@@ -139,6 +180,7 @@ type Executor struct {
 	runner         CommandRunner
 	nowFn          func() time.Time
 	cmdTimeout     time.Duration
+	pkgTimeout     time.Duration
 	nonceStatePath string
 
 	mu            sync.Mutex
@@ -146,8 +188,6 @@ type Executor struct {
 }
 
 // New constructs a task Executor bound to agentID and adminPub.
-// Note: readOnly is an explicit required parameter (defaulting to true at the CLI layer)
-// so callers must consciously opt in to remediation execution.
 func New(
 	agentID string,
 	adminPub ed25519.PublicKey,
@@ -155,7 +195,7 @@ func New(
 	allowlist config.RemediationAllowlist,
 	opts ...Option,
 ) (*Executor, error) {
-	if strings.TrimSpace(agentID) == "" || protocol.ContainsShellMetacharacters(agentID) {
+	if !protocol.IsValidIdentifier(agentID) {
 		return nil, fmt.Errorf("%w: agent_id=%q", protocol.ErrInvalidIdentifier, agentID)
 	}
 	if allowlist.PackageManager == "" {
@@ -172,6 +212,7 @@ func New(
 		runner:     ExecRunner{},
 		nowFn:      time.Now,
 		cmdTimeout: config.DefaultCommandTimeout,
+		pkgTimeout: DefaultPackageUpdateTimeout,
 		persistedSeen: persistedNonceState{
 			Nonces: make(map[string]time.Time),
 			Tasks:  make(map[string]time.Time),
@@ -206,8 +247,7 @@ func (e *Executor) ReadOnly() bool {
 	return e.readOnly
 }
 
-// Execute runs ExecuteTask and packages the outcome as a protocol.RemediationTaskResult
-// suitable for reporting back to vauban-server.
+// Execute runs ExecuteTask and packages the outcome as a protocol.RemediationTaskResult.
 func (e *Executor) Execute(ctx context.Context, task protocol.SignedRemediationTask) protocol.RemediationTaskResult {
 	detail, err := e.ExecuteTask(ctx, task)
 	now := e.nowFn().UTC()
@@ -232,23 +272,18 @@ func (e *Executor) Execute(ctx context.Context, task protocol.SignedRemediationT
 // ExecuteTask enforces read-only mode, Ed25519 signature + target + expiry + replay checks,
 // local allowlist validation, and parameterized shell-free command execution.
 func (e *Executor) ExecuteTask(ctx context.Context, task protocol.SignedRemediationTask) (string, error) {
-	// 1. Read-only mode gate (enabled by default on starfort daemon).
 	if e.readOnly {
 		return "", ErrReadOnlyMode
 	}
 
-	// 2. Cryptographic Ed25519 signature, strict parameter regex, target_agent_id,
-	//    timestamp expiry/skew, and in-memory replay verification.
 	if err := e.verifier.Verify(&task); err != nil {
 		return "", err
 	}
 
-	// 3. Persistent replay state check (if NonceStatePath is configured).
 	if err := e.recordPersistentNonce(task.Nonce, task.TaskID, task.ExpiresAt.UTC()); err != nil {
 		return "", err
 	}
 
-	// 4. Local allowlist & fixed-argv command construction (zero shell interpolation).
 	binary, args, summary, err := e.buildAllowlistedCommand(task)
 	if err != nil {
 		return "", err
@@ -257,7 +292,11 @@ func (e *Executor) ExecuteTask(ctx context.Context, task protocol.SignedRemediat
 		return "", err
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, e.cmdTimeout)
+	timeout := e.cmdTimeout
+	if task.Action == protocol.ActionUpdatePackage && e.pkgTimeout > timeout {
+		timeout = e.pkgTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	if _, err := e.runner.Run(runCtx, binary, args...); err != nil {
@@ -282,7 +321,7 @@ func (e *Executor) buildAllowlistedCommand(task protocol.SignedRemediationTask) 
 		if !slices.Contains(e.allowlist.AllowedServices, params.UnitName) {
 			return "", nil, "", fmt.Errorf("%w: service %q not in allowed_services", ErrNotAllowlisted, params.UnitName)
 		}
-		return "systemctl",
+		return "/usr/bin/systemctl",
 			[]string{"reload", "--", params.UnitName},
 			fmt.Sprintf("reloaded service %s", params.UnitName),
 			nil
@@ -295,23 +334,35 @@ func (e *Executor) buildAllowlistedCommand(task protocol.SignedRemediationTask) 
 		if err := params.Validate(); err != nil {
 			return "", nil, "", err
 		}
-		if strings.HasPrefix(params.PackageName, "-") || strings.HasPrefix(params.TargetVersion, "-") {
-			return "", nil, "", fmt.Errorf("%w: leading hyphen in package parameters", ErrUnsafeArgument)
+		if strings.HasPrefix(params.PackageName, "-") || strings.HasPrefix(params.TargetVersion, "-") ||
+			strings.HasSuffix(params.PackageName, "+") || strings.HasSuffix(params.PackageName, "-") ||
+			strings.HasSuffix(params.TargetVersion, "+") || strings.HasSuffix(params.TargetVersion, "-") {
+			return "", nil, "", fmt.Errorf("%w: package modifier prefix/suffix rejected", ErrUnsafeArgument)
 		}
 		if !slices.Contains(e.allowlist.AllowedPackages, params.PackageName) {
 			return "", nil, "", fmt.Errorf("%w: package %q not in allowed_packages", ErrNotAllowlisted, params.PackageName)
 		}
 		switch e.allowlist.PackageManager {
 		case "dnf":
+			// TargetVersion is guaranteed by protocol.UpdatePackageParams.Validate() to start
+			// with a digit 0-9, eliminating subpackage name ambiguity in <name>-<version>.
 			spec := params.PackageName + "-" + params.TargetVersion
-			return "dnf",
-				[]string{"upgrade", "-y", "--", spec},
+			return "/usr/bin/dnf",
+				[]string{"upgrade", "-y", "--setopt=install_weak_deps=False", "--", spec},
 				fmt.Sprintf("updated package %s to %s via dnf", params.PackageName, params.TargetVersion),
 				nil
 		default: // "apt"
 			spec := params.PackageName + "=" + params.TargetVersion
-			return "apt-get",
-				[]string{"install", "-y", "--only-upgrade", "--", spec},
+			return "/usr/bin/apt-get",
+				[]string{
+					"install",
+					"-y",
+					"--only-upgrade",
+					"-o", "Dpkg::Options::=--force-confdef",
+					"-o", "Dpkg::Options::=--force-confold",
+					"--",
+					spec,
+				},
 				fmt.Sprintf("updated package %s to %s via apt-get", params.PackageName, params.TargetVersion),
 				nil
 		}
@@ -335,30 +386,39 @@ func (e *Executor) buildAllowlistedCommand(task protocol.SignedRemediationTask) 
 
 		switch e.allowlist.FirewallBackend {
 		case "iptables":
-			bin := "iptables"
+			bin := "/usr/sbin/iptables"
 			if prefix.Addr().Is6() {
-				bin = "ip6tables"
+				bin = "/usr/sbin/ip6tables"
 			}
 			chain := "INPUT"
 			if params.Direction == protocol.FirewallDirectionOutbound {
 				chain = "OUTPUT"
 			}
-			jump := "DROP"
-			if params.Decision == protocol.FirewallDecisionAllow {
-				jump = "ACCEPT"
+			if params.Decision == protocol.FirewallDecisionDeny {
+				// Insert DROP rules at position 1 so they evaluate ahead of existing ACCEPT rules.
+				return bin,
+					[]string{"-I", chain, "1", "-p", string(params.Protocol), "-s", prefix.String(), "--dport", portStr, "-j", "DROP"},
+					fmt.Sprintf("inserted %s DROP rule at top of %s on %s/%s from %s", filepath.Base(bin), chain, portStr, params.Protocol, prefix.String()),
+					nil
 			}
 			return bin,
-				[]string{"-A", chain, "-p", string(params.Protocol), "-s", prefix.String(), "--dport", portStr, "-j", jump},
-				fmt.Sprintf("applied %s %s rule on %s/%s from %s", bin, jump, portStr, params.Protocol, prefix.String()),
+				[]string{"-A", chain, "-p", string(params.Protocol), "-s", prefix.String(), "--dport", portStr, "-j", "ACCEPT"},
+				fmt.Sprintf("appended %s ACCEPT rule to %s on %s/%s from %s", filepath.Base(bin), chain, portStr, params.Protocol, prefix.String()),
 				nil
 		default: // "ufw"
 			dirArg := "in"
 			if params.Direction == protocol.FirewallDirectionOutbound {
 				dirArg = "out"
 			}
-			return "ufw",
-				[]string{string(params.Decision), dirArg, "proto", string(params.Protocol), "from", prefix.String(), "to", "any", "port", portStr},
-				fmt.Sprintf("applied ufw %s %s rule on %s/%s from %s", params.Decision, dirArg, portStr, params.Protocol, prefix.String()),
+			if params.Decision == protocol.FirewallDecisionDeny {
+				return "/usr/sbin/ufw",
+					[]string{"insert", "1", "deny", dirArg, "proto", string(params.Protocol), "from", prefix.String(), "to", "any", "port", portStr},
+					fmt.Sprintf("inserted ufw deny %s rule on %s/%s from %s", dirArg, portStr, params.Protocol, prefix.String()),
+					nil
+			}
+			return "/usr/sbin/ufw",
+				[]string{"allow", dirArg, "proto", string(params.Protocol), "from", prefix.String(), "to", "any", "port", portStr},
+				fmt.Sprintf("applied ufw allow %s rule on %s/%s from %s", dirArg, portStr, params.Protocol, prefix.String()),
 				nil
 		}
 

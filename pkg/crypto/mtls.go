@@ -17,12 +17,19 @@ var (
 // BuildServerTLSConfig constructs a strict TLS 1.3 mTLS server configuration enforcing
 // tls.RequireAndVerifyClientCert against caPool and verifying that the server certificate
 // itself has OU=server.
-//
-// If allowedClientRoles is omitted, both RoleStarfort and RoleSapper client certificates
-// are accepted at the TLS handshake layer (while OU=server or unrecognized OUs are rejected).
-// If allowedClientRoles is provided, only those specific client roles are permitted to
-// complete the TLS handshake.
 func BuildServerTLSConfig(caPool *x509.CertPool, serverCert tls.Certificate, allowedClientRoles ...CertRole) (*tls.Config, error) {
+	return BuildServerTLSConfigWithRevocation(caPool, serverCert, nil, allowedClientRoles...)
+}
+
+// BuildServerTLSConfigWithRevocation constructs a strict TLS 1.3 mTLS server configuration
+// with an optional certificate revocation callback invoked on the verified leaf client certificate
+// during the TLS handshake.
+func BuildServerTLSConfigWithRevocation(
+	caPool *x509.CertPool,
+	serverCert tls.Certificate,
+	isRevoked func(*x509.Certificate) bool,
+	allowedClientRoles ...CertRole,
+) (*tls.Config, error) {
 	if caPool == nil {
 		return nil, fmt.Errorf("%w: nil CA certificate pool", ErrInvalidTLSConfig)
 	}
@@ -57,24 +64,49 @@ func BuildServerTLSConfig(caPool *x509.CertPool, serverCert tls.Certificate, all
 			if len(cs.PeerCertificates) == 0 {
 				return ErrMissingPeerCert
 			}
-			_, err := AuthorizeCertRole(cs.PeerCertificates[0], permitted...)
-			return err
+			peerLeaf := cs.PeerCertificates[0]
+			if _, err := AuthorizeCertRole(peerLeaf, permitted...); err != nil {
+				return err
+			}
+			if isRevoked != nil && isRevoked(peerLeaf) {
+				return ErrCertificateRevoked
+			}
+			return nil
 		},
 	}, nil
 }
 
 // BuildClientTLSConfig constructs a strict TLS 1.3 mTLS client configuration for
-// starfort or sapper agents. It validates that clientCert carries a valid client role
-// (role:starfort or role:sapper) and verifies during the TLS handshake that the peer
-// server certificate carries OU=server.
+// starfort or sapper agents using a static client certificate.
 func BuildClientTLSConfig(caPool *x509.CertPool, clientCert tls.Certificate, serverName string) (*tls.Config, error) {
+	c := clientCert
+	return BuildDynamicClientTLSConfig(caPool, func() (*tls.Certificate, error) {
+		return &c, nil
+	}, serverName)
+}
+
+// BuildDynamicClientTLSConfig constructs a strict TLS 1.3 mTLS client configuration that
+// invokes getCert on each handshake via GetClientCertificate, allowing agents to hot-reload
+// renewed short-lived certificates without restarting.
+func BuildDynamicClientTLSConfig(
+	caPool *x509.CertPool,
+	getCert func() (*tls.Certificate, error),
+	serverName string,
+) (*tls.Config, error) {
 	if caPool == nil {
 		return nil, fmt.Errorf("%w: nil CA certificate pool", ErrInvalidTLSConfig)
 	}
 	if serverName == "" {
 		return nil, fmt.Errorf("%w: serverName is required for strict hostname verification", ErrInvalidTLSConfig)
 	}
-	leaf, err := parseLeafCertificate(&clientCert)
+	if getCert == nil {
+		return nil, fmt.Errorf("%w: nil getCert callback", ErrInvalidTLSConfig)
+	}
+	initialCert, err := getCert()
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := parseLeafCertificate(initialCert)
 	if err != nil {
 		return nil, err
 	}
@@ -83,11 +115,24 @@ func BuildClientTLSConfig(caPool *x509.CertPool, clientCert tls.Certificate, ser
 	}
 
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		MaxVersion:   tls.VersionTLS13,
-		RootCAs:      caPool,
-		Certificates: []tls.Certificate{clientCert},
-		ServerName:   serverName,
+		MinVersion: tls.VersionTLS13,
+		MaxVersion: tls.VersionTLS13,
+		RootCAs:    caPool,
+		ServerName: serverName,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := getCert()
+			if err != nil {
+				return nil, err
+			}
+			l, err := parseLeafCertificate(cert)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := AuthorizeCertRole(l, RoleStarfort, RoleSapper); err != nil {
+				return nil, err
+			}
+			return cert, nil
+		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if cs.Version != tls.VersionTLS13 {
 				return ErrTLSVersionMismatch

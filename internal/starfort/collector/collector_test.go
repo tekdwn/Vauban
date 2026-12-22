@@ -83,19 +83,20 @@ type fakeCollectorRunner struct {
 }
 
 func (f *fakeCollectorRunner) Run(_ context.Context, binary string, args ...string) ([]byte, error) {
-	if binary == "sh" || binary == "bash" || strings.Contains(binary, "sh") {
-		return nil, errors.New("unexpected shell invocation")
+	base := filepath.Base(binary)
+	if base == "sh" || base == "bash" || !strings.HasPrefix(binary, "/") {
+		return nil, errors.New("expected verified absolute non-shell binary path")
 	}
 	f.calls = append(f.calls, binary+" "+strings.Join(args, " "))
 	switch binary {
-	case "systemctl":
+	case "/usr/bin/systemctl":
 		return f.units, nil
-	case "dpkg-query":
+	case "/usr/bin/dpkg-query":
 		if f.dpkg != nil {
 			return f.dpkg, nil
 		}
 		return nil, errors.New("dpkg-query not installed")
-	case "rpm":
+	case "/usr/bin/rpm":
 		if f.rpm != nil {
 			return f.rpm, nil
 		}

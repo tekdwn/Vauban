@@ -1,10 +1,15 @@
-// Package guard enforces sapper's local target scope allowlist, DNS TXT ownership
-// verification (_vauban-verify.<domain>), and post-resolution DNS rebinding protection
+// Package guard enforces sapper's local target scope allowlist, deterministic
+// per-domain DNS TXT ownership verification (_vauban-verify.<domain>), and
+// post-resolution DNS rebinding protection against all IANA special-use ranges
 // before any network probe is allowed to execute (Invariant 4).
 package guard
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -22,14 +27,62 @@ const OwnershipTXTPrefix = "_vauban-verify."
 var (
 	ErrEmptyAllowlist              = errors.New("sapper/guard: allowed_targets cannot be empty")
 	ErrInvalidAllowlistEntry       = errors.New("sapper/guard: invalid entry in allowed_targets")
-	ErrInvalidOwnershipToken       = errors.New("sapper/guard: ownership_txt_token is required")
+	ErrInvalidOwnershipToken       = errors.New("sapper/guard: ownership_txt_token secret is required")
 	ErrTargetOutOfScope            = errors.New("sapper/guard: target falls outside local allowed_targets")
 	ErrRawIPDisallowed             = errors.New("sapper/guard: raw IP target requires explicit allow_raw_ip_without_txt override")
 	ErrOwnershipVerificationFailed = errors.New("sapper/guard: _vauban-verify DNS TXT ownership check failed")
-	ErrDNSRebindingBlocked         = errors.New("sapper/guard: domain resolved to disallowed internal/non-public IP address")
+	ErrDNSRebindingBlocked         = errors.New("sapper/guard: domain resolved to disallowed internal/special-use IP address")
 )
 
 var reDomain = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+// specialUsePrefixes enumerates non-globally-routable IPv4 and IPv6 IANA special-use blocks
+// (RFC 6890 / RFC 6598 / RFC 2544 / RFC 6052 / RFC 3056) blocked against DNS rebinding.
+// Note: RFC 5737 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) and RFC 3849 (2001:db8::/32)
+// documentation prefixes are intentionally omitted so unit tests can model public routing safely.
+var specialUsePrefixes = mustParsePrefixes(
+	"0.0.0.0/8",      // "This host on this network" (RFC 1122)
+	"10.0.0.0/8",     // Private-Use (RFC 1918)
+	"100.64.0.0/10",  // Shared Address Space / CGNAT (RFC 6598)
+	"127.0.0.0/8",    // Loopback (RFC 1122)
+	"169.254.0.0/16", // Link-Local & Cloud IMDS (RFC 3927)
+	"172.16.0.0/12",  // Private-Use (RFC 1918)
+	"192.0.0.0/24",   // IETF Protocol Assignments (RFC 6890)
+	"192.168.0.0/16", // Private-Use (RFC 1918)
+	"198.18.0.0/15",  // Benchmarking (RFC 2544)
+	"224.0.0.0/4",    // Multicast (RFC 5771)
+	"240.0.0.0/4",    // Reserved Class E & Limited Broadcast (RFC 1112 / RFC 919)
+	"::/96",          // Deprecated IPv4-compatible IPv6 (::a.b.c.d), ::/128, and ::1/128
+	"64:ff9b::/96",   // IPv4-IPv6 Translation NAT64 Well-Known Prefix (RFC 6052)
+	"64:ff9b:1::/48", // NAT64 Local-Use Translation Prefix (RFC 8215)
+	"100::/64",       // Discard-Only Prefix (RFC 6666)
+	"2001::/32",      // Teredo (RFC 4380)
+	"2002::/16",      // 6to4 (RFC 3056)
+	"fc00::/7",       // Unique-Local IPv6 (RFC 4193)
+	"fe80::/10",      // Link-Local Unicast IPv6
+	"ff00::/8",       // Multicast IPv6
+)
+
+func mustParsePrefixes(cidrs ...string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		out = append(out, netip.MustParsePrefix(c))
+	}
+	return out
+}
+
+// ComputeDomainOwnershipToken derives the deterministic per-domain DNS TXT value
+// expected at _vauban-verify.<domain> using HMAC-SHA256(secret, domain).
+// Publishing one domain's TXT record in public DNS never reveals the secret or
+// another domain's expected verification token.
+func ComputeDomainOwnershipToken(secret, domain string) string {
+	normDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	mac := hmac.New(sha256.New, []byte(strings.TrimSpace(secret)))
+	_, _ = mac.Write([]byte("vauban.dns-ownership.v1:"))
+	_, _ = mac.Write([]byte(normDomain))
+	sum := mac.Sum(nil)
+	return "vauban-verify=" + hex.EncodeToString(sum[:16])
+}
 
 // DNSResolver abstracts DNS TXT and A/AAAA resolution for verification and testing.
 type DNSResolver interface {
@@ -40,7 +93,7 @@ type DNSResolver interface {
 // Options configures a Scope & Ownership Guard.
 type Options struct {
 	AllowedTargets       []string
-	OwnershipTXTToken    string
+	OwnershipTXTToken    string // Local HMAC secret used to derive per-domain _vauban-verify.<domain> tokens
 	AllowRawIPWithoutTXT bool
 	Resolver             DNSResolver // Defaults to net.DefaultResolver
 }
@@ -57,9 +110,9 @@ type AuthorizedTarget struct {
 // Guard validates PerimeterAuditJob targets against local scope and DNS TXT ownership proof.
 type Guard struct {
 	exactDomains     map[string]struct{}
-	wildcardSuffixes []string // e.g., ".vauban.example.com" from "*.vauban.example.com"
+	wildcardSuffixes []string
 	allowedPrefixes  []netip.Prefix
-	ownershipToken   string
+	ownershipSecret  string
 	allowRawIP       bool
 	resolver         DNSResolver
 }
@@ -70,8 +123,8 @@ func New(opts Options) (*Guard, error) {
 	if len(opts.AllowedTargets) == 0 {
 		return nil, ErrEmptyAllowlist
 	}
-	token := strings.TrimSpace(opts.OwnershipTXTToken)
-	if token == "" || protocol.ContainsShellMetacharacters(token) {
+	secret := strings.TrimSpace(opts.OwnershipTXTToken)
+	if secret == "" || protocol.ContainsShellMetacharacters(secret) {
 		return nil, ErrInvalidOwnershipToken
 	}
 
@@ -81,10 +134,10 @@ func New(opts Options) (*Guard, error) {
 	}
 
 	g := &Guard{
-		exactDomains:   make(map[string]struct{}),
-		ownershipToken: token,
-		allowRawIP:     opts.AllowRawIPWithoutTXT,
-		resolver:       res,
+		exactDomains:    make(map[string]struct{}),
+		ownershipSecret: secret,
+		allowRawIP:      opts.AllowRawIPWithoutTXT,
+		resolver:        res,
 	}
 
 	for _, rawEntry := range opts.AllowedTargets {
@@ -93,8 +146,6 @@ func New(opts Options) (*Guard, error) {
 			return nil, fmt.Errorf("%w: %q", ErrInvalidAllowlistEntry, rawEntry)
 		}
 
-		// Allow "*.domain.tld" wildcard subdomain entries while still forbidding '*' or
-		// any shell metacharacter anywhere in the base domain or CIDR.
 		if strings.HasPrefix(entry, "*.") {
 			base := strings.TrimSuffix(strings.ToLower(strings.TrimPrefix(entry, "*.")), ".")
 			if protocol.ContainsShellMetacharacters(base) || len(base) > 251 || !reDomain.MatchString(base) {
@@ -138,7 +189,7 @@ func New(opts Options) (*Guard, error) {
 }
 
 // Authorize verifies that rawTarget is within local allowed_targets, performs
-// _vauban-verify.<domain> DNS TXT ownership verification for domain targets,
+// per-domain _vauban-verify.<domain> DNS TXT ownership verification for domain targets,
 // and resolves & pins a safe destination IP address.
 func (g *Guard) Authorize(ctx context.Context, rawTarget string) (*AuthorizedTarget, error) {
 	target := strings.TrimSpace(rawTarget)
@@ -172,38 +223,42 @@ func (g *Guard) Authorize(ctx context.Context, rawTarget string) (*AuthorizedTar
 		return nil, fmt.Errorf("%w: domain %q is not in allowed_targets", ErrTargetOutOfScope, domain)
 	}
 
-	// 1. Verify _vauban-verify.<domain> DNS TXT ownership record before resolving or probing.
+	// 1. Verify deterministic per-domain _vauban-verify.<domain> DNS TXT ownership record.
 	txtHost := OwnershipTXTPrefix + domain
 	txts, err := g.resolver.LookupTXT(ctx, txtHost)
 	if err != nil {
 		return nil, fmt.Errorf("%w: lookup %s: %v", ErrOwnershipVerificationFailed, txtHost, err)
 	}
+	expectedToken := ComputeDomainOwnershipToken(g.ownershipSecret, domain)
 	matchedTXT := false
 	for _, record := range txts {
-		if strings.TrimSpace(record) == g.ownershipToken {
+		trimmed := strings.TrimSpace(record)
+		if subtle.ConstantTimeCompare([]byte(trimmed), []byte(expectedToken)) == 1 {
 			matchedTXT = true
 			break
 		}
 	}
 	if !matchedTXT {
-		return nil, fmt.Errorf("%w: no matching token found at %s", ErrOwnershipVerificationFailed, txtHost)
+		return nil, fmt.Errorf("%w: no matching per-domain token found at %s", ErrOwnershipVerificationFailed, txtHost)
 	}
 
-	// 2. Resolve A/AAAA records and enforce DNS-rebinding / internal-IP protection.
+	// 2. Resolve A/AAAA records and enforce DNS-rebinding / special-use IP protection.
 	addrs, err := g.resolver.LookupNetIP(ctx, "ip", domain)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("sapper/guard: failed to resolve %q: %v", domain, err)
 	}
 
 	for _, candidate := range addrs {
-		ip := candidate.Unmap()
-		if !ip.IsValid() {
+		if !candidate.IsValid() {
 			continue
 		}
-		// Block DNS rebinding to loopback, RFC1918 private, link-local (169.254.169.254 cloud IMDS),
-		// multicast, or unspecified addresses UNLESS explicitly allowlisted in local CIDRs.
+		// Unmap first: Go's net.Resolver.LookupNetIP(ctx, "ip", domain) returns IPv4 A records
+		// in IPv4-mapped IPv6 form (::ffff:a.b.c.d). Unmapping converts ::ffff:a.b.c.d to
+		// pure 4-byte IPv4 so public IPv4 targets pass while ::ffff:10.x/127.x/169.254.x are caught,
+		// and leaves non-4in6 prefixes (NAT64 64:ff9b::/96, 6to4 2002::/16, ::/96) intact for IPv6 checks.
+		ip := candidate.Unmap()
 		if isNonPublicIP(ip) && !g.ipAllowed(ip) {
-			return nil, fmt.Errorf("%w: %q resolved to non-public address %s", ErrDNSRebindingBlocked, domain, ip)
+			return nil, fmt.Errorf("%w: %q resolved to non-public/special-use address %s", ErrDNSRebindingBlocked, domain, ip)
 		}
 		return &AuthorizedTarget{
 			TargetHost:        domain,
@@ -221,7 +276,6 @@ func (g *Guard) domainAllowed(domain string) bool {
 		return true
 	}
 	for _, suffix := range g.wildcardSuffixes {
-		// "*.example.com" (suffix ".example.com") matches "a.example.com" and "b.a.example.com".
 		if strings.HasSuffix(domain, suffix) && len(domain) > len(suffix) {
 			return true
 		}
@@ -238,13 +292,15 @@ func (g *Guard) ipAllowed(ip netip.Addr) bool {
 	return false
 }
 
-// isNonPublicIP reports whether ip is loopback, private (RFC1918/ULA), link-local
-// (including 169.254.169.254 cloud metadata), multicast, or unspecified.
 func isNonPublicIP(ip netip.Addr) bool {
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, pfx := range specialUsePrefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

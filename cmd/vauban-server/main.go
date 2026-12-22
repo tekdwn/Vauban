@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/tekdwn/Vauban/internal/correlator"
@@ -62,10 +63,16 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	dbPath := fs.String("db", "vauban.db", "SQLite database file path (or :memory:)")
 	agentListen := fs.String("agent-listen", "0.0.0.0:8443", "mTLS agent listener address (TLS 1.3)")
 	adminListen := fs.String("admin-listen", "127.0.0.1:9444", "Local/VPN management & dashboard listener address")
+	adminHostsCSV := fs.String("admin-allowed-hosts", "", "Optional comma-separated extra Host header names allowed on admin listener")
 	caCertPath := fs.String("ca-cert", "", "Path to Vauban Root CA PEM certificate")
 	serverCertPath := fs.String("server-cert", "", "Path to vauban-server X.509 PEM certificate (OU=server)")
 	serverKeyPath := fs.String("server-key", "", "Path to vauban-server ECDSA PEM private key")
-	adminToken := fs.String("admin-token", os.Getenv("VAUBAN_ADMIN_TOKEN"), "Optional Bearer token for /api/v1/admin/*")
+	issuingCACertPath := fs.String("issuing-ca-cert", "", "Optional Intermediate Issuing CA cert PEM for automated mTLS leaf renewal (keeps Root CA offline)")
+	issuingCAKeyPath := fs.String("issuing-ca-key", "", "Optional Intermediate Issuing CA key PEM for automated mTLS leaf renewal")
+	adminTLSCertPath := fs.String("admin-tls-cert", "", "Optional TLS certificate PEM to enable HTTPS (TLS 1.3) on the admin listener")
+	adminTLSKeyPath := fs.String("admin-tls-key", "", "Optional TLS private key PEM for the admin listener")
+	adminTokenFile := fs.String("admin-token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing mandatory admin Bearer token (recommended over CLI flag)")
+	adminTokenFlag := fs.String("admin-token", "", "Admin Bearer token (prefer VAUBAN_ADMIN_TOKEN_FILE or VAUBAN_ADMIN_TOKEN to avoid argv exposure)")
 	adminEd25519PubPath := fs.String("admin-ed25519-pub", "", "Optional path to offline admin Ed25519 public key PEM")
 
 	if err := fs.Parse(args); err != nil {
@@ -75,6 +82,17 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		return errors.New("-ca-cert, -server-cert, and -server-key are required (run `vauban-server pki` to bootstrap)")
 	}
 
+	token, err := resolveAdminToken(*adminTokenFile, *adminTokenFlag)
+	if err != nil {
+		return err
+	}
+
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
 	caPool, err := loadCertPoolFromFile(*caCertPath)
 	if err != nil {
 		return err
@@ -83,9 +101,28 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load server keypair: %w", err)
 	}
-	tlsCfg, err := crypto.BuildServerTLSConfig(caPool, srvCert)
+	tlsCfg, err := crypto.BuildServerTLSConfigWithRevocation(caPool, srvCert, func(cert *x509.Certificate) bool {
+		revoked, rErr := st.IsCertificateRevoked(context.Background(), crypto.CertificateSerialHex(cert))
+		return rErr != nil || revoked
+	})
 	if err != nil {
 		return fmt.Errorf("build strict TLS 1.3 mTLS config: %w", err)
+	}
+
+	var adminTLS *tls.Config
+	if *adminTLSCertPath != "" || *adminTLSKeyPath != "" {
+		if *adminTLSCertPath == "" || *adminTLSKeyPath == "" {
+			return errors.New("both -admin-tls-cert and -admin-tls-key must be set to enable TLS on the admin listener")
+		}
+		adminKeyPair, err := tls.LoadX509KeyPair(*adminTLSCertPath, *adminTLSKeyPath)
+		if err != nil {
+			return fmt.Errorf("load admin TLS keypair: %w", err)
+		}
+		adminTLS = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{adminKeyPair},
+		}
 	}
 
 	var adminPub ed25519.PublicKey
@@ -100,21 +137,37 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	st, err := store.Open(*dbPath)
-	if err != nil {
-		return err
+	var issuingCA *crypto.InternalCA
+	if *issuingCACertPath != "" || *issuingCAKeyPath != "" {
+		if *issuingCACertPath == "" || *issuingCAKeyPath == "" {
+			return errors.New("both -issuing-ca-cert and -issuing-ca-key are required when enabling mTLS leaf renewal")
+		}
+		icCert, err := os.ReadFile(*issuingCACertPath)
+		if err != nil {
+			return fmt.Errorf("read issuing CA cert: %w", err)
+		}
+		icKey, err := os.ReadFile(*issuingCAKeyPath)
+		if err != nil {
+			return fmt.Errorf("read issuing CA key: %w", err)
+		}
+		issuingCA, err = crypto.LoadCA(icCert, icKey)
+		if err != nil {
+			return fmt.Errorf("load issuing CA: %w", err)
+		}
 	}
-	defer st.Close()
 
 	corr := correlator.New(st, nil)
 	cp, err := server.New(server.Config{
-		Store:           st,
-		Correlator:      corr,
-		AgentTLSConfig:  tlsCfg,
-		AgentListenAddr: *agentListen,
-		AdminListenAddr: *adminListen,
-		AdminToken:      *adminToken,
-		AdminEd25519Pub: adminPub,
+		Store:             st,
+		Correlator:        corr,
+		AgentTLSConfig:    tlsCfg,
+		AdminTLSConfig:    adminTLS,
+		AgentListenAddr:   *agentListen,
+		AdminListenAddr:   *adminListen,
+		AllowedAdminHosts: splitCSV(*adminHostsCSV),
+		AdminToken:        token,
+		AdminEd25519Pub:   adminPub,
+		IssuingCA:         issuingCA,
 	})
 	if err != nil {
 		return err
@@ -123,8 +176,38 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Fprintf(stdout, "vauban-server listening: agent_mtls=%s admin_local=%s db=%s\n", *agentListen, *adminListen, *dbPath)
+	adminScheme := "http"
+	if adminTLS != nil {
+		adminScheme = "https"
+	}
+	fmt.Fprintf(stdout, "vauban-server listening: agent_mtls=https://%s admin_local=%s://%s db=%s\n",
+		*agentListen, adminScheme, *adminListen, *dbPath)
 	return cp.Start(ctx)
+}
+
+func resolveAdminToken(tokenFile, tokenFlag string) (string, error) {
+	if strings.TrimSpace(tokenFile) != "" {
+		return readTokenFileSecure(strings.TrimSpace(tokenFile))
+	}
+	if envTok := strings.TrimSpace(os.Getenv("VAUBAN_ADMIN_TOKEN")); envTok != "" {
+		return envTok, nil
+	}
+	if strings.TrimSpace(tokenFlag) != "" {
+		return strings.TrimSpace(tokenFlag), nil
+	}
+	return "", server.ErrMissingAdminToken
+}
+
+func readTokenFileSecure(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat admin token file %q: %w", path, err)
+	}
+	if (info.Mode().Perm() & 0o077) != 0 {
+		// Note: on Windows Perm() is synthesized as 0666/0444; server.LoadSecretTokenFile gates on runtime.GOOS.
+		return server.LoadSecretTokenFile(path)
+	}
+	return server.LoadSecretTokenFile(path)
 }
 
 func loadCertPoolFromFile(path string) (*x509.CertPool, error) {

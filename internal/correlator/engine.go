@@ -1,6 +1,6 @@
 // Package correlator implements Vauban's inside-out security correlation engine,
-// cross-referencing internal starfort HostInventory snapshots and exposure policies
-// against external sapper PerimeterAuditReport observations.
+// cross-referencing internal starfort HostInventory snapshots and admin-authored
+// HostExposurePolicies against external sapper PerimeterAuditReport observations.
 package correlator
 
 import (
@@ -45,8 +45,8 @@ type hostContext struct {
 	policy    *protocol.HostExposurePolicy
 }
 
-// CorrelateAll evaluates all latest HostInventory snapshots, HostExposurePolicies,
-// and latest PerimeterAuditReports to upsert active findings and resolve fixed ones.
+// CorrelateAll evaluates latest HostInventory snapshots, admin HostExposurePolicies,
+// and latest server-ordered PerimeterAuditReports to upsert active findings and resolve fixed ones.
 func (e *Engine) CorrelateAll(ctx context.Context) ([]protocol.SecurityFinding, error) {
 	inventories, err := e.store.ListHostInventories(ctx)
 	if err != nil {
@@ -61,61 +61,38 @@ func (e *Engine) CorrelateAll(ctx context.Context) ([]protocol.SecurityFinding, 
 		return nil, fmt.Errorf("correlator: list perimeter reports: %w", err)
 	}
 
-	hostsByAgent := make(map[string]*hostContext)
+	invByAgent := make(map[string]*protocol.HostInventory, len(inventories))
 	for i := range inventories {
 		inv := inventories[i]
-		hostsByAgent[inv.AgentID] = &hostContext{inventory: &inv}
+		invByAgent[inv.AgentID] = &inv
 	}
+
+	// Build deterministic target -> hostContext index ONLY from admin-authored
+	// HostExposurePolicies (never from self-reported agent hostnames or socket IPs,
+	// preventing a compromised starfort from hijacking another host's target).
+	targetIndex := make(map[string]*hostContext)
 	for i := range policies {
 		pol := policies[i]
-		hc, ok := hostsByAgent[pol.AgentID]
-		if !ok {
-			hc = &hostContext{}
-			hostsByAgent[pol.AgentID] = hc
+		hc := &hostContext{
+			inventory: invByAgent[pol.AgentID],
+			policy:    &pol,
 		}
-		hc.policy = &pol
+		for _, ext := range pol.ExternalTargets {
+			norm := strings.ToLower(strings.TrimSpace(ext))
+			if norm != "" {
+				targetIndex[norm] = hc
+			}
+		}
 	}
 
 	for _, rep := range reports {
-		hc := matchHostForTarget(rep.TargetHost, hostsByAgent)
+		hc := targetIndex[strings.ToLower(strings.TrimSpace(rep.TargetHost))]
 		if err := e.evaluateReport(ctx, rep, hc); err != nil {
 			return nil, err
 		}
 	}
 
 	return e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
-}
-
-func matchHostForTarget(targetHost string, hosts map[string]*hostContext) *hostContext {
-	normTarget := strings.ToLower(strings.TrimSpace(targetHost))
-
-	// 1. Explicit policy ExternalTargets mapping takes precedence.
-	for _, hc := range hosts {
-		if hc.policy == nil {
-			continue
-		}
-		for _, ext := range hc.policy.ExternalTargets {
-			if strings.ToLower(strings.TrimSpace(ext)) == normTarget {
-				return hc
-			}
-		}
-	}
-
-	// 2. Direct hostname or bound non-loopback IP match in HostInventory.
-	for _, hc := range hosts {
-		if hc.inventory == nil {
-			continue
-		}
-		if strings.ToLower(hc.inventory.Hostname) == normTarget {
-			return hc
-		}
-		for _, sock := range hc.inventory.ListeningSockets {
-			if strings.ToLower(sock.LocalAddress) == normTarget {
-				return hc
-			}
-		}
-	}
-	return nil
 }
 
 func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAuditReport, hc *hostContext) error {
@@ -131,7 +108,6 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 			}
 		}
 		if hc.inventory != nil {
-			agentID = hc.inventory.AgentID
 			hostname = hc.inventory.Hostname
 			for _, sock := range hc.inventory.ListeningSockets {
 				if sock.Protocol == protocol.ProtocolTCP {
@@ -141,31 +117,41 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 		}
 	}
 
-	refTime := rep.AuditedAt
-	if refTime.IsZero() {
-		refTime = e.nowFn().UTC()
-	}
+	// Always evaluate certificate expiry and finding timestamps against authoritative server time.
+	refTime := e.nowFn().UTC()
 
-	// 1. Unexpected Exposure checks: cross-reference internal listening sockets & policy
-	// with external sapper port reachability.
+	// 1. Unexpected Exposure checks:
+	// Any externally reachable port that is NOT marked intended_public in admin policy is flagged,
+	// even if no host is mapped yet or if a compromised starfort omits the socket from its inventory.
 	for _, pr := range rep.PortResults {
 		findingID := unexpectedExposureID(rep.TargetHost, pr.Port)
-		sock, isListeningOnHost := listeningTCP[pr.Port]
 
-		if pr.Reachable && !intendedPublic[pr.Port] && (isListeningOnHost || hc != nil) {
-			// When HostInventory is present, require the port to actually be listening on the host
-			// (inside-out confirmation); if only policy is registered without inventory yet, still flag.
-			if hc != nil && hc.inventory != nil && !isListeningOnHost {
-				if err := e.store.ResolveFinding(ctx, findingID, refTime, rep.JobID); err != nil {
-					return err
-				}
-				continue
+		if pr.Reachable && !intendedPublic[pr.Port] {
+			sock, isListeningOnHost := listeningTCP[pr.Port]
+			var detail string
+			switch {
+			case isListeningOnHost && sock.ProcessName != "":
+				detail = fmt.Sprintf(
+					"Port %d (confirmed internal listener %q on %s) is externally reachable via %s and is not marked intended_public.",
+					pr.Port, sock.ProcessName, nonEmpty(hostname, agentID), rep.TargetHost,
+				)
+			case isListeningOnHost:
+				detail = fmt.Sprintf(
+					"Port %d (confirmed internal TCP listener on %s) is externally reachable via %s and is not marked intended_public.",
+					pr.Port, nonEmpty(hostname, agentID), rep.TargetHost,
+				)
+			case hc != nil && hc.inventory != nil:
+				detail = fmt.Sprintf(
+					"Port %d is externally reachable via %s (mapped to %s, though absent from reported host sockets) and is not marked intended_public.",
+					pr.Port, rep.TargetHost, agentID,
+				)
+			default:
+				detail = fmt.Sprintf(
+					"Port %d is externally reachable on %s without an intended_public exposure policy.",
+					pr.Port, rep.TargetHost,
+				)
 			}
 
-			procDesc := "unknown process"
-			if isListeningOnHost && sock.ProcessName != "" {
-				procDesc = fmt.Sprintf("process %q", sock.ProcessName)
-			}
 			f := protocol.SecurityFinding{
 				FindingID:    findingID,
 				Category:     protocol.FindingUnexpectedExposure,
@@ -177,7 +163,7 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				TargetHost:   rep.TargetHost,
 				Port:         pr.Port,
 				Title:        fmt.Sprintf("Unexpected external exposure on TCP port %d", pr.Port),
-				Description:  fmt.Sprintf("Port %d (%s) on %s is externally reachable via %s but is not marked intended_public in policy.", pr.Port, procDesc, nonEmpty(hostname, rep.TargetHost), rep.TargetHost),
+				Description:  detail,
 				FirstSeenAt:  refTime,
 				LastSeenAt:   refTime,
 				LastReportID: rep.JobID,
@@ -186,7 +172,6 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				return err
 			}
 		} else {
-			// Port is either unreachable externally or explicitly marked intended_public.
 			if err := e.store.ResolveFinding(ctx, findingID, refTime, rep.JobID); err != nil {
 				return err
 			}
@@ -315,6 +300,10 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 
 // OnRemediationCompleted automatically enqueues targeted verification PerimeterAuditJobs
 // for sapper whenever a starfort agent successfully completes a SignedRemediationTask.
+//
+// Security boundary (Invariant 2): Verification jobs NEVER read or include internal
+// HostInventory hostnames or internal/loopback listening socket lists. Only external
+// targets explicitly declared in admin HostExposurePolicy.ExternalTargets are audited.
 func (e *Engine) OnRemediationCompleted(
 	ctx context.Context,
 	task protocol.SignedRemediationTask,
@@ -324,65 +313,49 @@ func (e *Engine) OnRemediationCompleted(
 		return nil, nil
 	}
 
-	var targets []string
-	portSet := make(map[uint16]struct{})
-
-	// 1. Collect explicit target mappings and intended public ports from host policy.
 	pol, err := e.store.GetHostPolicy(ctx, task.TargetAgentID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// No public external target policy exists for this internal host; do not leak
+			// internal hostnames or internal socket ports to external sapper agents.
+			return nil, nil
+		}
 		return nil, err
 	}
-	if pol != nil {
-		for _, t := range pol.ExternalTargets {
-			targets = appendUniqueString(targets, t)
-		}
-		for _, p := range pol.IntendedPublicPorts {
+	if pol == nil || len(pol.ExternalTargets) == 0 {
+		return nil, nil
+	}
+
+	var targets []string
+	portSet := make(map[uint16]struct{})
+	for _, t := range pol.ExternalTargets {
+		targets = appendUniqueString(targets, t)
+	}
+	for _, p := range pol.IntendedPublicPorts {
+		if p != 0 {
 			portSet[p] = struct{}{}
 		}
 	}
 
-	// 2. Include targets and affected ports from currently open findings for this agent.
 	openFindings, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
 	if err != nil {
 		return nil, err
 	}
 	for _, f := range openFindings {
-		if f.AgentID == task.TargetAgentID || slices.Contains(targets, f.TargetHost) {
-			if f.TargetHost != "" {
-				targets = appendUniqueString(targets, f.TargetHost)
-			}
-			if f.Port != 0 {
+		for _, allowedTarget := range targets {
+			if strings.EqualFold(f.TargetHost, allowedTarget) && f.Port != 0 {
 				portSet[f.Port] = struct{}{}
 			}
 		}
 	}
 
-	// 3. Fall back to HostInventory hostname and listening TCP ports if no explicit external target exists.
-	inv, err := e.store.GetHostInventory(ctx, task.TargetAgentID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, err
-	}
-	if inv != nil {
-		if len(targets) == 0 && inv.Hostname != "" {
-			targets = appendUniqueString(targets, inv.Hostname)
-		}
-		if len(portSet) == 0 {
-			for _, sock := range inv.ListeningSockets {
-				if sock.Protocol == protocol.ProtocolTCP && sock.Port != 0 {
-					portSet[sock.Port] = struct{}{}
-				}
-			}
-		}
-	}
-
-	// 4. Always include the specific firewall rule port when remediating via ACTION_APPLY_FIREWALL_RULE.
-	if task.Action == protocol.ActionApplyFirewallRule && task.Parameters.ApplyFirewallRule != nil {
+	if task.Action == protocol.ActionApplyFirewallRule &&
+		task.Parameters.ApplyFirewallRule != nil &&
+		task.Parameters.ApplyFirewallRule.Direction == protocol.FirewallDirectionInbound &&
+		task.Parameters.ApplyFirewallRule.Port != 0 {
 		portSet[task.Parameters.ApplyFirewallRule.Port] = struct{}{}
 	}
 
-	if len(targets) == 0 {
-		return nil, nil
-	}
 	if len(portSet) == 0 {
 		portSet[443] = struct{}{}
 	}
@@ -392,6 +365,9 @@ func (e *Engine) OnRemediationCompleted(
 		ports = append(ports, p)
 	}
 	slices.Sort(ports)
+	if len(ports) > protocol.MaxPortsPerAuditJob {
+		ports = ports[:protocol.MaxPortsPerAuditJob]
+	}
 
 	now := e.nowFn().UTC()
 	var enqueued []protocol.PerimeterAuditJob

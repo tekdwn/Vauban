@@ -522,18 +522,26 @@
         : '<tr><td colspan="8" class="empty-cell">No HTTP security header telemetry reported yet.</td></tr>';
   }
 
+  const SAFE_IDENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,127}$/;
+
   function buildSignCommand(f) {
-    const agent = f.agent_id || "<starfort-agent-id>";
+    if (!f || !SAFE_IDENT_RE.test(String(f.agent_id || ""))) {
+      return "";
+    }
+    const portNum = Number(f.port);
     if (f.category === "UNEXPECTED_EXPOSURE") {
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return "";
+      }
       return (
         "vauban-ctl sign -key admin_ed25519.key -agent " +
-        agent +
+        f.agent_id +
         " -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port " +
-        f.port +
+        portNum +
         " -submit"
       );
     }
-    return "vauban-ctl sign -key admin_ed25519.key -agent " + agent + " -action ACTION_RELOAD_SERVICE -unit nginx.service -submit";
+    return "vauban-ctl sign -key admin_ed25519.key -agent " + f.agent_id + " -action ACTION_RELOAD_SERVICE -unit nginx.service -submit";
   }
 
   function renderRemediationView() {
@@ -551,14 +559,16 @@
               : "pill-neutral";
           const stClass = f.status === "open" ? "pill-danger" : "pill-ok";
           const cmd = buildSignCommand(f);
-          const actionCell =
-            f.status === "open"
+          let actionCell = '<span class="pill pill-ok">Verified Resolved</span>';
+          if (f.status === "open") {
+            actionCell = cmd
               ? '<button type="button" class="btn btn-secondary btn-mini copy-cmd-btn" data-cmd="' +
                 esc(cmd) +
                 '" data-idx="' +
                 idx +
                 '">Copy vauban-ctl Sign Cmd</button>'
-              : '<span class="pill pill-ok">Verified Resolved</span>';
+              : '<span class="pill pill-neutral" title="Configure HostExposurePolicy mapping this target to a starfort agent_id">Map Host Policy First</span>';
+          }
 
           return (
             '<tr class="' +

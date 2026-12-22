@@ -1,16 +1,19 @@
 // Command vauban-ctl is the offline/workstation administrative CLI for Vauban.
 // It keeps the administrator Ed25519 private signing key completely off vauban-server
-// (Invariant 3), allowing operators to review correlated findings, inspect tasks,
-// cryptographically sign approved SignedRemediationTask payloads locally, and
-// submit pre-signed tasks to vauban-server's local/VPN admin API.
+// (Invariant 3), enforces strict terminal/shell output sanitization against server
+// responses, and supports offline key generation, task signing, certificate revocation,
+// and per-domain DNS TXT token derivation.
 package main
 
 import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,11 +21,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/tekdwn/Vauban/internal/sapper/guard"
+	"github.com/tekdwn/Vauban/internal/server"
 	"github.com/tekdwn/Vauban/internal/store"
 	"github.com/tekdwn/Vauban/pkg/crypto"
 	"github.com/tekdwn/Vauban/pkg/protocol"
@@ -40,10 +46,14 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printUsage(stderr)
-		return errors.New("missing subcommand (expected findings, tasks, inspect, sign, or submit)")
+		return errors.New("missing subcommand (expected keygen, dns-token, findings, tasks, inspect, sign, submit, or revoke)")
 	}
 
 	switch args[0] {
+	case "keygen":
+		return runKeygen(args[1:], stdout, stderr)
+	case "dns-token":
+		return runDNSToken(args[1:], stdout, stderr)
 	case "findings":
 		return runFindings(args[1:], stdout, stderr)
 	case "tasks":
@@ -54,6 +64,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runSign(args[1:], stdout, stderr)
 	case "submit":
 		return runSubmit(args[1:], stdout, stderr)
+	case "revoke":
+		return runRevoke(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -65,18 +77,77 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
-  vauban-ctl findings [-server http://127.0.0.1:9444] [-token ...] [-status open] [-json]
-  vauban-ctl tasks    [-server http://127.0.0.1:9444] [-token ...] [-id <task-id>] [-json]
-  vauban-ctl inspect  -file <task.json> [-pub admin_ed25519.pub]
-  vauban-ctl sign     -key <admin_ed25519.key> -agent <agent-id> -action <action> [action flags] [-out signed.json] [-submit]
-  vauban-ctl submit   -file <signed-task.json> [-pub admin_ed25519.pub] [-server http://127.0.0.1:9444] [-token ...]`)
+  vauban-ctl keygen    -pub admin_ed25519.pub -key admin_ed25519.key [-force]
+  vauban-ctl dns-token -secret-file ownership.secret -domain edge.example.com
+  vauban-ctl findings  [-server https://127.0.0.1:9444] [-token-file ...] [-ca-cert ...] [-status open] [-json]
+  vauban-ctl tasks     [-server https://127.0.0.1:9444] [-token-file ...] [-ca-cert ...] [-id <task-id>] [-json]
+  vauban-ctl inspect   -file <task.json> [-pub admin_ed25519.pub]
+  vauban-ctl sign      -key <admin_ed25519.key> -agent <agent-id> -action <action> [action flags] [-out signed.json] [-submit]
+  vauban-ctl submit    -file <signed-task.json> [-pub admin_ed25519.pub] [-server ...] [-token-file ...] [-ca-cert ...]
+  vauban-ctl revoke    -serial <cert-serial-hex> [-reason "compromised host"] [-server ...] [-token-file ...] [-ca-cert ...]`)
 }
 
-// FindingRecommendation pairs an open SecurityFinding with a suggested offline signing command.
+// FindingRecommendation pairs an open SecurityFinding with a validated offline signing command.
 type FindingRecommendation struct {
 	Finding            protocol.SecurityFinding `json:"finding"`
 	RecommendedAction  string                   `json:"recommended_action"`
-	SuggestedSignFlags string                   `json:"suggested_sign_command"`
+	SuggestedSignFlags string                   `json:"suggested_sign_command,omitempty"`
+}
+
+func runKeygen(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("vauban-ctl keygen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	pubOut := fs.String("pub", "admin_ed25519.pub", "Output path for Ed25519 public key PEM (distribute to starfort & vauban-server)")
+	keyOut := fs.String("key", "admin_ed25519.key", "Output path for offline Ed25519 private signing key PEM (keep strictly on workstation)")
+	force := fs.Bool("force", false, "Overwrite existing Ed25519 key files")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pub, priv, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		return err
+	}
+	pubPEM, err := crypto.EncodeEd25519PublicKeyPEM(pub)
+	if err != nil {
+		return err
+	}
+	privPEM, err := crypto.EncodeEd25519PrivateKeyPEM(priv)
+	if err != nil {
+		return err
+	}
+	if err := writeExclusiveFile(*pubOut, pubPEM, 0o644, *force); err != nil {
+		return err
+	}
+	if err := writeExclusiveFile(*keyOut, privPEM, 0o600, *force); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Generated offline admin Ed25519 signing keypair:\n  Public Key:  %s\n  Private Key: %s (0600, keep offline)\n", *pubOut, *keyOut)
+	return nil
+}
+
+func runDNSToken(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("vauban-ctl dns-token", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	secretFile := fs.String("secret-file", "", "Path to file containing sapper's ownership_txt_token HMAC secret")
+	domain := fs.String("domain", "", "Owned domain name to derive _vauban-verify.<domain> TXT token for")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*secretFile) == "" || strings.TrimSpace(*domain) == "" {
+		return errors.New("-secret-file and -domain are required")
+	}
+	secret, err := server.LoadSecretTokenFile(*secretFile)
+	if err != nil {
+		return err
+	}
+	normDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(*domain)), ".")
+	tok := guard.ComputeDomainOwnershipToken(secret, normDomain)
+	fmt.Fprintf(stdout, "%s%s TXT %q\n", guard.OwnershipTXTPrefix, normDomain, tok)
+	return nil
 }
 
 func runFindings(args []string, stdout, stderr io.Writer) error {
@@ -84,11 +155,17 @@ func runFindings(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 
 	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
-	token := fs.String("token", os.Getenv("VAUBAN_ADMIN_TOKEN"), "Admin Bearer token")
+	tokenFile := fs.String("token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing admin Bearer token")
+	tokenFlag := fs.String("token", "", "Admin Bearer token (prefer -token-file or VAUBAN_ADMIN_TOKEN)")
+	caCert := fs.String("ca-cert", os.Getenv("VAUBAN_ADMIN_CA_CERT"), "Optional CA certificate PEM for HTTPS admin listener")
 	statusFilter := fs.String("status", "open", "Filter findings by status: open, resolved, or all")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	tok, err := resolveToken(*tokenFile, *tokenFlag)
+	if err != nil {
 		return err
 	}
 
@@ -100,7 +177,7 @@ func runFindings(args []string, stdout, stderr io.Writer) error {
 	var resp struct {
 		Findings []protocol.SecurityFinding `json:"findings"`
 	}
-	if err := adminRequest(http.MethodGet, *serverURL, path, *token, nil, &resp); err != nil {
+	if err := adminRequest(http.MethodGet, *serverURL, path, tok, *caCert, nil, &resp); err != nil {
 		return err
 	}
 
@@ -127,12 +204,21 @@ func runFindings(args []string, stdout, stderr io.Writer) error {
 
 	for _, r := range recs {
 		f := r.Finding
-		fmt.Fprintf(stdout, "[%s] %s (%s) — %s\n", f.Severity, f.FindingID, f.Status, f.Title)
+		fmt.Fprintf(stdout, "[%s] %s (%s) — %s\n",
+			sanitizeTerminal(string(f.Severity)),
+			sanitizeTerminal(f.FindingID),
+			sanitizeTerminal(string(f.Status)),
+			sanitizeTerminal(f.Title),
+		)
 		fmt.Fprintf(stdout, "  Target:         %s:%d (agent=%s host=%s)\n",
-			f.TargetHost, f.Port, nonEmpty(f.AgentID, "unmapped"), nonEmpty(f.Hostname, "-"))
-		fmt.Fprintf(stdout, "  Detail:         %s\n", f.Description)
+			sanitizeTerminal(f.TargetHost),
+			f.Port,
+			sanitizeTerminal(nonEmpty(f.AgentID, "unmapped")),
+			sanitizeTerminal(nonEmpty(f.Hostname, "-")),
+		)
+		fmt.Fprintf(stdout, "  Detail:         %s\n", sanitizeTerminal(f.Description))
 		if f.Status == protocol.FindingStatusOpen {
-			fmt.Fprintf(stdout, "  Recommendation: %s\n", r.RecommendedAction)
+			fmt.Fprintf(stdout, "  Recommendation: %s\n", sanitizeTerminal(r.RecommendedAction))
 			if r.SuggestedSignFlags != "" {
 				fmt.Fprintf(stdout, "  Sign Command:   %s\n", r.SuggestedSignFlags)
 			}
@@ -142,23 +228,37 @@ func runFindings(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// recommendForFinding strictly validates server-supplied AgentID and Port before
+// building a suggested shell command, preventing a compromised control plane from
+// injecting shell syntax into commands pasted on the signing workstation.
 func recommendForFinding(f protocol.SecurityFinding) (string, string) {
-	agent := f.AgentID
-	if agent == "" {
-		agent = "<starfort-agent-id>"
-	}
+	validAgent := protocol.IsValidIdentifier(f.AgentID)
+	validPort := f.Port >= 1
+
 	switch f.Category {
 	case protocol.FindingUnexpectedExposure:
-		return fmt.Sprintf("Block external inbound TCP/%d via ACTION_APPLY_FIREWALL_RULE (or update policy if intended_public)", f.Port),
-			fmt.Sprintf("vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port %d -submit", agent, f.Port)
-	case protocol.FindingPostureDrift:
-		switch f.Rule {
-		case "http_security_headers", "tls_cert_expiry", "tls_protocol":
-			return "Update reverse-proxy TLS/header configuration and trigger signed ACTION_RELOAD_SERVICE",
-				fmt.Sprintf("vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_RELOAD_SERVICE -unit nginx.service -submit", agent)
+		rec := fmt.Sprintf("Block external inbound TCP/%d via ACTION_APPLY_FIREWALL_RULE (or update policy if intended_public)", f.Port)
+		if !validAgent || !validPort {
+			return rec + " [map a valid starfort agent_id in HostExposurePolicy before signing]", ""
 		}
+		cmd := fmt.Sprintf(
+			"vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port %d -submit",
+			f.AgentID, f.Port,
+		)
+		return rec, cmd
+	case protocol.FindingPostureDrift:
+		rec := "Update reverse-proxy TLS/header configuration and trigger signed ACTION_RELOAD_SERVICE"
+		if !validAgent {
+			return rec + " [map a valid starfort agent_id in HostExposurePolicy before signing]", ""
+		}
+		cmd := fmt.Sprintf(
+			"vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_RELOAD_SERVICE -unit nginx.service -submit",
+			f.AgentID,
+		)
+		return rec, cmd
+	default:
+		return "Inspect host configuration and apply an allowlisted signed remediation task", ""
 	}
-	return "Inspect host configuration and apply an allowlisted signed remediation task", ""
 }
 
 func runTasks(args []string, stdout, stderr io.Writer) error {
@@ -166,18 +266,24 @@ func runTasks(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 
 	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
-	token := fs.String("token", os.Getenv("VAUBAN_ADMIN_TOKEN"), "Admin Bearer token")
+	tokenFile := fs.String("token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing admin Bearer token")
+	tokenFlag := fs.String("token", "", "Admin Bearer token")
+	caCert := fs.String("ca-cert", os.Getenv("VAUBAN_ADMIN_CA_CERT"), "Optional CA certificate PEM for HTTPS admin listener")
 	taskID := fs.String("id", "", "Inspect full details for a single task_id")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	tok, err := resolveToken(*tokenFile, *tokenFlag)
+	if err != nil {
+		return err
+	}
 
 	var resp struct {
 		Tasks []store.RemediationTaskRecord `json:"tasks"`
 	}
-	if err := adminRequest(http.MethodGet, *serverURL, "/api/v1/admin/tasks", *token, nil, &resp); err != nil {
+	if err := adminRequest(http.MethodGet, *serverURL, "/api/v1/admin/tasks", tok, *caCert, nil, &resp); err != nil {
 		return err
 	}
 
@@ -207,12 +313,12 @@ func runTasks(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintln(tw, "TASK ID\tAGENT\tACTION\tSTATUS\tEXPIRES AT\tDETAIL")
 	for _, rec := range resp.Tasks {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			rec.Task.TaskID,
-			rec.Task.TargetAgentID,
-			rec.Task.Action,
-			rec.Status,
+			sanitizeTerminal(rec.Task.TaskID),
+			sanitizeTerminal(rec.Task.TargetAgentID),
+			sanitizeTerminal(string(rec.Task.Action)),
+			sanitizeTerminal(rec.Status),
 			rec.Task.ExpiresAt.UTC().Format(time.RFC3339),
-			rec.ResultDetail,
+			sanitizeTerminal(rec.ResultDetail),
 		)
 	}
 	return tw.Flush()
@@ -271,11 +377,11 @@ func runInspect(args []string, stdout, stderr io.Writer) error {
 	}
 
 	paramsJSON, _ := json.Marshal(task.Parameters)
-	fmt.Fprintf(stdout, "Task ID:         %s\n", task.TaskID)
-	fmt.Fprintf(stdout, "Target Agent ID: %s\n", task.TargetAgentID)
-	fmt.Fprintf(stdout, "Action:          %s\n", task.Action)
-	fmt.Fprintf(stdout, "Parameters:      %s\n", string(paramsJSON))
-	fmt.Fprintf(stdout, "Nonce:           %s\n", task.Nonce)
+	fmt.Fprintf(stdout, "Task ID:         %s\n", sanitizeTerminal(task.TaskID))
+	fmt.Fprintf(stdout, "Target Agent ID: %s\n", sanitizeTerminal(task.TargetAgentID))
+	fmt.Fprintf(stdout, "Action:          %s\n", sanitizeTerminal(string(task.Action)))
+	fmt.Fprintf(stdout, "Parameters:      %s\n", sanitizeTerminal(string(paramsJSON)))
+	fmt.Fprintf(stdout, "Nonce:           %s\n", sanitizeTerminal(task.Nonce))
 	fmt.Fprintf(stdout, "Issued At:       %s\n", task.IssuedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Expires At:      %s\n", task.ExpiresAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Signature:       %s\n", sigStatus)
@@ -289,13 +395,13 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 	keyPath := fs.String("key", "", "Path to offline admin Ed25519 private key PEM (required)")
 	inFile := fs.String("in", "", "Optional unsigned draft SignedRemediationTask JSON file")
 	outFile := fs.String("out", "-", "Output path for signed JSON payload ('-' for stdout)")
+	force := fs.Bool("force", false, "Overwrite existing output file")
 
 	taskID := fs.String("task-id", "", "Explicit task ID (auto-generated if omitted)")
 	agentID := fs.String("agent", "", "Target starfort agent ID (client cert CN)")
 	actionStr := fs.String("action", "", "ActionType: ACTION_RELOAD_SERVICE, ACTION_UPDATE_PACKAGE, or ACTION_APPLY_FIREWALL_RULE")
 	ttl := fs.Duration("ttl", 15*time.Minute, "Task expiration TTL (max 24h)")
 
-	// Action-specific typed flags (strictly validated; zero raw command strings).
 	unitName := fs.String("unit", "", "Systemd unit for ACTION_RELOAD_SERVICE (e.g. nginx.service)")
 	pkgName := fs.String("package", "", "Package name for ACTION_UPDATE_PACKAGE")
 	pkgVersion := fs.String("version", "", "Target package version for ACTION_UPDATE_PACKAGE")
@@ -306,8 +412,10 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 	fwPort := fs.Uint("port", 0, "TCP/UDP port (1..65535) for ACTION_APPLY_FIREWALL_RULE")
 
 	submitNow := fs.Bool("submit", false, "Immediately POST the signed payload to vauban-server /api/v1/admin/tasks")
-	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL (when -submit is used)")
-	token := fs.String("token", os.Getenv("VAUBAN_ADMIN_TOKEN"), "Admin Bearer token (when -submit is used)")
+	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
+	tokenFile := fs.String("token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing admin Bearer token")
+	tokenFlag := fs.String("token", "", "Admin Bearer token")
+	caCert := fs.String("ca-cert", os.Getenv("VAUBAN_ADMIN_CA_CERT"), "Optional CA certificate PEM for HTTPS admin listener")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -371,19 +479,23 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 			_, _ = stdout.Write(encoded)
 		}
 	} else {
-		if err := os.WriteFile(*outFile, encoded, 0o600); err != nil {
+		if err := writeExclusiveFile(*outFile, encoded, 0o600, *force); err != nil {
 			return fmt.Errorf("write signed task %q: %w", *outFile, err)
 		}
 		fmt.Fprintf(stderr, "Signed task %s written to %s\n", task.TaskID, *outFile)
 	}
 
 	if *submitNow {
+		tok, err := resolveToken(*tokenFile, *tokenFlag)
+		if err != nil {
+			return err
+		}
 		var created protocol.SignedRemediationTask
-		if err := adminRequest(http.MethodPost, *serverURL, "/api/v1/admin/tasks", *token, task, &created); err != nil {
+		if err := adminRequest(http.MethodPost, *serverURL, "/api/v1/admin/tasks", tok, *caCert, task, &created); err != nil {
 			return fmt.Errorf("submit signed task: %w", err)
 		}
 		fmt.Fprintf(stdout, "Submitted signed remediation task %s for agent %s (%s)\n",
-			created.TaskID, created.TargetAgentID, created.Action)
+			sanitizeTerminal(created.TaskID), sanitizeTerminal(created.TargetAgentID), sanitizeTerminal(string(created.Action)))
 	}
 	return nil
 }
@@ -395,13 +507,19 @@ func runSubmit(args []string, stdout, stderr io.Writer) error {
 	filePath := fs.String("file", "", "Path to pre-signed SignedRemediationTask JSON file ('-' for stdin)")
 	pubKeyPath := fs.String("pub", "", "Optional admin Ed25519 public key PEM for local pre-flight check")
 	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
-	token := fs.String("token", os.Getenv("VAUBAN_ADMIN_TOKEN"), "Admin Bearer token")
+	tokenFile := fs.String("token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing admin Bearer token")
+	tokenFlag := fs.String("token", "", "Admin Bearer token")
+	caCert := fs.String("ca-cert", os.Getenv("VAUBAN_ADMIN_CA_CERT"), "Optional CA certificate PEM for HTTPS admin listener")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*filePath) == "" {
 		return errors.New("-file is required")
+	}
+	tok, err := resolveToken(*tokenFile, *tokenFlag)
+	if err != nil {
+		return err
 	}
 
 	raw, err := readInputFile(*filePath)
@@ -433,12 +551,59 @@ func runSubmit(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var created protocol.SignedRemediationTask
-	if err := adminRequest(http.MethodPost, *serverURL, "/api/v1/admin/tasks", *token, task, &created); err != nil {
+	if err := adminRequest(http.MethodPost, *serverURL, "/api/v1/admin/tasks", tok, *caCert, task, &created); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Submitted signed remediation task %s for agent %s (%s)\n",
-		created.TaskID, created.TargetAgentID, created.Action)
+		sanitizeTerminal(created.TaskID), sanitizeTerminal(created.TargetAgentID), sanitizeTerminal(string(created.Action)))
 	return nil
+}
+
+func runRevoke(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("vauban-ctl revoke", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	serialHex := fs.String("serial", "", "Hexadecimal serial number of compromised client certificate")
+	reason := fs.String("reason", "administrative revocation", "Revocation audit reason")
+	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
+	tokenFile := fs.String("token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing admin Bearer token")
+	tokenFlag := fs.String("token", "", "Admin Bearer token")
+	caCert := fs.String("ca-cert", os.Getenv("VAUBAN_ADMIN_CA_CERT"), "Optional CA certificate PEM for HTTPS admin listener")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*serialHex) == "" {
+		return errors.New("-serial is required")
+	}
+	tok, err := resolveToken(*tokenFile, *tokenFlag)
+	if err != nil {
+		return err
+	}
+
+	payload := map[string]string{
+		"serial_hex": strings.TrimSpace(*serialHex),
+		"reason":     strings.TrimSpace(*reason),
+	}
+	var resp map[string]any
+	if err := adminRequest(http.MethodPost, *serverURL, "/api/v1/admin/revocations", tok, *caCert, payload, &resp); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Revoked certificate serial %s\n", sanitizeTerminal(strings.TrimSpace(*serialHex)))
+	return nil
+}
+
+func resolveToken(tokenFile, tokenFlag string) (string, error) {
+	if strings.TrimSpace(tokenFile) != "" {
+		return server.LoadSecretTokenFile(strings.TrimSpace(tokenFile))
+	}
+	if envTok := strings.TrimSpace(os.Getenv("VAUBAN_ADMIN_TOKEN")); envTok != "" {
+		return envTok, nil
+	}
+	if strings.TrimSpace(tokenFlag) != "" {
+		return strings.TrimSpace(tokenFlag), nil
+	}
+	return "", errors.New("admin token required (pass -token-file or set VAUBAN_ADMIN_TOKEN_FILE / VAUBAN_ADMIN_TOKEN)")
 }
 
 func normalizeActionFlag(raw string) protocol.ActionType {
@@ -505,11 +670,56 @@ func loadEd25519PrivSecure(path string) (ed25519.PrivateKey, error) {
 }
 
 func loadEd25519Pub(path string) (ed25519.PublicKey, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat public key %q: %w", path, err)
+	}
+	if runtime.GOOS != "windows" && (info.Mode().Perm()&0o022) != 0 {
+		return nil, fmt.Errorf("public key %q has insecure group/world-writable permissions %04o", path, info.Mode().Perm())
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read public key %q: %w", path, err)
 	}
 	return crypto.ParseEd25519PublicKeyPEM(raw)
+}
+
+func writeExclusiveFile(path string, data []byte, perm os.FileMode, force bool) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	if !force {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("refusing to overwrite existing file %q (pass -force to overwrite)", path)
+			}
+			return err
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return err
+		}
+		_ = f.Close()
+		return os.Chmod(path, perm)
+	}
+	tmp := path + ".tmp"
+	_ = os.Remove(tmp)
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Chmod(path, perm)
 }
 
 func readInputFile(path string) ([]byte, error) {
@@ -527,7 +737,7 @@ func generateTaskID(now time.Time) (string, error) {
 	return fmt.Sprintf("task-%s-%s", now.Format("20060102-150405"), hex.EncodeToString(b[:])), nil
 }
 
-func adminRequest(method, baseURL, path, token string, reqBody any, respDst any) error {
+func adminRequest(method, baseURL, path, token, caCertPath string, reqBody any, respDst any) error {
 	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	u, err := url.Parse(cleanBase)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -554,7 +764,32 @@ func adminRequest(method, baseURL, path, token string, reqBody any, respDst any)
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	tr := &http.Transport{}
+	if strings.TrimSpace(caCertPath) != "" {
+		raw, err := os.ReadFile(strings.TrimSpace(caCertPath))
+		if err != nil {
+			return fmt.Errorf("read admin CA cert %q: %w", caCertPath, err)
+		}
+		pool := x509.NewCertPool()
+		block, _ := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return fmt.Errorf("invalid CA CERTIFICATE PEM in %q", caCertPath)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+		pool.AddCert(cert)
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    pool,
+		}
+	}
+
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: tr,
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -566,7 +801,7 @@ func adminRequest(method, baseURL, path, token string, reqBody any, respDst any)
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+		return fmt.Errorf("%s %s returned HTTP %d: %s", method, path, resp.StatusCode, sanitizeTerminal(strings.TrimSpace(string(bodyBytes))))
 	}
 	if respDst != nil && len(bodyBytes) > 0 {
 		if err := json.Unmarshal(bodyBytes, respDst); err != nil {
@@ -574,6 +809,18 @@ func adminRequest(method, baseURL, path, token string, reqBody any, respDst any)
 		}
 	}
 	return nil
+}
+
+// sanitizeTerminal strips all ASCII C0 (< 0x20, 0x7f) and Unicode C1 (0x80..0x9f)
+// control characters (including ESC 0x1b ANSI/OSC terminal escape sequences) from
+// server-supplied strings before printing to the administrator's terminal.
+func sanitizeTerminal(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func envOrDefault(key, fallback string) string {

@@ -223,6 +223,22 @@ func TestPerimeterAuditModelsValidate(t *testing.T) {
 			},
 			wantErr: ErrInvalidPort,
 		},
+		{
+			name: "rejects excessive port list (> MaxPortsPerAuditJob)",
+			job: func() PerimeterAuditJob {
+				ports := make([]uint16, MaxPortsPerAuditJob+1)
+				for i := range ports {
+					ports[i] = uint16(i + 1)
+				}
+				return PerimeterAuditJob{
+					JobID:      "job-20261222-007",
+					TargetHost: "edge.example.com",
+					Ports:      ports,
+					CreatedAt:  now,
+				}
+			}(),
+			wantErr: ErrInvalidPort,
+		},
 	}
 
 	for _, tc := range jobTests {
@@ -413,6 +429,36 @@ func TestSignedRemediationTaskValidation(t *testing.T) {
 				UpdatePackage: &UpdatePackageParams{
 					PackageName:   "openssl",
 					TargetVersion: "~root",
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects trailing apt remove modifier '-' on package_name",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "openssl-",
+					TargetVersion: "3.0.15",
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects trailing apt install modifier '+' on target_version",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "openssl",
+					TargetVersion: "3.0.15+",
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects non-digit leading target_version (dnf subpackage ambiguity)",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "openssl",
+					TargetVersion: "libs-3.0",
 				},
 			}),
 			wantErr: ErrInvalidActionParams,

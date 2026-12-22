@@ -37,11 +37,14 @@ var (
 	// Strict systemd unit identifier (must end in an explicit unit suffix, no path traversal or leading '-').
 	reSystemdUnit = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,127}\.(service|socket|timer|target|mount|path)$`)
 
-	// Strict package name (must start with alphanumeric so it can never act as a CLI flag like --foo).
-	rePackageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,127}$`)
+	// Strict package name (must start AND end with alphanumeric to block leading CLI flags
+	// like --foo and trailing apt install/remove modifiers like pkg+ or pkg-).
+	rePackageName = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9.+_-]{0,125}[a-zA-Z0-9])?$`)
 
-	// Strict package version (supports epochs, tildes, pluses, hyphens; must start with alphanumeric).
-	rePackageVersion = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+:~_-]{0,63}$`)
+	// Strict package version (must start with a digit 0-9 to eliminate dnf name-version
+	// subpackage ambiguity like openssl + libs-3.0, and must end with alphanumeric to block
+	// trailing apt install/remove modifiers like 1.0- or 1.0+).
+	rePackageVersion = regexp.MustCompile(`^[0-9]([a-zA-Z0-9.+:~_-]{0,61}[a-zA-Z0-9])?$`)
 
 	// Strict CIDR syntax pre-check before netip.ParsePrefix validation.
 	reCIDR = regexp.MustCompile(`^[0-9a-fA-F:.]+/[0-9]{1,3}$`)
@@ -62,6 +65,12 @@ func ContainsShellMetacharacters(s string) bool {
 		}
 	}
 	return strings.ContainsAny(s, shellMetachars)
+}
+
+// IsValidIdentifier reports whether val satisfies Vauban's strict identifier syntax
+// and contains zero control or shell metacharacters.
+func IsValidIdentifier(val string) bool {
+	return !ContainsShellMetacharacters(val) && reIdentifier.MatchString(val)
 }
 
 func validateIdentifier(field, val string) error {

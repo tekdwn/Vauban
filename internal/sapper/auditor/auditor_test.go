@@ -81,7 +81,7 @@ func TestAuditorWithHTTPTestTLSServerHardenedEndpoint(t *testing.T) {
 
 	dns := &mockDNS{
 		txts: map[string][]string{
-			"_vauban-verify.example.com": {txtToken},
+			"_vauban-verify.example.com": {guard.ComputeDomainOwnershipToken(txtToken, "example.com")},
 		},
 		ips: map[string][]netip.Addr{
 			"example.com": {netip.MustParseAddr("127.0.0.1")},

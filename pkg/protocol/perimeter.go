@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// MaxPortsPerAuditJob bounds the number of ports a single PerimeterAuditJob can probe.
+const MaxPortsPerAuditJob = 64
+
 // PerimeterAuditJob defines a scoped, non-destructive external exposure check
 // polled and executed by a sapper perimeter auditing agent.
 type PerimeterAuditJob struct {
@@ -30,6 +33,9 @@ func (j *PerimeterAuditJob) Validate() error {
 	}
 	if len(j.Ports) == 0 {
 		return fmt.Errorf("%w: at least one port is required", ErrInvalidPort)
+	}
+	if len(j.Ports) > MaxPortsPerAuditJob {
+		return fmt.Errorf("%w: ports count %d exceeds maximum %d", ErrInvalidPort, len(j.Ports), MaxPortsPerAuditJob)
 	}
 	seen := make(map[uint16]struct{}, len(j.Ports))
 	for i, port := range j.Ports {
@@ -119,6 +125,9 @@ func (r *PerimeterAuditReport) Validate() error {
 	}
 	if r.AuditedAt.IsZero() {
 		return fmt.Errorf("%w: audited_at is required", ErrInvalidTimestamp)
+	}
+	if len(r.PortResults) > MaxPortsPerAuditJob {
+		return fmt.Errorf("%w: port_results count %d exceeds maximum %d", ErrInvalidPort, len(r.PortResults), MaxPortsPerAuditJob)
 	}
 	for i, pr := range r.PortResults {
 		if pr.Port == 0 {

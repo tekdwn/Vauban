@@ -37,6 +37,19 @@ type HeartbeatResponse struct {
 	PendingTasks int       `json:"pending_tasks"`
 }
 
+// CertRenewalRequest carries a PEM-encoded PKCS#10 CSR submitted over mTLS by an
+// already-authenticated, unrevoked agent to renew its short-lived leaf certificate.
+type CertRenewalRequest struct {
+	CSRPEM string `json:"csr_pem"`
+}
+
+// CertRenewalResponse returns the renewed short-lived leaf certificate chain PEM.
+type CertRenewalResponse struct {
+	CertificatePEM string    `json:"certificate_pem"`
+	SerialHex      string    `json:"serial_hex"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
 // TaskExecutionStatus enumerates terminal outcomes reported by starfort for a SignedRemediationTask.
 type TaskExecutionStatus string
 

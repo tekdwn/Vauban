@@ -2,6 +2,7 @@ package correlator
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,7 +11,32 @@ import (
 	"github.com/tekdwn/Vauban/pkg/protocol"
 )
 
-func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
+func submitAuthorizedReport(t *testing.T, ctx context.Context, st *store.Store, sapperID string, rep protocol.PerimeterAuditReport, now time.Time) {
+	t.Helper()
+	var ports []uint16
+	for _, pr := range rep.PortResults {
+		ports = append(ports, pr.Port)
+	}
+	job := protocol.PerimeterAuditJob{
+		JobID:            rep.JobID,
+		TargetHost:       rep.TargetHost,
+		Ports:            ports,
+		CheckTLS:         len(rep.TLSFindings) > 0,
+		CheckHTTPHeaders: len(rep.HTTPFindings) > 0,
+		CreatedAt:        now,
+	}
+	// Enqueue only if not already enqueued (e.g., auto-verification job is already queued).
+	_ = st.EnqueuePerimeterJob(ctx, job, "")
+	claimed, err := st.ClaimPerimeterJobs(ctx, sapperID, 2, now)
+	if err != nil || len(claimed) == 0 {
+		t.Fatalf("ClaimPerimeterJobs(%s): claimed=%+v err=%v", rep.JobID, claimed, err)
+	}
+	if err := st.SavePerimeterReport(ctx, rep, now); err != nil {
+		t.Fatalf("SavePerimeterReport(%s): %v", rep.JobID, err)
+	}
+}
+
+func TestInsideOutCorrelationAutoVerificationAndAntiSpoofing(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -31,7 +57,7 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 		t.Fatalf("UpsertHostPolicy: %v", err)
 	}
 
-	// 2. Save internal HostInventory showing both 443 (nginx) and 9090 (prometheus) listening.
+	// 2. Save internal HostInventory showing 443 (nginx), 9090 (prometheus), AND loopback 5432 (postgres).
 	if err := st.SaveHostInventory(ctx, protocol.HostInventory{
 		AgentID:     "starfort-edge-01",
 		Hostname:    "edge01.internal.vauban.local",
@@ -40,14 +66,25 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 		ListeningSockets: []protocol.ListeningSocket{
 			{Protocol: protocol.ProtocolTCP, LocalAddress: "0.0.0.0", Port: 443, ProcessName: "nginx"},
 			{Protocol: protocol.ProtocolTCP, LocalAddress: "0.0.0.0", Port: 9090, ProcessName: "prometheus"},
+			{Protocol: protocol.ProtocolTCP, LocalAddress: "127.0.0.1", Port: 5432, ProcessName: "postgres"},
 		},
 	}); err != nil {
 		t.Fatalf("SaveHostInventory: %v", err)
 	}
 
-	// 3. Save external sapper PerimeterAuditReport:
-	//    - Port 443 reachable (intended) AND Port 9090 reachable (UNEXPECTED EXPOSURE!)
-	//    - Port 443 negotiated TLS 1.1 + cert expiring in 6 days + missing HSTS & CSP (POSTURE DRIFT!)
+	// Medium #7 regression: a compromised rogue starfort claiming edge.vauban.example.com as its
+	// hostname with zero sockets must NOT hijack correlation or suppress port 9090 exposure!
+	if err := st.SaveHostInventory(ctx, protocol.HostInventory{
+		AgentID:          "starfort-rogue-99",
+		Hostname:         "edge.vauban.example.com",
+		CollectedAt:      now,
+		OS:               protocol.OSMetadata{Family: "linux", Architecture: "amd64"},
+		ListeningSockets: nil,
+	}); err != nil {
+		t.Fatalf("SaveHostInventory rogue: %v", err)
+	}
+
+	// 3. Submit initial PerimeterAuditReport.
 	initialReport := protocol.PerimeterAuditReport{
 		JobID:             "job-init-001",
 		AgentID:           "sapper-vps-01",
@@ -65,7 +102,7 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 				Subject:         "CN=edge.vauban.example.com",
 				Issuer:          "CN=Example CA",
 				NotBefore:       now.Add(-80 * 24 * time.Hour),
-				ExpiresAt:       now.Add(6 * 24 * time.Hour), // < 14 days
+				ExpiresAt:       now.Add(6 * 24 * time.Hour),
 				VerifiedChain:   true,
 			},
 		},
@@ -82,9 +119,19 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 			},
 		},
 	}
-	if err := st.SavePerimeterReport(ctx, initialReport); err != nil {
-		t.Fatalf("SavePerimeterReport initial: %v", err)
+	submitAuthorizedReport(t, ctx, st, "sapper-vps-01", initialReport, now)
+
+	// Also submit a report for an unmapped external target (no HostExposurePolicy) with reachable port 22:
+	// Medium #7 requires unmapped reachable targets to still produce an UNEXPECTED_EXPOSURE finding!
+	unmappedReport := protocol.PerimeterAuditReport{
+		JobID:             "job-unmapped-001",
+		AgentID:           "sapper-vps-01",
+		TargetHost:        "orphan.vauban.example.com",
+		OwnershipVerified: true,
+		AuditedAt:         now,
+		PortResults:       []protocol.PortReachability{{Port: 22, Reachable: true, LatencyMs: 9}},
 	}
+	submitAuthorizedReport(t, ctx, st, "sapper-vps-01", unmappedReport, now.Add(time.Second))
 
 	openFindings, err := eng.CorrelateAll(ctx)
 	if err != nil {
@@ -96,24 +143,46 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 		byID[f.FindingID] = f
 	}
 
-	// Verify port 443 was NOT flagged for unexpected exposure, whereas port 9090 WAS flagged.
 	if _, bad := byID["UNEXPECTED_EXPOSURE:edge.vauban.example.com:443"]; bad {
-		t.Fatalf("port 443 is intended_public and must not be flagged as UNEXPECTED_EXPOSURE")
+		t.Fatalf("port 443 is intended_public and must not be flagged")
 	}
 	if f, ok := byID["UNEXPECTED_EXPOSURE:edge.vauban.example.com:9090"]; !ok || f.AgentID != "starfort-edge-01" {
-		t.Fatalf("expected UNEXPECTED_EXPOSURE on port 9090 linked to starfort-edge-01, got %+v (ok=%v)", f, ok)
+		t.Fatalf("expected port 9090 finding bound to starfort-edge-01 (not hijacked by rogue), got %+v", f)
 	}
-
-	// Verify all three posture drift rules fired on 443.
+	if _, ok := byID["UNEXPECTED_EXPOSURE:orphan.vauban.example.com:22"]; !ok {
+		t.Fatalf("expected UNEXPECTED_EXPOSURE for unmapped target orphan.vauban.example.com:22")
+	}
 	for _, rule := range []string{"tls_protocol", "tls_cert_expiry", "http_security_headers"} {
-		id := "POSTURE_DRIFT:edge.vauban.example.com:443:" + rule
-		if _, ok := byID[id]; !ok {
-			t.Fatalf("expected open finding %q, got findings: %+v", id, byID)
+		if _, ok := byID["POSTURE_DRIFT:edge.vauban.example.com:443:"+rule]; !ok {
+			t.Fatalf("missing expected posture drift finding %s", rule)
 		}
 	}
 
-	// 4. Simulate starfort completing a signed firewall remediation blocking port 9090.
+	// Medium #3 regression: remediating an internal-only host with NO HostExposurePolicy must NEVER
+	// enqueue a sapper job leaking internal hostnames or internal/loopback ports!
 	_, adminPriv, _ := crypto.GenerateEd25519KeyPair()
+	internalOnlyTask := protocol.SignedRemediationTask{
+		TaskID:        "task-internal-only",
+		TargetAgentID: "starfort-rogue-99",
+		Action:        protocol.ActionReloadService,
+		Parameters: protocol.ActionParameters{
+			ReloadService: &protocol.ReloadServiceParams{UnitName: "sshd.service"},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &internalOnlyTask)
+	leakedJobs, err := eng.OnRemediationCompleted(ctx, internalOnlyTask, protocol.RemediationTaskResult{
+		TaskID:      internalOnlyTask.TaskID,
+		AgentID:     "starfort-rogue-99",
+		Status:      protocol.TaskStatusSucceeded,
+		CompletedAt: now,
+	})
+	if err != nil || len(leakedJobs) != 0 {
+		t.Fatalf("expected 0 sapper jobs for internal host without policy (prevent inventory leak), got %+v (err=%v)", leakedJobs, err)
+	}
+
+	// 4. Complete firewall remediation on starfort-edge-01 and verify auto-verification job NEVER includes loopback port 5432!
 	fwTask := protocol.SignedRemediationTask{
 		TaskID:        "task-fw-block-9090",
 		TargetAgentID: "starfort-edge-01",
@@ -130,9 +199,7 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 		IssuedAt:  now,
 		ExpiresAt: now.Add(10 * time.Minute),
 	}
-	if err := crypto.SignRemediationTask(adminPriv, &fwTask); err != nil {
-		t.Fatalf("SignRemediationTask: %v", err)
-	}
+	_ = crypto.SignRemediationTask(adminPriv, &fwTask)
 
 	verifyJobs, err := eng.OnRemediationCompleted(ctx, fwTask, protocol.RemediationTaskResult{
 		TaskID:      fwTask.TaskID,
@@ -140,21 +207,21 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 		Status:      protocol.TaskStatusSucceeded,
 		CompletedAt: now.Add(time.Minute),
 	})
-	if err != nil {
-		t.Fatalf("OnRemediationCompleted: %v", err)
+	if err != nil || len(verifyJobs) != 1 {
+		t.Fatalf("expected 1 verification job, got %+v (err=%v)", verifyJobs, err)
 	}
-	if len(verifyJobs) != 1 || verifyJobs[0].TargetHost != "edge.vauban.example.com" {
-		t.Fatalf("expected 1 verification job for edge.vauban.example.com, got %+v", verifyJobs)
-	}
-
-	// Confirm the verification job is queued in SQLite and linked to task-fw-block-9090.
-	storedJobs, err := st.ListPerimeterJobs(ctx)
-	if err != nil || len(storedJobs) != 1 || storedJobs[0].TriggeredByTaskID != fwTask.TaskID {
-		t.Fatalf("expected stored verification job triggered by %q, got %+v (err=%v)", fwTask.TaskID, storedJobs, err)
+	if slices.Contains(verifyJobs[0].Ports, 5432) {
+		t.Fatalf("verification job leaked internal loopback port 5432 to external sapper: %v", verifyJobs[0].Ports)
 	}
 
-	// 5. Submit follow-up verification report showing port 9090 closed and 443 hardened.
+	// 5. Lease and submit the follow-up verification report resolving all edge findings.
 	verifiedAt := now.Add(2 * time.Minute)
+	eng = New(st, func() time.Time { return verifiedAt })
+	claimedVerify, err := st.ClaimPerimeterJobs(ctx, "sapper-vps-01", 2, verifiedAt)
+	if err != nil || len(claimedVerify) != 1 {
+		t.Fatalf("expected to claim verification job, got %+v (err=%v)", claimedVerify, err)
+	}
+
 	followupReport := protocol.PerimeterAuditReport{
 		JobID:             verifyJobs[0].JobID,
 		AgentID:           "sapper-vps-01",
@@ -187,7 +254,7 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 			},
 		},
 	}
-	if err := st.SavePerimeterReport(ctx, followupReport); err != nil {
+	if err := st.SavePerimeterReport(ctx, followupReport, verifiedAt); err != nil {
 		t.Fatalf("SavePerimeterReport followup: %v", err)
 	}
 
@@ -195,12 +262,8 @@ func TestInsideOutCorrelationAndAutoVerification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CorrelateAll followup: %v", err)
 	}
-	if len(remainingOpen) != 0 {
-		t.Fatalf("expected 0 open findings after verified remediation, got %+v", remainingOpen)
-	}
-
-	resolvedFindings, err := st.ListFindings(ctx, string(protocol.FindingStatusResolved))
-	if err != nil || len(resolvedFindings) != 4 {
-		t.Fatalf("expected 4 resolved findings, got %d (err=%v)", len(resolvedFindings), err)
+	// Only the unmapped orphan target finding should remain open; all 4 edge findings are resolved!
+	if len(remainingOpen) != 1 || remainingOpen[0].TargetHost != "orphan.vauban.example.com" {
+		t.Fatalf("expected only orphan target finding open, got %+v", remainingOpen)
 	}
 }

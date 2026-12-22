@@ -19,12 +19,14 @@ import (
 )
 
 const (
-	DefaultPollInterval      = 30 * time.Second
-	DefaultPollJitter        = 0.20
-	DefaultCommandTimeout    = 30 * time.Second
-	DefaultPackageManager    = "apt"
-	DefaultFirewallBackend   = "ufw"
-	MaxConfigFileBytes       = 1 << 20 // 1 MiB
+	DefaultPollInterval   = 30 * time.Second
+	DefaultPollJitter     = 0.20
+	DefaultCommandTimeout = 30 * time.Second
+	DefaultPackageManager = "apt"
+	// DefaultFirewallBackend defaults to "iptables" (direct /usr/sbin/iptables + ip6tables),
+	// which works under CAP_NET_ADMIN / systemd sandboxing without ufw's Python wrapper assumptions.
+	DefaultFirewallBackend = "iptables"
+	MaxConfigFileBytes     = 1 << 20 // 1 MiB
 )
 
 var (

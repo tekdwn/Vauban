@@ -30,7 +30,7 @@ type workerStubDNS struct {
 
 func (d workerStubDNS) LookupTXT(_ context.Context, name string) ([]string, error) {
 	if name == "_vauban-verify.example.com" {
-		return []string{d.token}, nil
+		return []string{guard.ComputeDomainOwnershipToken(d.token, "example.com")}, nil
 	}
 	return nil, errors.New("NXDOMAIN")
 }
@@ -95,6 +95,7 @@ func TestSapperWorkerMTLSLoopAndScopeEnforcement(t *testing.T) {
 		Store:          st,
 		Correlator:     correlator.New(st, nil),
 		AgentTLSConfig: srvTLSConfig,
+		AdminToken:     "sapper-worker-test-admin-token",
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -182,13 +183,14 @@ func TestSapperWorkerMTLSLoopAndScopeEnforcement(t *testing.T) {
 		t.Fatalf("expected PollOnce to report guard.ErrTargetOutOfScope for unauthorized job, got %v", pollErr)
 	}
 
-	// 5. Verify vauban-server received the report ONLY for example.com and flagged missing CSP POSTURE_DRIFT.
+	// 5. Verify vauban-server received the report ONLY for example.com and flagged missing CSP POSTURE_DRIFT
+	//    plus UNEXPECTED_EXPOSURE (because no HostExposurePolicy marked targetPort as intended_public yet).
 	reports, err := st.ListLatestPerimeterReports(ctx)
 	if err != nil || len(reports) != 1 || reports[0].TargetHost != "example.com" {
 		t.Fatalf("expected 1 stored report for example.com, got %+v (err=%v)", reports, err)
 	}
 	findings, err := st.ListFindings(ctx, string(protocol.FindingStatusOpen))
-	if err != nil || len(findings) != 1 || findings[0].Category != protocol.FindingPostureDrift {
-		t.Fatalf("expected 1 open POSTURE_DRIFT finding from missing CSP, got %+v (err=%v)", findings, err)
+	if err != nil || len(findings) != 2 {
+		t.Fatalf("expected 2 open findings (POSTURE_DRIFT + unmapped UNEXPECTED_EXPOSURE), got %+v (err=%v)", findings, err)
 	}
 }

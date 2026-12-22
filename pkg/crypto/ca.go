@@ -44,9 +44,11 @@ func (r CertRole) IsClientRole() bool {
 
 // Short-lived certificate validity defaults and bounds.
 const (
-	DefaultRootCAValidity = 5 * 365 * 24 * time.Hour
-	DefaultLeafValidity   = 24 * time.Hour
-	MaxLeafValidity       = 7 * 24 * time.Hour
+	DefaultRootCAValidity         = 5 * 365 * 24 * time.Hour
+	DefaultIntermediateCAValidity = 90 * 24 * time.Hour
+	MaxIntermediateCAValidity     = 365 * 24 * time.Hour
+	DefaultLeafValidity           = 24 * time.Hour
+	MaxLeafValidity               = 7 * 24 * time.Hour
 )
 
 // Sentinel errors returned by CA, mTLS, and certificate role checks.
@@ -55,10 +57,19 @@ var (
 	ErrMissingCertRole      = errors.New("crypto: certificate missing OrganizationalUnit role")
 	ErrConflictingCertRoles = errors.New("crypto: certificate contains multiple OrganizationalUnit values")
 	ErrUnauthorizedCertRole = errors.New("crypto: certificate role is not authorized for this connection")
+	ErrCertificateRevoked   = errors.New("crypto: certificate serial has been revoked")
 	ErrExcessiveCertTTL     = errors.New("crypto: leaf certificate validity exceeds maximum short-lived TTL")
 	ErrInvalidCertOptions   = errors.New("crypto: invalid certificate issuance options")
 	ErrInvalidCA            = errors.New("crypto: invalid CA certificate or private key")
 )
+
+// CertificateSerialHex returns the lowercase canonical hexadecimal representation of cert's SerialNumber.
+func CertificateSerialHex(cert *x509.Certificate) string {
+	if cert == nil || cert.SerialNumber == nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", cert.SerialNumber)
+}
 
 // InternalCA manages an internal ECDSA P-256 Root CA capable of issuing short-lived
 // role-bound server and client X.509 certificates.
@@ -143,8 +154,7 @@ func NewRootCA(commonName string, validity time.Duration) (*InternalCA, error) {
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		MaxPathLen:            0,
-		MaxPathLenZero:        true,
+		MaxPathLen:            1,
 		SubjectKeyId:          ski,
 		AuthorityKeyId:        ski,
 	}
@@ -224,6 +234,188 @@ func (ca *InternalCA) KeyPEM() ([]byte, error) {
 		return nil, fmt.Errorf("crypto: marshal CA private key: %w", err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+// IssueIntermediateCA mints a time-bounded Intermediate Issuing CA signed by this Root CA
+// with MaxPathLen=0 (so the intermediate can issue leaf certs only, never sub-CAs).
+// Operators keep the Root CA private key offline and deploy only the Intermediate Issuing CA
+// on vauban-server for automated mTLS leaf renewal.
+func (ca *InternalCA) IssueIntermediateCA(commonName string, validity time.Duration) (*InternalCA, []byte, []byte, error) {
+	if ca == nil || ca.cert == nil || ca.privKey == nil || !ca.cert.IsCA {
+		return nil, nil, nil, ErrInvalidCA
+	}
+	if commonName == "" {
+		return nil, nil, nil, fmt.Errorf("%w: intermediate CommonName is required", ErrInvalidCA)
+	}
+	if validity <= 0 {
+		validity = DefaultIntermediateCAValidity
+	}
+	if validity > MaxIntermediateCAValidity {
+		return nil, nil, nil, fmt.Errorf("%w: intermediate validity %s exceeds %s", ErrInvalidCertOptions, validity, MaxIntermediateCAValidity)
+	}
+
+	interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("crypto: generate intermediate ECDSA P-256 key: %w", err)
+	}
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ski, err := subjectKeyID(&interKey.PublicKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   commonName,
+			Organization: []string{"Vauban Internal PKI"},
+		},
+		NotBefore:             now.Add(-1 * time.Minute),
+		NotAfter:              now.Add(validity),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+		SubjectKeyId:          ski,
+		AuthorityKeyId:        ca.cert.SubjectKeyId,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &interKey.PublicKey, ca.privKey)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("crypto: sign intermediate CA: %w", err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("crypto: parse intermediate CA: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	interCA := &InternalCA{
+		cert:    parsed,
+		privKey: interKey,
+		certPEM: certPEM,
+	}
+	keyPEM, err := interCA.KeyPEM()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return interCA, certPEM, keyPEM, nil
+}
+
+// GenerateClientCSR creates a fresh ECDSA P-256 private key and PEM-encoded PKCS#10
+// Certificate Signing Request for automated mTLS client certificate renewal.
+func GenerateClientCSR(commonName string, role CertRole) ([]byte, []byte, error) {
+	if commonName == "" || !role.IsClientRole() {
+		return nil, nil, ErrInvalidCertOptions
+	}
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("crypto: generate renewal ECDSA P-256 key: %w", err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{
+			CommonName:         commonName,
+			Organization:       []string{"Vauban"},
+			OrganizationalUnit: []string{string(role)},
+		},
+	}, privKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("crypto: create CSR: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(privKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("crypto: marshal renewal key: %w", err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	return csrPEM, keyPEM, nil
+}
+
+// RenewClientCSR verifies proof-of-possession on csrPEM and issues a short-lived ECDSA P-256
+// client certificate strictly bound to authenticatedCN and authenticatedRole (ignoring any
+// Subject, OU, or SAN claims inside the untrusted CSR).
+func (ca *InternalCA) RenewClientCSR(
+	csrPEM []byte,
+	authenticatedCN string,
+	authenticatedRole CertRole,
+	validity time.Duration,
+) ([]byte, *x509.Certificate, error) {
+	if ca == nil || ca.cert == nil || ca.privKey == nil {
+		return nil, nil, ErrInvalidCA
+	}
+	if authenticatedCN == "" || !authenticatedRole.IsClientRole() {
+		return nil, nil, ErrInvalidCertOptions
+	}
+	if validity == 0 {
+		validity = DefaultLeafValidity
+	}
+	if validity < 0 || validity > MaxLeafValidity {
+		return nil, nil, ErrExcessiveCertTTL
+	}
+
+	block, _ := pem.Decode(csrPEM)
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		return nil, nil, fmt.Errorf("%w: malformed CERTIFICATE REQUEST PEM", ErrInvalidCertOptions)
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: parse CSR: %v", ErrInvalidCertOptions, err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, nil, fmt.Errorf("%w: CSR signature invalid: %v", ErrInvalidCertOptions, err)
+	}
+	ecdsaPub, ok := csr.PublicKey.(*ecdsa.PublicKey)
+	if !ok || ecdsaPub.Curve != elliptic.P256() {
+		return nil, nil, fmt.Errorf("%w: CSR public key must be ECDSA P-256", ErrInvalidCertOptions)
+	}
+
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return nil, nil, err
+	}
+	ski, err := subjectKeyID(ecdsaPub)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:         authenticatedCN,
+			Organization:       []string{"Vauban"},
+			OrganizationalUnit: []string{string(authenticatedRole)},
+		},
+		NotBefore:             now.Add(-30 * time.Second),
+		NotAfter:              now.Add(validity),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		SubjectKeyId:          ski,
+		AuthorityKeyId:        ca.cert.SubjectKeyId,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, ecdsaPub, ca.privKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("crypto: sign renewed client certificate: %w", err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, fmt.Errorf("crypto: parse renewed client certificate: %w", err)
+	}
+
+	chainPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	// If ca is an Intermediate Issuing CA (not self-signed), bundle its certificate in the
+	// chain so peers pinned strictly to the offline Root CA verify the full chain seamlessly.
+	if string(ca.cert.RawIssuer) != string(ca.cert.RawSubject) {
+		chainPEM = append(chainPEM, ca.certPEM...)
+	}
+	return chainPEM, parsed, nil
 }
 
 // CertPool returns a new *x509.CertPool containing this Root CA certificate.
@@ -321,10 +513,15 @@ func (ca *InternalCA) IssueCertificate(opts IssueCertOptions) (*IssuedCertificat
 		return nil, fmt.Errorf("crypto: marshal leaf private key: %w", err)
 	}
 
+	leafCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if string(ca.cert.RawIssuer) != string(ca.cert.RawSubject) {
+		leafCertPEM = append(leafCertPEM, ca.certPEM...)
+	}
+
 	return &IssuedCertificate{
 		Certificate: parsed,
 		PrivateKey:  leafKey,
-		CertPEM:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		CertPEM:     leafCertPEM,
 		KeyPEM:      pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
 	}, nil
 }

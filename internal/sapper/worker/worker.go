@@ -18,7 +18,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tekdwn/Vauban/internal/sapper/auditor"
@@ -39,20 +41,36 @@ type Options struct {
 
 // Worker polls vauban-server over TLS 1.3 mTLS and runs scoped perimeter audits.
 type Worker struct {
-	agentID      string
-	serverURL    string
-	jobTimeout   time.Duration
-	pollInterval time.Duration
-	pollJitter   float64
-	httpClient   *http.Client
-	auditor      *auditor.Auditor
-	logOut       io.Writer
+	agentID        string
+	serverURL      string
+	clientCertPath string
+	clientKeyPath  string
+	jobTimeout     time.Duration
+	pollInterval   time.Duration
+	pollJitter     float64
+	httpClient     *http.Client
+	transport      *http.Transport
+	auditor        *auditor.Auditor
+	logOut         io.Writer
+	nowFn          func() time.Time
+
+	certMu     sync.RWMutex
+	activeCert tls.Certificate
 }
 
 // New constructs a sapper Worker from cfg, verifying that the client certificate
 // carries OU=role:sapper and initializing the local Scope & Ownership Guard.
 func New(cfg *config.Config, opts Options) (*Worker, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if err := verifyFileMode(cfg.CACertPath, 0o022); err != nil {
+		return nil, err
+	}
+	if err := verifyFileMode(cfg.ClientCertPath, 0o022); err != nil {
+		return nil, err
+	}
+	if err := verifyFileMode(cfg.ClientKeyPath, 0o077); err != nil {
 		return nil, err
 	}
 
@@ -79,7 +97,24 @@ func New(cfg *config.Config, opts Options) (*Worker, error) {
 		return nil, errors.New("sapper/worker: client certificate CommonName (agent ID) is empty")
 	}
 
-	tlsCfg, err := crypto.BuildClientTLSConfig(caPool, clientCert, cfg.ServerName)
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	wk := &Worker{
+		agentID:        agentID,
+		serverURL:      cfg.ServerURL,
+		clientCertPath: cfg.ClientCertPath,
+		clientKeyPath:  cfg.ClientKeyPath,
+		jobTimeout:     cfg.JobTimeout(),
+		pollInterval:   cfg.PollInterval(),
+		pollJitter:     cfg.PollJitter(),
+		nowFn:          nowFn,
+		activeCert:     clientCert,
+	}
+
+	tlsCfg, err := crypto.BuildDynamicClientTLSConfig(caPool, wk.getActiveCert, cfg.ServerName)
 	if err != nil {
 		return nil, fmt.Errorf("sapper/worker: build TLS 1.3 mTLS client config: %w", err)
 	}
@@ -102,7 +137,7 @@ func New(cfg *config.Config, opts Options) (*Worker, error) {
 			ProbeTimeout:      cfg.ProbeTimeout(),
 			UserAgent:         cfg.EffectiveUserAgent(),
 			TLSRootCAs:        opts.TLSRootCAs,
-			NowFn:             opts.NowFn,
+			NowFn:             nowFn,
 		})
 		if err != nil {
 			return nil, err
@@ -114,23 +149,84 @@ func New(cfg *config.Config, opts Options) (*Worker, error) {
 		logOut = io.Discard
 	}
 
-	return &Worker{
-		agentID:      agentID,
-		serverURL:    cfg.ServerURL,
-		jobTimeout:   cfg.JobTimeout(),
-		pollInterval: cfg.PollInterval(),
-		pollJitter:   cfg.PollJitter(),
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig:     tlsCfg,
-				ForceAttemptHTTP2:   true,
-				MaxIdleConnsPerHost: 2,
-			},
-		},
-		auditor: aud,
-		logOut:  logOut,
-	}, nil
+	tr := &http.Transport{
+		TLSClientConfig:     tlsCfg,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 2,
+	}
+	wk.transport = tr
+	wk.httpClient = &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+	}
+	wk.auditor = aud
+	wk.logOut = logOut
+	return wk, nil
+}
+
+func (w *Worker) getActiveCert() (*tls.Certificate, error) {
+	w.certMu.RLock()
+	defer w.certMu.RUnlock()
+	c := w.activeCert
+	return &c, nil
+}
+
+// RenewCertificate requests a renewed short-lived ECDSA P-256 certificate from
+// POST /api/v1/sapper/renew and hot-swaps it without restarting the worker.
+func (w *Worker) RenewCertificate(ctx context.Context) error {
+	csrPEM, keyPEM, err := crypto.GenerateClientCSR(w.agentID, crypto.RoleSapper)
+	if err != nil {
+		return err
+	}
+	var resp protocol.CertRenewalResponse
+	if err := w.doJSON(ctx, http.MethodPost, "/api/v1/sapper/renew", protocol.CertRenewalRequest{
+		CSRPEM: string(csrPEM),
+	}, &resp); err != nil {
+		return err
+	}
+	newTLSCert, err := tls.X509KeyPair([]byte(resp.CertificatePEM), keyPEM)
+	if err != nil {
+		return fmt.Errorf("sapper/worker: parse renewed keypair: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(newTLSCert.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("sapper/worker: parse renewed leaf cert: %w", err)
+	}
+	newTLSCert.Leaf = leaf
+
+	w.certMu.Lock()
+	w.activeCert = newTLSCert
+	w.certMu.Unlock()
+	w.transport.CloseIdleConnections()
+
+	tmpKey := w.clientKeyPath + ".renew.tmp"
+	if os.WriteFile(tmpKey, keyPEM, 0o600) == nil {
+		_ = os.Chmod(tmpKey, 0o600)
+		_ = os.Rename(tmpKey, w.clientKeyPath)
+	}
+	tmpCert := w.clientCertPath + ".renew.tmp"
+	if os.WriteFile(tmpCert, []byte(resp.CertificatePEM), 0o644) == nil {
+		_ = os.Chmod(tmpCert, 0o644)
+		_ = os.Rename(tmpCert, w.clientCertPath)
+	}
+	return nil
+}
+
+func (w *Worker) maybeRenewCertificate(ctx context.Context) {
+	w.certMu.RLock()
+	leaf := w.activeCert.Leaf
+	w.certMu.RUnlock()
+	if leaf == nil {
+		return
+	}
+	now := w.nowFn().UTC()
+	total := leaf.NotAfter.Sub(leaf.NotBefore)
+	remaining := leaf.NotAfter.Sub(now)
+	if total > 0 && remaining <= total/3 {
+		if err := w.RenewCertificate(ctx); err != nil {
+			fmt.Fprintf(w.logOut, "sapper certificate renewal skipped/failed: %v\n", err)
+		}
+	}
 }
 
 // AgentID returns the sapper identity extracted from the mTLS client certificate CN.
@@ -160,30 +256,47 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 }
 
-// PollOnce polls /api/v1/sapper/jobs over mTLS, runs local Guard + non-destructive
-// audits with per-job context timeouts, and pushes validated PerimeterAuditReports
-// to /api/v1/sapper/reports.
+// PollOnce drains up to maxJobsPerPollCycle jobs one lease at a time (claiming 1 job,
+// auditing it within w.jobTimeout, and immediately submitting its report before claiming
+// the next job) so slow jobs never outlive their server lease.
 //
 // Jobs rejected by the local Scope & Ownership Guard are logged and dropped without
 // opening any network connection to the target.
 func (w *Worker) PollOnce(ctx context.Context) error {
-	var jobsResp protocol.PollPerimeterJobsResponse
-	if err := w.doJSON(ctx, http.MethodGet, "/api/v1/sapper/jobs", nil, &jobsResp); err != nil {
-		return fmt.Errorf("poll jobs: %w", err)
-	}
+	w.maybeRenewCertificate(ctx)
+
+	const maxJobsPerPollCycle = 8
 
 	var errs []error
-	for _, job := range jobsResp.Jobs {
-		jobCtx, cancel := context.WithTimeout(ctx, w.jobTimeout)
-		report, err := w.auditor.AuditJob(jobCtx, w.agentID, job)
-		cancel()
-		if err != nil {
-			fmt.Fprintf(w.logOut, "sapper refused/aborted job %s (target=%s): %v\n", job.JobID, job.TargetHost, err)
-			errs = append(errs, fmt.Errorf("job %s: %w", job.JobID, err))
-			continue
+	for i := 0; i < maxJobsPerPollCycle; i++ {
+		var jobsResp protocol.PollPerimeterJobsResponse
+		if err := w.doJSON(ctx, http.MethodGet, "/api/v1/sapper/jobs", nil, &jobsResp); err != nil {
+			errs = append(errs, fmt.Errorf("poll jobs: %w", err))
+			break
 		}
-		if err := w.doJSON(ctx, http.MethodPost, "/api/v1/sapper/reports", report, nil); err != nil {
-			errs = append(errs, fmt.Errorf("submit report for job %s: %w", job.JobID, err))
+		if len(jobsResp.Jobs) == 0 {
+			break
+		}
+
+		abortedLease := false
+		for _, job := range jobsResp.Jobs {
+			jobCtx, cancel := context.WithTimeout(ctx, w.jobTimeout)
+			report, err := w.auditor.AuditJob(jobCtx, w.agentID, job)
+			cancel()
+			if err != nil {
+				fmt.Fprintf(w.logOut, "sapper refused/aborted job %s (target=%s): %v\n", job.JobID, job.TargetHost, err)
+				errs = append(errs, fmt.Errorf("job %s: %w", job.JobID, err))
+				abortedLease = true
+				continue
+			}
+			if err := w.doJSON(ctx, http.MethodPost, "/api/v1/sapper/reports", report, nil); err != nil {
+				errs = append(errs, fmt.Errorf("submit report for job %s: %w", job.JobID, err))
+				abortedLease = true
+			}
+		}
+		if abortedLease {
+			// Active lease slot remains occupied until server lease expiry; stop draining this cycle.
+			break
 		}
 	}
 	return errors.Join(errs...)
@@ -248,6 +361,17 @@ func computeJitteredInterval(base time.Duration, jitterFraction float64) time.Du
 		return base
 	}
 	return d
+}
+
+func verifyFileMode(path string, forbiddenMask os.FileMode) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("sapper/worker: stat %q: %w", path, err)
+	}
+	if runtime.GOOS != "windows" && (info.Mode().Perm()&forbiddenMask) != 0 {
+		return fmt.Errorf("sapper/worker: file %q has insecure permissions %04o", path, info.Mode().Perm())
+	}
+	return nil
 }
 
 func loadCertPool(path string) (*x509.CertPool, error) {

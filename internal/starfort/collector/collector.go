@@ -24,12 +24,31 @@ type CommandRunner interface {
 // ExecRunner is the production CommandRunner backed by os/exec.CommandContext.
 type ExecRunner struct{}
 
-// Run executes binary directly via exec.CommandContext without shell interpolation.
+var trustedCollectorBinaries = map[string][]string{
+	"systemctl":  {"/usr/bin/systemctl", "/bin/systemctl"},
+	"dpkg-query": {"/usr/bin/dpkg-query", "/bin/dpkg-query"},
+	"rpm":        {"/usr/bin/rpm", "/bin/rpm"},
+}
+
+// Run executes an allowlisted read-only system binary via its verified absolute path
+// (never searching the parent process's untrusted PATH and never invoking a shell).
 func (ExecRunner) Run(ctx context.Context, binary string, args ...string) ([]byte, error) {
-	if strings.TrimSpace(binary) == "" || protocol.ContainsShellMetacharacters(binary) {
-		return nil, fmt.Errorf("collector: invalid binary %q", binary)
+	candidates, ok := trustedCollectorBinaries[filepath.Base(strings.TrimSpace(binary))]
+	if !ok {
+		return nil, fmt.Errorf("collector: untrusted binary %q", binary)
 	}
-	cmd := exec.CommandContext(ctx, binary, args...)
+	var resolved string
+	for _, absPath := range candidates {
+		info, err := os.Stat(absPath)
+		if err == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || (info.Mode().Perm()&0o022) == 0) {
+			resolved = absPath
+			break
+		}
+	}
+	if resolved == "" {
+		return nil, fmt.Errorf("collector: binary %q not found in trusted system directories", binary)
+	}
+	cmd := exec.CommandContext(ctx, resolved, args...)
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
 	return cmd.Output()
 }
@@ -197,7 +216,7 @@ func (c *Collector) collectOSMetadata() protocol.OSMetadata {
 func (c *Collector) collectSystemdUnits(ctx context.Context) []protocol.SystemdUnit {
 	out, err := c.runner.Run(
 		ctx,
-		"systemctl",
+		"/usr/bin/systemctl",
 		"list-units",
 		"--type=service",
 		"--state=active",
@@ -214,7 +233,7 @@ func (c *Collector) collectSystemdUnits(ctx context.Context) []protocol.SystemdU
 func (c *Collector) collectInstalledPackages(ctx context.Context) []protocol.InstalledPackage {
 	if out, err := c.runner.Run(
 		ctx,
-		"dpkg-query",
+		"/usr/bin/dpkg-query",
 		"-W",
 		"-f=${Package}\t${Version}\t${Architecture}\n",
 	); err == nil {
@@ -223,7 +242,7 @@ func (c *Collector) collectInstalledPackages(ctx context.Context) []protocol.Ins
 
 	if out, err := c.runner.Run(
 		ctx,
-		"rpm",
+		"/usr/bin/rpm",
 		"-qa",
 		"--queryformat",
 		"%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n",

@@ -87,10 +87,16 @@ func TestValidateArgvBlocksShellsAndMetacharacters(t *testing.T) {
 		wantErr error
 	}{
 		{
-			name:    "valid systemctl reload argv",
-			binary:  "systemctl",
+			name:    "valid absolute systemctl reload argv",
+			binary:  "/usr/bin/systemctl",
 			args:    []string{"reload", "--", "nginx.service"},
 			wantErr: nil,
+		},
+		{
+			name:    "blocks relative / bare binary lookup via parent PATH",
+			binary:  "systemctl",
+			args:    []string{"reload", "--", "nginx.service"},
+			wantErr: ErrUnsafeArgument,
 		},
 		{
 			name:    "blocks /bin/sh directly",
@@ -100,7 +106,7 @@ func TestValidateArgvBlocksShellsAndMetacharacters(t *testing.T) {
 		},
 		{
 			name:    "blocks bash interpreter",
-			binary:  "bash",
+			binary:  "/usr/bin/bash",
 			args:    []string{"-c", "id"},
 			wantErr: ErrForbiddenBinary,
 		},
@@ -112,19 +118,19 @@ func TestValidateArgvBlocksShellsAndMetacharacters(t *testing.T) {
 		},
 		{
 			name:    "blocks semicolon command chaining in argument",
-			binary:  "systemctl",
+			binary:  "/usr/bin/systemctl",
 			args:    []string{"reload", "--", "nginx.service;id"},
 			wantErr: ErrUnsafeArgument,
 		},
 		{
 			name:    "blocks command substitution in argument",
-			binary:  "apt-get",
+			binary:  "/usr/bin/apt-get",
 			args:    []string{"install", "-y", "$(curl_evil)"},
 			wantErr: ErrUnsafeArgument,
 		},
 		{
 			name:    "blocks newline injection in argument",
-			binary:  "ufw",
+			binary:  "/usr/sbin/ufw",
 			args:    []string{"deny", "in\nallow"},
 			wantErr: ErrUnsafeArgument,
 		},
@@ -203,7 +209,7 @@ func TestAllowlistArgumentSanitizationAndReplayRejection(t *testing.T) {
 				IssuedAt:  now,
 				ExpiresAt: now.Add(5 * time.Minute),
 			}),
-			wantBin:  "systemctl",
+			wantBin:  "/usr/bin/systemctl",
 			wantArgs: []string{"reload", "--", "nginx.service"},
 		},
 		{
@@ -221,8 +227,16 @@ func TestAllowlistArgumentSanitizationAndReplayRejection(t *testing.T) {
 				IssuedAt:  now,
 				ExpiresAt: now.Add(5 * time.Minute),
 			}),
-			wantBin:  "apt-get",
-			wantArgs: []string{"install", "-y", "--only-upgrade", "--", "openssl=3.0.15-1~deb12u1"},
+			wantBin: "/usr/bin/apt-get",
+			wantArgs: []string{
+				"install",
+				"-y",
+				"--only-upgrade",
+				"-o", "Dpkg::Options::=--force-confdef",
+				"-o", "Dpkg::Options::=--force-confold",
+				"--",
+				"openssl=3.0.15-1~deb12u1",
+			},
 		},
 		{
 			name: "allowlisted ACTION_APPLY_FIREWALL_RULE",
@@ -242,8 +256,8 @@ func TestAllowlistArgumentSanitizationAndReplayRejection(t *testing.T) {
 				IssuedAt:  now,
 				ExpiresAt: now.Add(5 * time.Minute),
 			}),
-			wantBin:  "ufw",
-			wantArgs: []string{"deny", "in", "proto", "tcp", "from", "0.0.0.0/0", "to", "any", "port", "5432"},
+			wantBin:  "/usr/sbin/ufw",
+			wantArgs: []string{"insert", "1", "deny", "in", "proto", "tcp", "from", "0.0.0.0/0", "to", "any", "port", "5432"},
 		},
 	}
 
@@ -409,8 +423,8 @@ func TestIPTablesBackendIPv4AndIPv6Selection(t *testing.T) {
 	if _, err := execIPTables.ExecuteTask(context.Background(), v6Task); err != nil {
 		t.Fatalf("ExecuteTask(v6Task): %v", err)
 	}
-	wantArgs := []string{"-A", "INPUT", "-p", "tcp", "-s", "2001:db8::/32", "--dport", "443", "-j", "DROP"}
-	if len(runner.calls) != 1 || runner.calls[0].binary != "ip6tables" || !reflect.DeepEqual(runner.calls[0].args, wantArgs) {
-		t.Fatalf("got %+v, want ip6tables %v", runner.calls, wantArgs)
+	wantArgs := []string{"-I", "INPUT", "1", "-p", "tcp", "-s", "2001:db8::/32", "--dport", "443", "-j", "DROP"}
+	if len(runner.calls) != 1 || runner.calls[0].binary != "/usr/sbin/ip6tables" || !reflect.DeepEqual(runner.calls[0].args, wantArgs) {
+		t.Fatalf("got %+v, want /usr/sbin/ip6tables %v", runner.calls, wantArgs)
 	}
 }

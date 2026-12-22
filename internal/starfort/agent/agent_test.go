@@ -51,7 +51,11 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRootCA: %v", err)
 	}
-	srvIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+	issuingCA, _, _, err := ca.IssueIntermediateCA("Vauban Issuing CA", 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueIntermediateCA: %v", err)
+	}
+	srvIssued, err := issuingCA.IssueCertificate(crypto.IssueCertOptions{
 		CommonName:  "vauban-server.internal",
 		Role:        crypto.RoleServer,
 		DNSNames:    []string{"vauban-server.internal", "localhost"},
@@ -66,13 +70,19 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 		t.Fatalf("BuildServerTLSConfig: %v", err)
 	}
 
-	starfortIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+	// Issue a short-lived starfort cert near expiration (< 1/3 lifetime left) to exercise
+	// automated mTLS CSR renewal + live hot-reload without daemon restart!
+	now := time.Now().UTC()
+	starfortIssued, err := issuingCA.IssueCertificate(crypto.IssueCertOptions{
 		CommonName: "starfort-node-01",
 		Role:       crypto.RoleStarfort,
+		NotBefore:  now.Add(-20 * time.Hour),
+		Validity:   24 * time.Hour, // 4h left (< 8h = 1/3 of 24h) -> triggers auto-renewal!
 	})
 	if err != nil {
 		t.Fatalf("issue starfort cert: %v", err)
 	}
+	initialSerial := crypto.CertificateSerialHex(starfortIssued.Certificate)
 
 	adminPub, adminPriv, err := crypto.GenerateEd25519KeyPair()
 	if err != nil {
@@ -83,7 +93,9 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 		Store:           st,
 		Correlator:      correlator.New(st, nil),
 		AgentTLSConfig:  srvTLSConfig,
+		AdminToken:      "starfort-agent-test-admin-token",
 		AdminEd25519Pub: adminPub,
+		IssuingCA:       issuingCA,
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -149,7 +161,6 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	})
 
 	// 3. Enqueue a validly signed task and run starfort in default --read-only=true mode.
-	now := time.Now().UTC()
 	task1 := protocol.SignedRemediationTask{
 		TaskID:        "task-agent-ro-1",
 		TargetAgentID: "starfort-node-01",
@@ -171,6 +182,10 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	}
 	if err := roAgent.PollOnce(ctx); err != nil {
 		t.Fatalf("roAgent.PollOnce: %v", err)
+	}
+	// Verify automated mTLS CSR renewal + live hot-reload rotated the active leaf certificate!
+	if roAgent.ActiveCertificateSerialHex() == initialSerial {
+		t.Fatalf("expected starfort to auto-renew and hot-reload expiring certificate via Intermediate Issuing CA")
 	}
 
 	// Confirm inventory was pushed AND task1 was rejected as "failed" due to read-only mode.
@@ -199,8 +214,14 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 		t.Fatalf("EnqueueRemediationTask(task2): %v", err)
 	}
 
+	// Medium #4 regression: --read-only=false MUST fail to start if NonceStatePath is unset!
+	if _, err := New(loadedCfg, false, Options{Collector: coll}); err == nil {
+		t.Fatalf("expected agent.New(readOnly=false) without NonceStatePath to fail with ErrNonceStatePathRequired")
+	}
+	loadedCfg.NonceStatePath = filepath.Join(dir, "nonces.json")
+
 	recRunner := &recordingExecRunner{}
-	rwExec, err := executor.New("starfort-node-01", adminPub, false, loadedCfg.Allowlist, executor.WithRunner(recRunner))
+	rwExec, err := executor.New("starfort-node-01", adminPub, false, loadedCfg.Allowlist, executor.WithRunner(recRunner), executor.WithNonceStateFile(loadedCfg.NonceStatePath))
 	if err != nil {
 		t.Fatalf("executor.New(readOnly=false): %v", err)
 	}
@@ -214,7 +235,7 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	if err := rwAgent.PollOnce(ctx); err != nil {
 		t.Fatalf("rwAgent.PollOnce: %v", err)
 	}
-	if len(recRunner.executed) != 1 || recRunner.executed[0] != "systemctl reload -- nginx.service" {
+	if len(recRunner.executed) != 1 || recRunner.executed[0] != "/usr/bin/systemctl reload -- nginx.service" {
 		t.Fatalf("unexpected executed commands: %+v", recRunner.executed)
 	}
 
