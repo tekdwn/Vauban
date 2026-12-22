@@ -1,0 +1,170 @@
+package protocol
+
+import (
+	"fmt"
+	"time"
+)
+
+// HeartbeatRequest is sent by a starfort (or sapper) agent to register presence
+// and report basic runtime metadata over mTLS.
+type HeartbeatRequest struct {
+	Hostname string    `json:"hostname,omitempty"`
+	Version  string    `json:"version,omitempty"`
+	SentAt   time.Time `json:"sent_at"`
+}
+
+// Validate checks optional hostname formatting on a HeartbeatRequest.
+func (h *HeartbeatRequest) Validate() error {
+	if h == nil {
+		return fmt.Errorf("%w: nil HeartbeatRequest", ErrInvalidIdentifier)
+	}
+	if h.Hostname != "" {
+		if err := validateHostname(h.Hostname); err != nil {
+			return err
+		}
+	}
+	if ContainsShellMetacharacters(h.Version) {
+		return fmt.Errorf("%w in version", ErrShellMetacharDetected)
+	}
+	return nil
+}
+
+// HeartbeatResponse is returned by vauban-server acknowledging an agent heartbeat.
+type HeartbeatResponse struct {
+	AgentID      string    `json:"agent_id"`
+	Role         string    `json:"role"`
+	ServerTime   time.Time `json:"server_time"`
+	PendingTasks int       `json:"pending_tasks"`
+}
+
+// TaskExecutionStatus enumerates terminal outcomes reported by starfort for a SignedRemediationTask.
+type TaskExecutionStatus string
+
+const (
+	TaskStatusSucceeded TaskExecutionStatus = "succeeded"
+	TaskStatusFailed    TaskExecutionStatus = "failed"
+)
+
+// IsValid reports whether s is a valid terminal TaskExecutionStatus.
+func (s TaskExecutionStatus) IsValid() bool {
+	return s == TaskStatusSucceeded || s == TaskStatusFailed
+}
+
+// RemediationTaskResult is posted by starfort after verifying and executing (or rejecting)
+// a SignedRemediationTask.
+type RemediationTaskResult struct {
+	TaskID      string              `json:"task_id"`
+	AgentID     string              `json:"agent_id"`
+	Status      TaskExecutionStatus `json:"status"`
+	Detail      string              `json:"detail,omitempty"`
+	CompletedAt time.Time           `json:"completed_at"`
+}
+
+// Validate checks structural fields of a RemediationTaskResult.
+func (r *RemediationTaskResult) Validate() error {
+	if r == nil {
+		return fmt.Errorf("%w: nil RemediationTaskResult", ErrInvalidIdentifier)
+	}
+	if err := validateIdentifier("task_id", r.TaskID); err != nil {
+		return err
+	}
+	if err := validateIdentifier("agent_id", r.AgentID); err != nil {
+		return err
+	}
+	if !r.Status.IsValid() {
+		return fmt.Errorf("protocol: invalid task execution status %q", r.Status)
+	}
+	if len(r.Detail) > 2048 {
+		return fmt.Errorf("protocol: detail exceeds 2048 bytes")
+	}
+	if r.CompletedAt.IsZero() {
+		return fmt.Errorf("%w: completed_at is required", ErrInvalidTimestamp)
+	}
+	return nil
+}
+
+// PollRemediationTasksResponse wraps tasks returned by GET /api/v1/starfort/tasks.
+type PollRemediationTasksResponse struct {
+	Tasks []SignedRemediationTask `json:"tasks"`
+}
+
+// PollPerimeterJobsResponse wraps jobs returned by GET /api/v1/sapper/jobs.
+type PollPerimeterJobsResponse struct {
+	Jobs []PerimeterAuditJob `json:"jobs"`
+}
+
+// HostExposurePolicy defines administrative intent for a monitored internal host,
+// mapping it to external target names/IPs and listing ports intended to be publicly reachable.
+type HostExposurePolicy struct {
+	AgentID             string    `json:"agent_id"`
+	ExternalTargets     []string  `json:"external_targets,omitempty"`
+	IntendedPublicPorts []uint16  `json:"intended_public_ports,omitempty"`
+	UpdatedAt           time.Time `json:"updated_at,omitempty"`
+}
+
+// Validate checks that a HostExposurePolicy contains valid identifiers, targets, and port numbers.
+func (p *HostExposurePolicy) Validate() error {
+	if p == nil {
+		return fmt.Errorf("%w: nil HostExposurePolicy", ErrInvalidIdentifier)
+	}
+	if err := validateIdentifier("agent_id", p.AgentID); err != nil {
+		return err
+	}
+	for i, target := range p.ExternalTargets {
+		if err := validateTargetHost(target); err != nil {
+			return fmt.Errorf("external_targets[%d]: %w", i, err)
+		}
+	}
+	for i, port := range p.IntendedPublicPorts {
+		if port == 0 {
+			return fmt.Errorf("%w: intended_public_ports[%d]=0", ErrInvalidPort, i)
+		}
+	}
+	return nil
+}
+
+// FindingCategory classifies correlated inside-out security findings.
+type FindingCategory string
+
+const (
+	FindingUnexpectedExposure FindingCategory = "UNEXPECTED_EXPOSURE"
+	FindingPostureDrift       FindingCategory = "POSTURE_DRIFT"
+)
+
+// FindingSeverity indicates urgency of a security finding.
+type FindingSeverity string
+
+const (
+	SeverityCritical FindingSeverity = "CRITICAL"
+	SeverityHigh     FindingSeverity = "HIGH"
+	SeverityMedium   FindingSeverity = "MEDIUM"
+	SeverityLow      FindingSeverity = "LOW"
+)
+
+// FindingStatus tracks whether a correlated finding is currently active or verified resolved.
+type FindingStatus string
+
+const (
+	FindingStatusOpen     FindingStatus = "open"
+	FindingStatusResolved FindingStatus = "resolved"
+)
+
+// SecurityFinding represents a correlated security issue produced by cross-referencing
+// internal starfort HostInventory / policy with external sapper PerimeterAuditReport data.
+type SecurityFinding struct {
+	FindingID    string          `json:"finding_id"`
+	Category     FindingCategory `json:"category"`
+	Rule         string          `json:"rule"`
+	Severity     FindingSeverity `json:"severity"`
+	Status       FindingStatus   `json:"status"`
+	AgentID      string          `json:"agent_id,omitempty"`
+	Hostname     string          `json:"hostname,omitempty"`
+	TargetHost   string          `json:"target_host"`
+	Port         uint16          `json:"port"`
+	Title        string          `json:"title"`
+	Description  string          `json:"description"`
+	FirstSeenAt  time.Time       `json:"first_seen_at"`
+	LastSeenAt   time.Time       `json:"last_seen_at"`
+	ResolvedAt   *time.Time      `json:"resolved_at,omitempty"`
+	LastReportID string          `json:"last_report_job_id,omitempty"`
+}

@@ -1,0 +1,922 @@
+// Package store implements SQLite-backed persistence for vauban-server using
+// the pure-Go modernc.org/sqlite driver.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/tekdwn/Vauban/pkg/protocol"
+)
+
+// Sentinel errors returned by Store operations.
+var (
+	ErrNotFound          = errors.New("store: record not found")
+	ErrDuplicateID       = errors.New("store: duplicate identifier")
+	ErrAgentRoleConflict = errors.New("store: agent_id already registered under a different certificate role")
+	ErrTaskOwnership     = errors.New("store: remediation task does not belong to reporting agent")
+)
+
+// RemediationTaskState tracks server-side lifecycle of a SignedRemediationTask.
+const (
+	TaskStateQueued     = "queued"
+	TaskStateDispatched = "dispatched"
+	TaskStateSucceeded  = "succeeded"
+	TaskStateFailed     = "failed"
+)
+
+// PerimeterJobState tracks server-side lifecycle of a PerimeterAuditJob.
+const (
+	JobStateQueued    = "queued"
+	JobStateLeased    = "leased"
+	JobStateCompleted = "completed"
+)
+
+// AgentRecord represents a registered starfort or sapper agent in SQLite.
+type AgentRecord struct {
+	AgentID      string    `json:"agent_id"`
+	Role         string    `json:"role"`
+	Hostname     string    `json:"hostname,omitempty"`
+	Version      string    `json:"version,omitempty"`
+	RegisteredAt time.Time `json:"registered_at"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
+}
+
+// RemediationTaskRecord wraps a stored SignedRemediationTask with queue lifecycle metadata.
+type RemediationTaskRecord struct {
+	Task         protocol.SignedRemediationTask `json:"task"`
+	Status       string                         `json:"status"`
+	ResultDetail string                         `json:"result_detail,omitempty"`
+	CreatedAt    time.Time                      `json:"created_at"`
+	DispatchedAt *time.Time                     `json:"dispatched_at,omitempty"`
+	CompletedAt  *time.Time                     `json:"completed_at,omitempty"`
+}
+
+// PerimeterJobRecord wraps a stored PerimeterAuditJob with queue lifecycle metadata.
+type PerimeterJobRecord struct {
+	Job               protocol.PerimeterAuditJob `json:"job"`
+	Status            string                     `json:"status"`
+	LeasedBy          string                     `json:"leased_by,omitempty"`
+	TriggeredByTaskID string                     `json:"triggered_by_task_id,omitempty"`
+	CreatedAt         time.Time                  `json:"created_at"`
+	LeasedAt          *time.Time                 `json:"leased_at,omitempty"`
+	CompletedAt       *time.Time                 `json:"completed_at,omitempty"`
+}
+
+// Store persists Vauban control-plane state in SQLite.
+type Store struct {
+	db *sql.DB
+}
+
+// Open initializes a SQLite database connection (file path or ":memory:") and runs
+// idempotent schema migrations.
+func Open(dsn string) (*Store, error) {
+	if dsn == "" {
+		return nil, errors.New("store: empty SQLite DSN")
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open sqlite %q: %w", dsn, err)
+	}
+	// Single connection guarantees consistent ":memory:" state across goroutines
+	// and eliminates SQLITE_BUSY writer contention.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	s := &Store{db: db}
+	if err := s.initSchema(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the underlying SQLite database handle.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) initSchema(ctx context.Context) error {
+	const schema = `
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS agents (
+	agent_id      TEXT PRIMARY KEY,
+	role          TEXT NOT NULL,
+	hostname      TEXT NOT NULL DEFAULT '',
+	version       TEXT NOT NULL DEFAULT '',
+	registered_at TEXT NOT NULL,
+	last_seen_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_inventories (
+	agent_id     TEXT PRIMARY KEY,
+	hostname     TEXT NOT NULL,
+	collected_at TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_policies (
+	agent_id     TEXT PRIMARY KEY,
+	payload_json TEXT NOT NULL,
+	updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS remediation_tasks (
+	task_id         TEXT PRIMARY KEY,
+	target_agent_id TEXT NOT NULL,
+	action          TEXT NOT NULL,
+	status          TEXT NOT NULL,
+	payload_json    TEXT NOT NULL,
+	result_detail   TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	dispatched_at   TEXT NOT NULL DEFAULT '',
+	completed_at    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_remediation_tasks_agent_status
+	ON remediation_tasks(target_agent_id, status);
+
+CREATE TABLE IF NOT EXISTS perimeter_jobs (
+	job_id               TEXT PRIMARY KEY,
+	target_host          TEXT NOT NULL,
+	status               TEXT NOT NULL,
+	leased_by            TEXT NOT NULL DEFAULT '',
+	triggered_by_task_id TEXT NOT NULL DEFAULT '',
+	payload_json         TEXT NOT NULL,
+	created_at           TEXT NOT NULL,
+	leased_at            TEXT NOT NULL DEFAULT '',
+	completed_at         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_perimeter_jobs_status
+	ON perimeter_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS perimeter_reports (
+	job_id       TEXT PRIMARY KEY,
+	agent_id     TEXT NOT NULL,
+	target_host  TEXT NOT NULL,
+	audited_at   TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	stored_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_perimeter_reports_target
+	ON perimeter_reports(target_host, audited_at DESC);
+
+CREATE TABLE IF NOT EXISTS security_findings (
+	finding_id         TEXT PRIMARY KEY,
+	category           TEXT NOT NULL,
+	rule               TEXT NOT NULL,
+	severity           TEXT NOT NULL,
+	status             TEXT NOT NULL,
+	agent_id           TEXT NOT NULL DEFAULT '',
+	hostname           TEXT NOT NULL DEFAULT '',
+	target_host        TEXT NOT NULL,
+	port               INTEGER NOT NULL,
+	title              TEXT NOT NULL,
+	description        TEXT NOT NULL,
+	first_seen_at      TEXT NOT NULL,
+	last_seen_at       TEXT NOT NULL,
+	resolved_at        TEXT NOT NULL DEFAULT '',
+	last_report_job_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_security_findings_status
+	ON security_findings(status, target_host);
+`
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("store: migrate schema: %w", err)
+	}
+	return nil
+}
+
+// UpsertAgent registers or refreshes an agent's heartbeat while preventing role spoofing across CNs.
+func (s *Store) UpsertAgent(ctx context.Context, agentID, role, hostname, version string, seenAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingRole, existingHost, existingVersion string
+	err = tx.QueryRowContext(ctx,
+		`SELECT role, hostname, version FROM agents WHERE agent_id = ?`, agentID,
+	).Scan(&existingRole, &existingHost, &existingVersion)
+
+	ts := formatTime(seenAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO agents (agent_id, role, hostname, version, registered_at, last_seen_at)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			agentID, role, hostname, version, ts, ts,
+		)
+		if err != nil {
+			return fmt.Errorf("store: insert agent: %w", err)
+		}
+		return tx.Commit()
+	}
+	if err != nil {
+		return fmt.Errorf("store: query agent: %w", err)
+	}
+	if existingRole != role {
+		return fmt.Errorf("%w: agent %q registered as %q, got %q", ErrAgentRoleConflict, agentID, existingRole, role)
+	}
+	if hostname == "" {
+		hostname = existingHost
+	}
+	if version == "" {
+		version = existingVersion
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE agents SET hostname = ?, version = ?, last_seen_at = ? WHERE agent_id = ?`,
+		hostname, version, ts, agentID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: update agent: %w", err)
+	}
+	return tx.Commit()
+}
+
+// ListAgents returns all registered agents ordered by agent_id.
+func (s *Store) ListAgents(ctx context.Context) ([]AgentRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT agent_id, role, hostname, version, registered_at, last_seen_at
+		 FROM agents ORDER BY agent_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AgentRecord
+	for rows.Next() {
+		var rec AgentRecord
+		var regStr, seenStr string
+		if err := rows.Scan(&rec.AgentID, &rec.Role, &rec.Hostname, &rec.Version, &regStr, &seenStr); err != nil {
+			return nil, err
+		}
+		rec.RegisteredAt, _ = parseTime(regStr)
+		rec.LastSeenAt, _ = parseTime(seenStr)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// SaveHostInventory persists the latest HostInventory snapshot for inv.AgentID.
+func (s *Store) SaveHostInventory(ctx context.Context, inv protocol.HostInventory) error {
+	if err := inv.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(inv)
+	if err != nil {
+		return fmt.Errorf("store: marshal HostInventory: %w", err)
+	}
+	now := formatTime(time.Now().UTC())
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO host_inventories (agent_id, hostname, collected_at, payload_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(agent_id) DO UPDATE SET
+		   hostname     = excluded.hostname,
+		   collected_at = excluded.collected_at,
+		   payload_json = excluded.payload_json,
+		   updated_at   = excluded.updated_at`,
+		inv.AgentID, inv.Hostname, formatTime(inv.CollectedAt), string(raw), now,
+	)
+	if err != nil {
+		return fmt.Errorf("store: save HostInventory: %w", err)
+	}
+	return nil
+}
+
+// GetHostInventory retrieves the latest stored HostInventory for agentID.
+func (s *Store) GetHostInventory(ctx context.Context, agentID string) (*protocol.HostInventory, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT payload_json FROM host_inventories WHERE agent_id = ?`, agentID,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var inv protocol.HostInventory
+	if err := json.Unmarshal([]byte(raw), &inv); err != nil {
+		return nil, fmt.Errorf("store: unmarshal HostInventory: %w", err)
+	}
+	return &inv, nil
+}
+
+// ListHostInventories returns the latest HostInventory snapshots for all agents.
+func (s *Store) ListHostInventories(ctx context.Context) ([]protocol.HostInventory, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT payload_json FROM host_inventories ORDER BY agent_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.HostInventory
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var inv protocol.HostInventory
+		if err := json.Unmarshal([]byte(raw), &inv); err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+// UpsertHostPolicy stores or updates administrative exposure policy for policy.AgentID.
+func (s *Store) UpsertHostPolicy(ctx context.Context, policy protocol.HostExposurePolicy) error {
+	if err := policy.Validate(); err != nil {
+		return err
+	}
+	if policy.UpdatedAt.IsZero() {
+		policy.UpdatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		return fmt.Errorf("store: marshal HostExposurePolicy: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO host_policies (agent_id, payload_json, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(agent_id) DO UPDATE SET
+		   payload_json = excluded.payload_json,
+		   updated_at   = excluded.updated_at`,
+		policy.AgentID, string(raw), formatTime(policy.UpdatedAt),
+	)
+	return err
+}
+
+// GetHostPolicy retrieves the configured HostExposurePolicy for agentID.
+func (s *Store) GetHostPolicy(ctx context.Context, agentID string) (*protocol.HostExposurePolicy, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT payload_json FROM host_policies WHERE agent_id = ?`, agentID,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var pol protocol.HostExposurePolicy
+	if err := json.Unmarshal([]byte(raw), &pol); err != nil {
+		return nil, err
+	}
+	return &pol, nil
+}
+
+// ListHostPolicies returns all configured HostExposurePolicy records.
+func (s *Store) ListHostPolicies(ctx context.Context) ([]protocol.HostExposurePolicy, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT payload_json FROM host_policies ORDER BY agent_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.HostExposurePolicy
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var pol protocol.HostExposurePolicy
+		if err := json.Unmarshal([]byte(raw), &pol); err != nil {
+			return nil, err
+		}
+		out = append(out, pol)
+	}
+	return out, rows.Err()
+}
+
+// EnqueueRemediationTask persists a pre-signed SignedRemediationTask in queued state.
+func (s *Store) EnqueueRemediationTask(ctx context.Context, task protocol.SignedRemediationTask) error {
+	if err := task.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(task)
+	if err != nil {
+		return fmt.Errorf("store: marshal SignedRemediationTask: %w", err)
+	}
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM remediation_tasks WHERE task_id = ?`, task.TaskID).Scan(&exists); err == nil {
+		return fmt.Errorf("%w: task_id=%q", ErrDuplicateID, task.TaskID)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO remediation_tasks (task_id, target_agent_id, action, status, payload_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		task.TaskID, task.TargetAgentID, string(task.Action), TaskStateQueued, string(raw), formatTime(time.Now().UTC()),
+	)
+	if err != nil {
+		return fmt.Errorf("store: insert remediation task: %w", err)
+	}
+	return nil
+}
+
+// CountPendingRemediationTasks counts queued tasks awaiting poll by agentID.
+func (s *Store) CountPendingRemediationTasks(ctx context.Context, agentID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM remediation_tasks WHERE target_agent_id = ? AND status = ?`,
+		agentID, TaskStateQueued,
+	).Scan(&n)
+	return n, err
+}
+
+// ClaimRemediationTasks atomically transitions up to limit queued tasks for agentID
+// to dispatched state and returns them in FIFO order.
+func (s *Store) ClaimRemediationTasks(ctx context.Context, agentID string, limit int, now time.Time) ([]protocol.SignedRemediationTask, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT task_id, payload_json FROM remediation_tasks
+		 WHERE target_agent_id = ? AND status = ?
+		 ORDER BY created_at ASC LIMIT ?`,
+		agentID, TaskStateQueued, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	var tasks []protocol.SignedRemediationTask
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		var task protocol.SignedRemediationTask
+		if err := json.Unmarshal([]byte(raw), &task); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+		tasks = append(tasks, task)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	ts := formatTime(now)
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE remediation_tasks SET status = ?, dispatched_at = ? WHERE task_id = ?`,
+			TaskStateDispatched, ts, id,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+// CompleteRemediationTask records terminal execution outcome reported by starfort
+// and returns the original SignedRemediationTask payload.
+func (s *Store) CompleteRemediationTask(ctx context.Context, res protocol.RemediationTaskResult) (*protocol.SignedRemediationTask, error) {
+	if err := res.Validate(); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var targetAgent, raw string
+	err = tx.QueryRowContext(ctx,
+		`SELECT target_agent_id, payload_json FROM remediation_tasks WHERE task_id = ?`,
+		res.TaskID,
+	).Scan(&targetAgent, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if targetAgent != res.AgentID {
+		return nil, fmt.Errorf("%w: task %q bound to %q, reported by %q", ErrTaskOwnership, res.TaskID, targetAgent, res.AgentID)
+	}
+
+	var task protocol.SignedRemediationTask
+	if err := json.Unmarshal([]byte(raw), &task); err != nil {
+		return nil, err
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`UPDATE remediation_tasks
+		 SET status = ?, result_detail = ?, completed_at = ?
+		 WHERE task_id = ?`,
+		string(res.Status), res.Detail, formatTime(res.CompletedAt), res.TaskID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+// ListRemediationTasks returns all stored remediation task records ordered newest first.
+func (s *Store) ListRemediationTasks(ctx context.Context) ([]RemediationTaskRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT status, payload_json, result_detail, created_at, dispatched_at, completed_at
+		 FROM remediation_tasks ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []RemediationTaskRecord
+	for rows.Next() {
+		var rec RemediationTaskRecord
+		var raw, createdStr, dispStr, compStr string
+		if err := rows.Scan(&rec.Status, &raw, &rec.ResultDetail, &createdStr, &dispStr, &compStr); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &rec.Task); err != nil {
+			return nil, err
+		}
+		rec.CreatedAt, _ = parseTime(createdStr)
+		if dispStr != "" {
+			if t, err := parseTime(dispStr); err == nil {
+				rec.DispatchedAt = &t
+			}
+		}
+		if compStr != "" {
+			if t, err := parseTime(compStr); err == nil {
+				rec.CompletedAt = &t
+			}
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// EnqueuePerimeterJob persists a new PerimeterAuditJob in queued state for sapper agents.
+func (s *Store) EnqueuePerimeterJob(ctx context.Context, job protocol.PerimeterAuditJob, triggeredByTaskID string) error {
+	if err := job.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		return fmt.Errorf("store: marshal PerimeterAuditJob: %w", err)
+	}
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM perimeter_jobs WHERE job_id = ?`, job.JobID).Scan(&exists); err == nil {
+		return fmt.Errorf("%w: job_id=%q", ErrDuplicateID, job.JobID)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO perimeter_jobs (job_id, target_host, status, triggered_by_task_id, payload_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		job.JobID, job.TargetHost, JobStateQueued, triggeredByTaskID, string(raw), formatTime(job.CreatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: insert perimeter job: %w", err)
+	}
+	return nil
+}
+
+// ClaimPerimeterJobs atomically leases up to limit queued perimeter audit jobs to sapperAgentID.
+func (s *Store) ClaimPerimeterJobs(ctx context.Context, sapperAgentID string, limit int, now time.Time) ([]protocol.PerimeterAuditJob, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT job_id, payload_json FROM perimeter_jobs
+		 WHERE status = ?
+		 ORDER BY created_at ASC LIMIT ?`,
+		JobStateQueued, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	var jobs []protocol.PerimeterAuditJob
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		var job protocol.PerimeterAuditJob
+		if err := json.Unmarshal([]byte(raw), &job); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+		jobs = append(jobs, job)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	ts := formatTime(now)
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE perimeter_jobs SET status = ?, leased_by = ?, leased_at = ? WHERE job_id = ?`,
+			JobStateLeased, sapperAgentID, ts, id,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return jobs, nil
+}
+
+// ListPerimeterJobs returns all perimeter jobs ordered newest first.
+func (s *Store) ListPerimeterJobs(ctx context.Context) ([]PerimeterJobRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT status, leased_by, triggered_by_task_id, payload_json, created_at, leased_at, completed_at
+		 FROM perimeter_jobs ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PerimeterJobRecord
+	for rows.Next() {
+		var rec PerimeterJobRecord
+		var raw, createdStr, leasedStr, compStr string
+		if err := rows.Scan(&rec.Status, &rec.LeasedBy, &rec.TriggeredByTaskID, &raw, &createdStr, &leasedStr, &compStr); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &rec.Job); err != nil {
+			return nil, err
+		}
+		rec.CreatedAt, _ = parseTime(createdStr)
+		if leasedStr != "" {
+			if t, err := parseTime(leasedStr); err == nil {
+				rec.LeasedAt = &t
+			}
+		}
+		if compStr != "" {
+			if t, err := parseTime(compStr); err == nil {
+				rec.CompletedAt = &t
+			}
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// SavePerimeterReport stores a PerimeterAuditReport submitted by sapper and marks
+// its corresponding PerimeterAuditJob completed.
+func (s *Store) SavePerimeterReport(ctx context.Context, report protocol.PerimeterAuditReport) error {
+	if err := report.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return fmt.Errorf("store: marshal PerimeterAuditReport: %w", err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := formatTime(time.Now().UTC())
+	auditedStr := formatTime(report.AuditedAt)
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO perimeter_reports (job_id, agent_id, target_host, audited_at, payload_json, stored_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(job_id) DO UPDATE SET
+		   agent_id     = excluded.agent_id,
+		   target_host  = excluded.target_host,
+		   audited_at   = excluded.audited_at,
+		   payload_json = excluded.payload_json,
+		   stored_at    = excluded.stored_at`,
+		report.JobID, report.AgentID, report.TargetHost, auditedStr, string(raw), nowStr,
+	)
+	if err != nil {
+		return fmt.Errorf("store: upsert perimeter report: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`UPDATE perimeter_jobs SET status = ?, completed_at = ? WHERE job_id = ?`,
+		JobStateCompleted, auditedStr, report.JobID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: complete perimeter job: %w", err)
+	}
+	return tx.Commit()
+}
+
+// ListLatestPerimeterReports returns the most recent PerimeterAuditReport per target_host.
+func (s *Store) ListLatestPerimeterReports(ctx context.Context) ([]protocol.PerimeterAuditReport, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT r.payload_json
+		 FROM perimeter_reports r
+		 INNER JOIN (
+		   SELECT target_host, MAX(audited_at) AS max_audited
+		   FROM perimeter_reports
+		   GROUP BY target_host
+		 ) latest
+		 ON r.target_host = latest.target_host AND r.audited_at = latest.max_audited
+		 ORDER BY r.target_host ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seenTargets := make(map[string]struct{})
+	var out []protocol.PerimeterAuditReport
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var rep protocol.PerimeterAuditReport
+		if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+			return nil, err
+		}
+		if _, dup := seenTargets[rep.TargetHost]; dup {
+			continue
+		}
+		seenTargets[rep.TargetHost] = struct{}{}
+		out = append(out, rep)
+	}
+	return out, rows.Err()
+}
+
+// UpsertFinding inserts a newly detected SecurityFinding or refreshes an existing one,
+// preserving first_seen_at while clearing resolved_at if an issue is active.
+func (s *Store) UpsertFinding(ctx context.Context, f protocol.SecurityFinding) error {
+	if f.FindingID == "" {
+		return errors.New("store: finding_id is required")
+	}
+	now := time.Now().UTC()
+	if f.FirstSeenAt.IsZero() {
+		f.FirstSeenAt = now
+	}
+	if f.LastSeenAt.IsZero() {
+		f.LastSeenAt = now
+	}
+	if f.Status == "" {
+		f.Status = protocol.FindingStatusOpen
+	}
+
+	resolvedStr := ""
+	if f.ResolvedAt != nil && !f.ResolvedAt.IsZero() {
+		resolvedStr = formatTime(*f.ResolvedAt)
+	}
+
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO security_findings (
+			finding_id, category, rule, severity, status, agent_id, hostname,
+			target_host, port, title, description, first_seen_at, last_seen_at,
+			resolved_at, last_report_job_id
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(finding_id) DO UPDATE SET
+		   severity           = excluded.severity,
+		   status             = excluded.status,
+		   agent_id           = CASE WHEN excluded.agent_id != '' THEN excluded.agent_id ELSE security_findings.agent_id END,
+		   hostname           = CASE WHEN excluded.hostname != '' THEN excluded.hostname ELSE security_findings.hostname END,
+		   title              = excluded.title,
+		   description        = excluded.description,
+		   last_seen_at       = excluded.last_seen_at,
+		   resolved_at        = excluded.resolved_at,
+		   last_report_job_id = excluded.last_report_job_id`,
+		f.FindingID,
+		string(f.Category),
+		f.Rule,
+		string(f.Severity),
+		string(f.Status),
+		f.AgentID,
+		f.Hostname,
+		f.TargetHost,
+		int(f.Port),
+		f.Title,
+		f.Description,
+		formatTime(f.FirstSeenAt),
+		formatTime(f.LastSeenAt),
+		resolvedStr,
+		f.LastReportID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: upsert finding %q: %w", f.FindingID, err)
+	}
+	return nil
+}
+
+// ResolveFinding marks an open SecurityFinding as resolved if it exists and is currently open.
+func (s *Store) ResolveFinding(ctx context.Context, findingID string, resolvedAt time.Time, reportJobID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE security_findings
+		 SET status = ?, resolved_at = ?, last_report_job_id = CASE WHEN ? != '' THEN ? ELSE last_report_job_id END
+		 WHERE finding_id = ? AND status = ?`,
+		string(protocol.FindingStatusResolved),
+		formatTime(resolvedAt),
+		reportJobID,
+		reportJobID,
+		findingID,
+		string(protocol.FindingStatusOpen),
+	)
+	return err
+}
+
+// ListFindings returns correlated SecurityFinding records, optionally filtered by status ("open" or "resolved").
+func (s *Store) ListFindings(ctx context.Context, statusFilter string) ([]protocol.SecurityFinding, error) {
+	query := `SELECT finding_id, category, rule, severity, status, agent_id, hostname,
+	                 target_host, port, title, description, first_seen_at, last_seen_at,
+	                 resolved_at, last_report_job_id
+	          FROM security_findings`
+	var args []any
+	if statusFilter != "" {
+		query += ` WHERE status = ?`
+		args = append(args, statusFilter)
+	}
+	query += ` ORDER BY status ASC, last_seen_at DESC, finding_id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.SecurityFinding
+	for rows.Next() {
+		var f protocol.SecurityFinding
+		var cat, sev, st, firstStr, lastStr, resStr string
+		var port int
+		if err := rows.Scan(
+			&f.FindingID, &cat, &f.Rule, &sev, &st, &f.AgentID, &f.Hostname,
+			&f.TargetHost, &port, &f.Title, &f.Description, &firstStr, &lastStr,
+			&resStr, &f.LastReportID,
+		); err != nil {
+			return nil, err
+		}
+		f.Category = protocol.FindingCategory(cat)
+		f.Severity = protocol.FindingSeverity(sev)
+		f.Status = protocol.FindingStatus(st)
+		f.Port = uint16(port)
+		f.FirstSeenAt, _ = parseTime(firstStr)
+		f.LastSeenAt, _ = parseTime(lastStr)
+		if resStr != "" {
+			if t, err := parseTime(resStr); err == nil {
+				f.ResolvedAt = &t
+			}
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(s string) (time.Time, error) {
+	return time.Parse(time.RFC3339Nano, s)
+}

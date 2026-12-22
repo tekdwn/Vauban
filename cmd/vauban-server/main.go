@@ -1,0 +1,146 @@
+// Command vauban-server runs the Vauban central control plane, correlation
+// engine, and REST/web dashboard server on a private administrative network,
+// and provides the `vauban-server pki` subcommand for PKI & Ed25519 bootstrapping.
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/tekdwn/Vauban/internal/correlator"
+	"github.com/tekdwn/Vauban/internal/server"
+	"github.com/tekdwn/Vauban/internal/store"
+	"github.com/tekdwn/Vauban/pkg/crypto"
+)
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "vauban-server error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "pki":
+			return runPKI(args[1:], stdout, stderr)
+		case "serve":
+			return runServe(args[1:], stdout, stderr)
+		case "-h", "--help", "help":
+			printRootUsage(stdout)
+			return nil
+		}
+	}
+	return runServe(args, stdout, stderr)
+}
+
+func printRootUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage:
+  vauban-server [serve] [flags]
+  vauban-server pki <bootstrap|ca|issue|keygen> [flags]
+
+Subcommands:
+  serve    Start the dual-listener mTLS agent & local management control plane (default)
+  pki      Bootstrap internal Root CA, issue server/agent certs, and generate Ed25519 keys`)
+}
+
+func runServe(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("vauban-server serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "vauban.db", "SQLite database file path (or :memory:)")
+	agentListen := fs.String("agent-listen", "0.0.0.0:8443", "mTLS agent listener address (TLS 1.3)")
+	adminListen := fs.String("admin-listen", "127.0.0.1:9444", "Local/VPN management & dashboard listener address")
+	caCertPath := fs.String("ca-cert", "", "Path to Vauban Root CA PEM certificate")
+	serverCertPath := fs.String("server-cert", "", "Path to vauban-server X.509 PEM certificate (OU=server)")
+	serverKeyPath := fs.String("server-key", "", "Path to vauban-server ECDSA PEM private key")
+	adminToken := fs.String("admin-token", os.Getenv("VAUBAN_ADMIN_TOKEN"), "Optional Bearer token for /api/v1/admin/*")
+	adminEd25519PubPath := fs.String("admin-ed25519-pub", "", "Optional path to offline admin Ed25519 public key PEM")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *caCertPath == "" || *serverCertPath == "" || *serverKeyPath == "" {
+		return errors.New("-ca-cert, -server-cert, and -server-key are required (run `vauban-server pki` to bootstrap)")
+	}
+
+	caPool, err := loadCertPoolFromFile(*caCertPath)
+	if err != nil {
+		return err
+	}
+	srvCert, err := tls.LoadX509KeyPair(*serverCertPath, *serverKeyPath)
+	if err != nil {
+		return fmt.Errorf("load server keypair: %w", err)
+	}
+	tlsCfg, err := crypto.BuildServerTLSConfig(caPool, srvCert)
+	if err != nil {
+		return fmt.Errorf("build strict TLS 1.3 mTLS config: %w", err)
+	}
+
+	var adminPub ed25519.PublicKey
+	if *adminEd25519PubPath != "" {
+		pubBytes, err := os.ReadFile(*adminEd25519PubPath)
+		if err != nil {
+			return fmt.Errorf("read admin Ed25519 public key: %w", err)
+		}
+		adminPub, err = crypto.ParseEd25519PublicKeyPEM(pubBytes)
+		if err != nil {
+			return fmt.Errorf("parse admin Ed25519 public key: %w", err)
+		}
+	}
+
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	corr := correlator.New(st, nil)
+	cp, err := server.New(server.Config{
+		Store:           st,
+		Correlator:      corr,
+		AgentTLSConfig:  tlsCfg,
+		AgentListenAddr: *agentListen,
+		AdminListenAddr: *adminListen,
+		AdminToken:      *adminToken,
+		AdminEd25519Pub: adminPub,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Fprintf(stdout, "vauban-server listening: agent_mtls=%s admin_local=%s db=%s\n", *agentListen, *adminListen, *dbPath)
+	return cp.Start(ctx)
+}
+
+func loadCertPoolFromFile(path string) (*x509.CertPool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read CA certificate %q: %w", path, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("CA file %q does not contain a valid CERTIFICATE PEM block", path)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse CA certificate %q: %w", path, err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return pool, nil
+}

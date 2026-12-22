@@ -1,0 +1,497 @@
+package protocol
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestHostInventoryValidate(t *testing.T) {
+	now := time.Date(2026, 12, 22, 13, 0, 0, 0, time.UTC)
+
+	validInventory := func() HostInventory {
+		return HostInventory{
+			AgentID:     "starfort-db-01",
+			Hostname:    "db01.internal.vauban.local",
+			CollectedAt: now,
+			OS: OSMetadata{
+				Family:        "linux",
+				Distribution:  "debian",
+				Version:       "12.8",
+				KernelVersion: "6.1.0-28-amd64",
+				Architecture:  "amd64",
+			},
+			ListeningSockets: []ListeningSocket{
+				{
+					Protocol:     ProtocolTCP,
+					LocalAddress: "127.0.0.1",
+					Port:         5432,
+					ProcessName:  "postgres",
+					PID:          1142,
+				},
+				{
+					Protocol:     ProtocolUDP,
+					LocalAddress: "::1",
+					Port:         323,
+					ProcessName:  "chronyd",
+					PID:          612,
+				},
+			},
+			SystemdUnits: []SystemdUnit{
+				{
+					Name:        "postgresql.service",
+					LoadState:   "loaded",
+					ActiveState: "active",
+					SubState:    "running",
+				},
+			},
+			Containers: []ContainerSummary{
+				{
+					ID:      "9c2d8f4a1b3e",
+					Name:    "pgbouncer",
+					Image:   "edoburu/pgbouncer:v1.23.1",
+					Runtime: "containerd",
+					State:   "running",
+				},
+			},
+			Packages: []InstalledPackage{
+				{
+					Name:         "openssh-server",
+					Version:      "1:9.2p1-2+deb12u3",
+					Architecture: "amd64",
+					Manager:      "dpkg",
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(*HostInventory)
+		wantErr error
+	}{
+		{
+			name:    "valid full host inventory",
+			mutate:  func(*HostInventory) {},
+			wantErr: nil,
+		},
+		{
+			name: "shell metacharacter in agent_id",
+			mutate: func(inv *HostInventory) {
+				inv.AgentID = "starfort;id"
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "invalid hostname",
+			mutate: func(inv *HostInventory) {
+				inv.Hostname = "-bad..hostname-"
+			},
+			wantErr: ErrInvalidHostname,
+		},
+		{
+			name: "missing collected_at timestamp",
+			mutate: func(inv *HostInventory) {
+				inv.CollectedAt = time.Time{}
+			},
+			wantErr: ErrInvalidTimestamp,
+		},
+		{
+			name: "unsupported socket protocol",
+			mutate: func(inv *HostInventory) {
+				inv.ListeningSockets[0].Protocol = "sctp"
+			},
+			wantErr: ErrInvalidProtocol,
+		},
+		{
+			name: "invalid local IP address",
+			mutate: func(inv *HostInventory) {
+				inv.ListeningSockets[0].LocalAddress = "999.999.0.1"
+			},
+			wantErr: ErrInvalidAddress,
+		},
+		{
+			name: "zero listening port",
+			mutate: func(inv *HostInventory) {
+				inv.ListeningSockets[0].Port = 0
+			},
+			wantErr: ErrInvalidPort,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := validInventory()
+			tc.mutate(&inv)
+			err := inv.Validate()
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("Validate() unexpected error: %v", err)
+				}
+				raw, mErr := json.Marshal(inv)
+				if mErr != nil {
+					t.Fatalf("json.Marshal failed: %v", mErr)
+				}
+				var decoded HostInventory
+				if uErr := json.Unmarshal(raw, &decoded); uErr != nil {
+					t.Fatalf("json.Unmarshal failed: %v", uErr)
+				}
+				if err := decoded.Validate(); err != nil {
+					t.Fatalf("round-tripped HostInventory failed Validate(): %v", err)
+				}
+				return
+			}
+			if err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Validate() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPerimeterAuditModelsValidate(t *testing.T) {
+	now := time.Date(2026, 12, 22, 13, 15, 0, 0, time.UTC)
+
+	jobTests := []struct {
+		name    string
+		job     PerimeterAuditJob
+		wantErr error
+	}{
+		{
+			name: "valid domain audit job",
+			job: PerimeterAuditJob{
+				JobID:            "job-20261222-001",
+				TargetHost:       "edge.vauban.example.com",
+				Ports:            []uint16{80, 443, 8443},
+				CheckTLS:         true,
+				CheckHTTPHeaders: true,
+				CreatedAt:        now,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "valid IPv4 target audit job",
+			job: PerimeterAuditJob{
+				JobID:      "job-20261222-002",
+				TargetHost: "203.0.113.10",
+				Ports:      []uint16{443},
+				CheckTLS:   true,
+				CreatedAt:  now,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "rejects URL scheme in target_host",
+			job: PerimeterAuditJob{
+				JobID:      "job-20261222-003",
+				TargetHost: "https://edge.vauban.example.com/admin",
+				Ports:      []uint16{443},
+				CreatedAt:  now,
+			},
+			wantErr: ErrInvalidHostname,
+		},
+		{
+			name: "rejects shell metacharacters in target_host",
+			job: PerimeterAuditJob{
+				JobID:      "job-20261222-004",
+				TargetHost: "edge.example.com;curl evil.tld",
+				Ports:      []uint16{443},
+				CreatedAt:  now,
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "rejects empty port slice",
+			job: PerimeterAuditJob{
+				JobID:      "job-20261222-005",
+				TargetHost: "edge.example.com",
+				Ports:      nil,
+				CreatedAt:  now,
+			},
+			wantErr: ErrInvalidPort,
+		},
+		{
+			name: "rejects duplicate ports",
+			job: PerimeterAuditJob{
+				JobID:      "job-20261222-006",
+				TargetHost: "edge.example.com",
+				Ports:      []uint16{443, 443},
+				CreatedAt:  now,
+			},
+			wantErr: ErrInvalidPort,
+		},
+	}
+
+	for _, tc := range jobTests {
+		t.Run("job/"+tc.name, func(t *testing.T) {
+			err := tc.job.Validate()
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("PerimeterAuditJob.Validate() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("PerimeterAuditJob.Validate() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	validReport := PerimeterAuditReport{
+		JobID:             "job-20261222-001",
+		AgentID:           "sapper-eu-west-01",
+		TargetHost:        "edge.vauban.example.com",
+		OwnershipVerified: true,
+		AuditedAt:         now,
+		PortResults: []PortReachability{
+			{Port: 80, Reachable: true, LatencyMs: 14},
+			{Port: 443, Reachable: true, LatencyMs: 15},
+			{Port: 8443, Reachable: false, Error: "connect: connection timed out"},
+		},
+		TLSFindings: []TLSCertificateMetadata{
+			{
+				Port:            443,
+				ProtocolVersion: "TLS 1.3",
+				CipherSuite:     "TLS_AES_128_GCM_SHA256",
+				Subject:         "CN=edge.vauban.example.com",
+				Issuer:          "CN=Let's Encrypt E6,O=Let's Encrypt,C=US",
+				SANs:            []string{"edge.vauban.example.com"},
+				NotBefore:       now.Add(-24 * time.Hour),
+				ExpiresAt:       now.Add(60 * 24 * time.Hour),
+				Expired:         false,
+				VerifiedChain:   true,
+			},
+		},
+		HTTPFindings: []HTTPSecurityHeaderFindings{
+			{
+				Port:                443,
+				StatusCode:          200,
+				HSTS:                HeaderCheck{Present: true, Value: "max-age=63072000; includeSubDomains"},
+				CSP:                 HeaderCheck{Present: true, Value: "default-src 'self'"},
+				XFrameOptions:       HeaderCheck{Present: true, Value: "DENY"},
+				XContentTypeOptions: HeaderCheck{Present: true, Value: "nosniff"},
+				ReferrerPolicy:      HeaderCheck{Present: true, Value: "no-referrer"},
+				ServerBannerExposed: true,
+				ServerBanner:        "nginx/1.26.2",
+			},
+		},
+	}
+
+	if err := validReport.Validate(); err != nil {
+		t.Fatalf("valid PerimeterAuditReport failed Validate(): %v", err)
+	}
+
+	badReport := validReport
+	badReport.HTTPFindings = []HTTPSecurityHeaderFindings{
+		{
+			Port:                443,
+			StatusCode:          200,
+			ServerBannerExposed: true,
+			ServerBanner:        "",
+		},
+	}
+	if err := badReport.Validate(); err == nil {
+		t.Fatalf("expected error when ServerBannerExposed is true without ServerBanner")
+	}
+}
+
+func TestSignedRemediationTaskValidation(t *testing.T) {
+	now := time.Date(2026, 12, 22, 13, 30, 0, 0, time.UTC)
+	dummySig := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+
+	baseTask := func(action ActionType, params ActionParameters) SignedRemediationTask {
+		return SignedRemediationTask{
+			TaskID:        "task-rem-20261222-01",
+			TargetAgentID: "starfort-web-01",
+			Nonce:         "0123456789abcdef0123456789abcdef",
+			Action:        action,
+			Parameters:    params,
+			IssuedAt:      now,
+			ExpiresAt:     now.Add(15 * time.Minute),
+			Signature:     dummySig,
+		}
+	}
+
+	tests := []struct {
+		name    string
+		task    SignedRemediationTask
+		wantErr error
+	}{
+		{
+			name: "valid ACTION_RELOAD_SERVICE",
+			task: baseTask(ActionReloadService, ActionParameters{
+				ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+			}),
+			wantErr: nil,
+		},
+		{
+			name: "valid ACTION_UPDATE_PACKAGE with epoch and tilde",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "openssh-server",
+					TargetVersion: "1:9.2p1-2+deb12u3~bpo1",
+				},
+			}),
+			wantErr: nil,
+		},
+		{
+			name: "valid ACTION_APPLY_FIREWALL_RULE IPv4",
+			task: baseTask(ActionApplyFirewallRule, ActionParameters{
+				ApplyFirewallRule: &ApplyFirewallRuleParams{
+					Direction:  FirewallDirectionInbound,
+					Decision:   FirewallDecisionDeny,
+					Protocol:   ProtocolTCP,
+					SourceCIDR: "198.51.100.0/24",
+					Port:       22,
+				},
+			}),
+			wantErr: nil,
+		},
+		{
+			name: "valid ACTION_APPLY_FIREWALL_RULE IPv6",
+			task: baseTask(ActionApplyFirewallRule, ActionParameters{
+				ApplyFirewallRule: &ApplyFirewallRuleParams{
+					Direction:  FirewallDirectionInbound,
+					Decision:   FirewallDecisionAllow,
+					Protocol:   ProtocolUDP,
+					SourceCIDR: "2001:db8:abcd::/48",
+					Port:       51820,
+				},
+			}),
+			wantErr: nil,
+		},
+		{
+			name: "rejects unknown uncompiled ActionType",
+			task: baseTask(ActionType("ACTION_EXEC_SHELL"), ActionParameters{
+				ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+			}),
+			wantErr: ErrInvalidActionType,
+		},
+		{
+			name: "rejects shell command chaining in unit_name",
+			task: baseTask(ActionReloadService, ActionParameters{
+				ReloadService: &ReloadServiceParams{UnitName: "nginx.service;cat /etc/shadow"},
+			}),
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "rejects command substitution in package_name",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "$(curl_attacker)",
+					TargetVersion: "1.0.0",
+				},
+			}),
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "rejects newline control char in target_version",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "curl",
+					TargetVersion: "8.5.0\nid",
+				},
+			}),
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "rejects CLI option flag injection with leading hyphen in package_name",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "--pre-invoke=sh",
+					TargetVersion: "1.0.0",
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects leading tilde expansion attempt in target_version",
+			task: baseTask(ActionUpdatePackage, ActionParameters{
+				UpdatePackage: &UpdatePackageParams{
+					PackageName:   "openssl",
+					TargetVersion: "~root",
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects unit_name without systemd unit extension",
+			task: baseTask(ActionReloadService, ActionParameters{
+				ReloadService: &ReloadServiceParams{UnitName: "../../bin/sh"},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects non-canonical CIDR with host bits set",
+			task: baseTask(ActionApplyFirewallRule, ActionParameters{
+				ApplyFirewallRule: &ApplyFirewallRuleParams{
+					Direction:  FirewallDirectionInbound,
+					Decision:   FirewallDecisionDeny,
+					Protocol:   ProtocolTCP,
+					SourceCIDR: "198.51.100.42/24",
+					Port:       22,
+				},
+			}),
+			wantErr: ErrInvalidCIDR,
+		},
+		{
+			name: "rejects mismatched parameter struct for action type",
+			task: baseTask(ActionReloadService, ActionParameters{
+				ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+				UpdatePackage: &UpdatePackageParams{PackageName: "curl", TargetVersion: "8.5.0"},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects expires_at not strictly after issued_at",
+			task: func() SignedRemediationTask {
+				tk := baseTask(ActionReloadService, ActionParameters{
+					ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+				})
+				tk.ExpiresAt = tk.IssuedAt
+				return tk
+			}(),
+			wantErr: ErrInvalidTimestamp,
+		},
+		{
+			name: "rejects short replay nonce",
+			task: func() SignedRemediationTask {
+				tk := baseTask(ActionReloadService, ActionParameters{
+					ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+				})
+				tk.Nonce = "shortnonce"
+				return tk
+			}(),
+			wantErr: ErrInvalidNonce,
+		},
+		{
+			name: "rejects malformed signature length",
+			task: func() SignedRemediationTask {
+				tk := baseTask(ActionReloadService, ActionParameters{
+					ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+				})
+				tk.Signature = base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 32)))
+				return tk
+			}(),
+			wantErr: ErrInvalidSignatureFormat,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.task.Validate()
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("SignedRemediationTask.Validate() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("SignedRemediationTask.Validate() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
+			}
+		})
+	}
+}

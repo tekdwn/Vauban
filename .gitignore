@@ -1,0 +1,19 @@
+# Binaries and build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/bin/
+/dist/
+
+# Runtime SQLite databases
+*.db
+*.db-shm
+*.db-wal
+
+# Local PKI and secret keys
+/pki/
+*.key
+*.pem
