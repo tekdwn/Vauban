@@ -12,8 +12,13 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/vauban-
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/vauban-ctl    ./cmd/vauban-ctl
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates socat curl && \
-    addgroup -S vauban && adduser -S -G vauban vauban
+RUN apk add --no-cache ca-certificates socat curl iptables libcap openssl && \
+    addgroup -S vauban && adduser -S -G vauban vauban && \
+    mkdir -p /data /var/lib/vauban-starfort /etc/vauban && \
+    chown -R vauban:vauban /data /var/lib/vauban-starfort /etc/vauban && \
+    for bin in /sbin/xtables-legacy-multi /sbin/xtables-nft-multi /usr/sbin/xtables-legacy-multi /usr/sbin/xtables-nft-multi; do \
+      if [ -f "$bin" ]; then setcap cap_net_admin,cap_net_raw+ep "$bin" || true; fi; \
+    done
 
 COPY --from=builder /out/vauban-server /usr/local/bin/vauban-server
 COPY --from=builder /out/starfort      /usr/local/bin/starfort

@@ -55,22 +55,24 @@ func (ExecRunner) Run(ctx context.Context, binary string, args ...string) ([]byt
 
 // Options configures a HostInventory Collector.
 type Options struct {
-	ProcRoot      string        // Defaults to "/proc"
-	OSReleasePath string        // Defaults to "/etc/os-release"
-	HostnameFn    func() (string, error)
-	Runner        CommandRunner // Defaults to ExecRunner{}
-	NowFn         func() time.Time
-	LittleEndian  *bool         // Optional override for deterministic cross-platform tests
+	ProcRoot         string        // Defaults to "/proc"
+	OSReleasePath    string        // Defaults to "/etc/os-release"
+	ApkInstalledPath string        // Defaults to "/lib/apk/db/installed"
+	HostnameFn       func() (string, error)
+	Runner           CommandRunner // Defaults to ExecRunner{}
+	NowFn            func() time.Time
+	LittleEndian     *bool         // Optional override for deterministic cross-platform tests
 }
 
 // Collector gathers low-privilege read-only HostInventory snapshots.
 type Collector struct {
-	procRoot      string
-	osReleasePath string
-	hostnameFn    func() (string, error)
-	runner        CommandRunner
-	nowFn         func() time.Time
-	littleEndian  bool
+	procRoot         string
+	osReleasePath    string
+	apkInstalledPath string
+	hostnameFn       func() (string, error)
+	runner           CommandRunner
+	nowFn            func() time.Time
+	littleEndian     bool
 }
 
 // New constructs a Collector with safe defaults.
@@ -82,6 +84,10 @@ func New(opts Options) *Collector {
 	osRel := opts.OSReleasePath
 	if osRel == "" {
 		osRel = "/etc/os-release"
+	}
+	apkPath := opts.ApkInstalledPath
+	if apkPath == "" {
+		apkPath = "/lib/apk/db/installed"
 	}
 	hostFn := opts.HostnameFn
 	if hostFn == nil {
@@ -101,12 +107,13 @@ func New(opts Options) *Collector {
 	}
 
 	return &Collector{
-		procRoot:      procRoot,
-		osReleasePath: osRel,
-		hostnameFn:    hostFn,
-		runner:        runner,
-		nowFn:         nowFn,
-		littleEndian:  le,
+		procRoot:         procRoot,
+		osReleasePath:    osRel,
+		apkInstalledPath: apkPath,
+		hostnameFn:       hostFn,
+		runner:           runner,
+		nowFn:            nowFn,
+		littleEndian:     le,
 	}
 }
 
@@ -250,7 +257,50 @@ func (c *Collector) collectInstalledPackages(ctx context.Context) []protocol.Ins
 		return ParseRPMQueryOutput(out)
 	}
 
+	if c.apkInstalledPath != "" {
+		if raw, err := os.ReadFile(c.apkInstalledPath); err == nil {
+			return ParseApkInstalledDB(raw)
+		}
+	}
+
 	return nil
+}
+
+// ParseApkInstalledDB parses Alpine Linux's /lib/apk/db/installed database natively
+// in Go without spawning any external process.
+func ParseApkInstalledDB(raw []byte) []protocol.InstalledPackage {
+	var pkgs []protocol.InstalledPackage
+	var curName, curVer, curArch string
+	flush := func() {
+		if curName != "" && curVer != "" {
+			pkgs = append(pkgs, protocol.InstalledPackage{
+				Name:         curName,
+				Version:      curVer,
+				Architecture: curArch,
+				Manager:      "apk",
+			})
+		}
+		curName, curVer, curArch = "", "", ""
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "P:"):
+			curName = strings.TrimSpace(line[2:])
+		case strings.HasPrefix(line, "V:"):
+			curVer = strings.TrimSpace(line[2:])
+		case strings.HasPrefix(line, "A:"):
+			curArch = strings.TrimSpace(line[2:])
+		}
+	}
+	flush()
+	return pkgs
 }
 
 // ParseSystemdUnits parses plain `--no-legend --plain` output from `systemctl list-units`.

@@ -159,3 +159,17 @@ func TestFullCollectorWithSyntheticProc(t *testing.T) {
 		t.Fatalf("unexpected packages: %+v", inv.Packages)
 	}
 }
+
+func TestParseApkInstalledDB(t *testing.T) {
+	sample := []byte("C:Q1abc=\nP:musl\nV:1.2.5-r8\nA:x86_64\n\nC:Q1def=\nP:openssl\nV:3.3.2-r4\nA:x86_64\n\n")
+	pkgs := ParseApkInstalledDB(sample)
+	if len(pkgs) != 2 {
+		t.Fatalf("expected 2 apk packages, got %+v", pkgs)
+	}
+	if pkgs[0].Name != "musl" || pkgs[0].Version != "1.2.5-r8" || pkgs[0].Architecture != "x86_64" || pkgs[0].Manager != "apk" {
+		t.Fatalf("unexpected apk pkg[0]: %+v", pkgs[0])
+	}
+	if pkgs[1].Name != "openssl" || pkgs[1].Version != "3.3.2-r4" {
+		t.Fatalf("unexpected apk pkg[1]: %+v", pkgs[1])
+	}
+}

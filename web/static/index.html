@@ -3,30 +3,76 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Vauban — Purple Team &amp; Security Posture Control Plane</title>
+    <title>Vauban — Inside-Out Security Posture &amp; Purple Team Console</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <!-- Mandatory Operator Authentication Modal -->
+    <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <div class="modal-card">
+        <div class="modal-brand">
+          <span class="brand-emblem brand-emblem-lg" aria-hidden="true">&#x2726;</span>
+          <div>
+            <span class="eyebrow">PRIVATE ADMIN MANAGEMENT PLANE</span>
+            <h2 id="auth-modal-title">Vauban Operator Sign-In</h2>
+          </div>
+        </div>
+        <p class="modal-desc">
+          Enter the control-plane <strong>Admin Bearer Token</strong> configured via
+          <code>-admin-token-file</code> or <code>VAUBAN_ADMIN_TOKEN</code>. Agent mTLS certificates cannot access this listener.
+        </p>
+
+        <div id="auth-modal-error" class="banner banner-error hidden" role="alert"></div>
+
+        <form id="auth-login-form" class="stack-form">
+          <label for="auth-token-field">
+            <span>Admin Bearer Token</span>
+          </label>
+          <div class="password-group">
+            <input
+              id="auth-token-field"
+              type="password"
+              placeholder="Paste mandatory admin bearer token"
+              autocomplete="current-password"
+              spellcheck="false"
+              required
+            />
+            <button id="auth-toggle-vis" type="button" class="btn btn-secondary btn-compact">Show</button>
+          </div>
+          <div class="modal-hint">
+            <span>Docker lab default token: <code>vauban-lab-admin-token-2026</code></span>
+          </div>
+          <div class="modal-actions">
+            <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block">
+              Authenticate &amp; Unlock Console
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Sticky Control Plane Topbar -->
     <header class="topbar">
       <div class="brand">
         <span class="brand-emblem" aria-hidden="true">&#x2726;</span>
         <div>
-          <h1>VAUBAN</h1>
-          <p class="subtitle">Inside-Out Security Posture &amp; Purple Team Control Plane</p>
+          <div class="brand-title-row">
+            <h1>VAUBAN</h1>
+            <span class="version-chip">TLS 1.3 mTLS &middot; Ed25519</span>
+          </div>
+          <p class="subtitle">Inside-Out Security Posture &amp; Purple Team Orchestration</p>
         </div>
       </div>
 
       <div class="topbar-controls">
-        <span id="conn-badge" class="pill pill-neutral">Connecting&hellip;</span>
-        <label class="token-box" title="Optional Bearer token for /api/v1/admin/*">
-          <span class="token-label">Admin Token</span>
-          <input id="admin-token-input" type="password" placeholder="Optional Bearer token" autocomplete="off" />
-        </label>
-        <label class="toggle-label">
+        <span id="conn-badge" class="pill pill-neutral">Locked</span>
+        <span id="auth-state-badge" class="pill pill-neutral">Unauthenticated</span>
+        <label class="toggle-label" title="Automatically poll control-plane state every 8 seconds">
           <input id="autorefresh-toggle" type="checkbox" checked />
-          <span>Auto (10s)</span>
+          <span>Auto-Sync (8s)</span>
         </label>
-        <button id="refresh-btn" type="button" class="btn btn-primary">Refresh</button>
+        <button id="refresh-btn" type="button" class="btn btn-secondary">Sync Now</button>
+        <button id="lock-session-btn" type="button" class="btn btn-ghost">Sign Out</button>
       </div>
     </header>
 
@@ -34,27 +80,65 @@
       <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
       <div id="notice-banner" class="banner banner-ok hidden" role="status"></div>
 
+      <!-- Inside-Out Architecture Telemetry Strip -->
+      <section class="arch-strip" aria-label="Inside-Out Telemetry Pipeline">
+        <div class="arch-node">
+          <div class="arch-node-head">
+            <span class="pill pill-info">role:starfort</span>
+            <strong id="arch-starfort-count">0 internal agents</strong>
+          </div>
+          <p>Read-only <code>/proc/net</code> sockets, OS packages &amp; offline Ed25519 task verifier</p>
+        </div>
+        <div class="arch-arrow" aria-hidden="true">&#x2192;</div>
+        <div class="arch-node arch-node-center">
+          <div class="arch-node-head">
+            <span class="pill pill-accent">vauban-server</span>
+            <strong id="arch-policy-count">0 host policies</strong>
+          </div>
+          <p>Inside-out correlation engine &middot; Admin signing key kept strictly offline</p>
+        </div>
+        <div class="arch-arrow" aria-hidden="true">&#x2190;</div>
+        <div class="arch-node">
+          <div class="arch-node-head">
+            <span class="pill pill-warn">role:sapper</span>
+            <strong id="arch-sapper-count">0 external auditors</strong>
+          </div>
+          <p>Scoped allowlist + <code>_vauban-verify</code> DNS TXT guard &middot; Passive TCP/TLS/HTTP</p>
+        </div>
+      </section>
+
       <!-- Operational KPI Strip -->
       <section class="kpi-grid" aria-label="Operational summary">
+        <article id="kpi-posture-card" class="kpi-card kpi-accent">
+          <span class="kpi-label">Posture Verdict</span>
+          <strong id="kpi-posture" class="kpi-value">LOCKED</strong>
+          <progress id="kpi-posture-bar" class="posture-progress" max="100" value="0"></progress>
+          <span id="kpi-posture-sub" class="kpi-sub">Authenticate to load telemetry</span>
+        </article>
         <article class="kpi-card">
-          <span class="kpi-label">Registered Agents</span>
+          <span class="kpi-label">Registered mTLS Fleet</span>
           <strong id="kpi-agents" class="kpi-value">0</strong>
           <span id="kpi-agents-sub" class="kpi-sub">0 starfort &middot; 0 sapper</span>
         </article>
         <article class="kpi-card kpi-danger">
           <span class="kpi-label">Unexpected Exposures</span>
           <strong id="kpi-exposures" class="kpi-value">0</strong>
-          <span class="kpi-sub">Reachable &amp; not intended_public</span>
+          <span id="kpi-exposures-sub" class="kpi-sub">Reachable &amp; not intended_public</span>
         </article>
         <article class="kpi-card kpi-warn">
           <span class="kpi-label">TLS &amp; Header Drift</span>
           <strong id="kpi-drifts" class="kpi-value">0</strong>
-          <span class="kpi-sub">Open posture drift findings</span>
+          <span id="kpi-drifts-sub" class="kpi-sub">Open posture drift findings</span>
         </article>
         <article class="kpi-card kpi-accent">
-          <span class="kpi-label">Remediation &amp; Re-Checks</span>
+          <span class="kpi-label">Signed Remediations</span>
           <strong id="kpi-tasks" class="kpi-value">0</strong>
           <span id="kpi-tasks-sub" class="kpi-sub">0 auto-verification jobs</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Inventoried Footprint</span>
+          <strong id="kpi-footprint" class="kpi-value">0</strong>
+          <span id="kpi-footprint-sub" class="kpi-sub">0 sockets &middot; 0 packages</span>
         </article>
       </section>
 
@@ -62,63 +146,105 @@
       <div class="nav-row">
         <nav class="tabs" role="tablist" aria-label="Dashboard views">
           <button type="button" class="tab active" data-tab="topology" role="tab" aria-selected="true">
-            1. Topology &amp; Diff Matrix
+            <span>Topology &amp; Diff Matrix</span>
+            <span id="badge-tab-topology" class="tab-badge">0</span>
           </button>
           <button type="button" class="tab" data-tab="posture" role="tab" aria-selected="false">
-            2. TLS &amp; Header Posture
+            <span>TLS &amp; Header Posture</span>
+            <span id="badge-tab-posture" class="tab-badge">0</span>
           </button>
           <button type="button" class="tab" data-tab="remediation" role="tab" aria-selected="false">
-            3. Remediation Queue &amp; Audit Trail
+            <span>Remediation Queue &amp; Audit Trail</span>
+            <span id="badge-tab-remediation" class="tab-badge">0</span>
+          </button>
+          <button type="button" class="tab" data-tab="inventory" role="tab" aria-selected="false">
+            <span>Host Deep Inventory</span>
+            <span id="badge-tab-inventory" class="tab-badge">0</span>
+          </button>
+          <button type="button" class="tab" data-tab="pki" role="tab" aria-selected="false">
+            <span>PKI &amp; Revocations</span>
+            <span id="badge-tab-pki" class="tab-badge">0</span>
           </button>
         </nav>
 
         <div class="quick-actions">
-          <button id="toggle-job-form-btn" type="button" class="btn btn-secondary">+ Enqueue Perimeter Audit</button>
-          <button id="toggle-policy-form-btn" type="button" class="btn btn-secondary">Configure Host Policy</button>
+          <button id="toggle-job-form-btn" type="button" class="btn btn-primary">+ Enqueue Perimeter Audit</button>
+          <button id="toggle-policy-form-btn" type="button" class="btn btn-secondary">Host Exposure Policy</button>
+          <button id="toggle-task-form-btn" type="button" class="btn btn-secondary">Submit Signed Task JSON</button>
         </div>
       </div>
 
-      <!-- Collapsible Enqueue Audit Job Panel -->
+      <!-- Collapsible Enqueue Audit Job Drawer -->
       <section id="job-form-panel" class="drawer hidden">
-        <h2>Enqueue Scoped Perimeter Audit Job (<code>sapper</code>)</h2>
+        <div class="drawer-head">
+          <h2>Enqueue Scoped Perimeter Audit Job (<code>sapper</code>)</h2>
+          <button type="button" class="btn btn-ghost btn-compact" data-close-drawer="job-form-panel">Close</button>
+        </div>
         <form id="enqueue-job-form" class="inline-form">
           <label>
-            <span>Target Domain / IP</span>
-            <input id="job-target" type="text" placeholder="edge.vauban.example.com" required />
+            <span>Target Domain / Allowed Lab IP</span>
+            <input id="job-target" type="text" placeholder="172.29.20.20 or edge.example.com" required />
           </label>
           <label>
-            <span>TCP Ports (CSV)</span>
-            <input id="job-ports" type="text" value="80,443,5432,8080" required />
+            <span>TCP Ports (CSV, max 64)</span>
+            <input id="job-ports" type="text" value="5432,8080,8444,9090" required />
           </label>
           <label class="checkbox-inline">
             <input id="job-tls" type="checkbox" checked />
-            <span>Inspect TLS</span>
+            <span>Inspect TLS 1.2/1.3 &amp; Chain</span>
           </label>
           <label class="checkbox-inline">
             <input id="job-http" type="checkbox" checked />
-            <span>Inspect HTTP Headers</span>
+            <span>Inspect HTTP Security Headers</span>
           </label>
           <button type="submit" class="btn btn-primary">Dispatch Job</button>
         </form>
       </section>
 
-      <!-- Collapsible Host Exposure Policy Panel -->
+      <!-- Collapsible Host Exposure Policy Drawer -->
       <section id="policy-form-panel" class="drawer hidden">
-        <h2>Host Exposure Policy (<code>intended_public</code>)</h2>
+        <div class="drawer-head">
+          <h2>Configure Host Exposure Policy (<code>intended_public</code>)</h2>
+          <button type="button" class="btn btn-ghost btn-compact" data-close-drawer="policy-form-panel">Close</button>
+        </div>
         <form id="upsert-policy-form" class="inline-form">
           <label>
             <span>Starfort Agent ID</span>
-            <input id="pol-agent" type="text" placeholder="starfort-01" required />
+            <input id="pol-agent" type="text" placeholder="starfort-lab-01" required />
           </label>
           <label>
-            <span>External Targets (CSV)</span>
-            <input id="pol-targets" type="text" placeholder="edge.vauban.example.com" />
+            <span>External Targets / IPs (CSV)</span>
+            <input id="pol-targets" type="text" placeholder="172.29.20.20" />
           </label>
           <label>
-            <span>Intended Public Ports (CSV)</span>
-            <input id="pol-ports" type="text" placeholder="80,443" />
+            <span>Intended Public TCP Ports (CSV)</span>
+            <input id="pol-ports" type="text" placeholder="8080,8444" />
           </label>
-          <button type="submit" class="btn btn-primary">Save Policy</button>
+          <button type="submit" class="btn btn-primary">Save Exposure Policy</button>
+        </form>
+      </section>
+
+      <!-- Collapsible Pre-Signed Remediation Task Submission Drawer -->
+      <section id="task-form-panel" class="drawer hidden">
+        <div class="drawer-head">
+          <h2>Submit Pre-Signed Ed25519 Remediation Task JSON</h2>
+          <button type="button" class="btn btn-ghost btn-compact" data-close-drawer="task-form-panel">Close</button>
+        </div>
+        <p class="muted drawer-sub">
+          Generate a signed JSON payload offline on your signing workstation with
+          <code>vauban-ctl sign -key admin_ed25519.key ...</code> (without <code>-submit</code>) and paste it below.
+          <code>vauban-server</code> verifies the Ed25519 signature before queuing.
+        </p>
+        <form id="submit-signed-task-form" class="stack-form">
+          <textarea
+            id="signed-task-json"
+            rows="6"
+            placeholder='{"task_id":"task-...","target_agent_id":"starfort-lab-01","nonce":"...","action":"ACTION_APPLY_FIREWALL_RULE","parameters":{...},"issued_at":"...","expires_at":"...","signature":"..."}'
+            required
+          ></textarea>
+          <div>
+            <button type="submit" class="btn btn-primary">Verify Signature &amp; Queue Task</button>
+          </div>
         </form>
       </section>
 
@@ -128,22 +254,26 @@
           <div>
             <h2>Inside-Out Topology &amp; Port Diff Matrix</h2>
             <p class="muted">
-              Side-by-side comparison of internal listening sockets reported by <code>starfort</code>
+              Side-by-side diff of internal listening sockets reported by <code>starfort</code>
               (<code>0.0.0.0</code>/<code>::</code> vs <code>127.0.0.1</code>/<code>::1</code>) against external TCP reachability confirmed by <code>sapper</code>.
             </p>
           </div>
-          <div class="legend">
-            <span class="pill pill-danger">Unexpected Exposure</span>
-            <span class="pill pill-ok">Intended Public</span>
-            <span class="pill pill-info">Firewall Filtered</span>
-            <span class="pill pill-neutral">Loopback Only</span>
+          <div class="filter-group" id="topology-filter-group" role="group" aria-label="Filter ports">
+            <button type="button" class="chip active" data-port-filter="all">All Ports</button>
+            <button type="button" class="chip chip-danger" data-port-filter="exposure">Unexpected Exposures</button>
+            <button type="button" class="chip" data-port-filter="public">Intended Public</button>
+            <button type="button" class="chip" data-port-filter="filtered">Firewall Filtered</button>
+            <button type="button" class="chip" data-port-filter="loopback">Loopback Only</button>
           </div>
         </div>
 
         <div id="topology-matrix-root" class="stack"></div>
 
         <div class="card">
-          <h3>Connected mTLS Fleet (TLS 1.3 Strict Role Separation)</h3>
+          <div class="card-head-row">
+            <h3>Connected mTLS Fleet (TLS 1.3 Strict OU Role Separation)</h3>
+            <span class="muted">Agents initiate pull-only outbound mTLS connections to port 8443</span>
+          </div>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -152,7 +282,8 @@
                   <th>Cert OU Role</th>
                   <th>Hostname</th>
                   <th>Version</th>
-                  <th>Last Heartbeat (UTC)</th>
+                  <th>Registered (UTC)</th>
+                  <th>Last Heartbeat</th>
                 </tr>
               </thead>
               <tbody id="agents-tbody"></tbody>
@@ -167,9 +298,28 @@
           <div>
             <h2>Public TLS &amp; HTTP Security Header Posture</h2>
             <p class="muted">
-              Passive external audit findings from <code>sapper</code>: negotiated TLS protocol, certificate chain validity,
-              14-day expiry threshold countdown, baseline security headers, and Server banner exposure.
+              Passive external audit telemetry from <code>sapper</code>: negotiated TLS protocol &amp; cipher suite, X.509 chain trust,
+              14-day expiration threshold, baseline HTTP security headers, and version banner leakage.
             </p>
+          </div>
+        </div>
+
+        <div class="mini-stats-grid">
+          <div class="mini-stat">
+            <span class="mini-stat-label">TLS Endpoints Audited</span>
+            <strong id="posture-stat-tls">0</strong>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">Expiring (&le;14d) / Untrusted</span>
+            <strong id="posture-stat-cert-issues" class="text-danger">0</strong>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">Endpoints Missing Headers</span>
+            <strong id="posture-stat-hdr-issues" class="text-warn">0</strong>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">Server Banner Leaks</span>
+            <strong id="posture-stat-banners" class="text-warn">0</strong>
           </div>
         </div>
 
@@ -180,8 +330,9 @@
               <thead>
                 <tr>
                   <th>Endpoint</th>
-                  <th>Ownership TXT</th>
+                  <th>Ownership Guard</th>
                   <th>Protocol &amp; Cipher</th>
+                  <th>Subject &amp; SANs</th>
                   <th>Chain Trust</th>
                   <th>Issuer</th>
                   <th>Expiration Countdown</th>
@@ -212,6 +363,29 @@
             </table>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-head-row">
+            <h3>Perimeter Audit Job Queue (<code>sapper</code> Leases &amp; Auto Re-Checks)</h3>
+            <span class="muted">Single-job sequential leases (3m TTL) with write-once report ordering</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Job ID</th>
+                  <th>Target Host</th>
+                  <th>Probed TCP Ports</th>
+                  <th>Checks</th>
+                  <th>Queue Status</th>
+                  <th>Leased Worker</th>
+                  <th>Trigger Source</th>
+                </tr>
+              </thead>
+              <tbody id="jobs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- VIEW 3: Remediation Queue & Audit Trail -->
@@ -221,8 +395,13 @@
             <h2>Offline-Signed Remediation Queue &amp; Verification Audit Trail</h2>
             <p class="muted">
               <code>vauban-server</code> never holds the administrator Ed25519 private signing key. Copy a pre-filled
-              <code>vauban-ctl sign</code> command below to sign locally and submit an allowlisted remediation task.
+              <code>vauban-ctl sign</code> command below to sign locally, or paste an offline-signed task JSON payload.
             </p>
+          </div>
+          <div class="filter-group" id="finding-filter-group" role="group" aria-label="Filter findings">
+            <button type="button" class="chip active" data-finding-filter="open">Open Findings</button>
+            <button type="button" class="chip" data-finding-filter="resolved">Resolved</button>
+            <button type="button" class="chip" data-finding-filter="all">All Findings</button>
           </div>
         </div>
 
@@ -234,10 +413,10 @@
                 <tr>
                   <th>Severity</th>
                   <th>Status</th>
-                  <th>Category</th>
+                  <th>Category &amp; Rule</th>
                   <th>Target &amp; Host</th>
-                  <th>Description</th>
-                  <th>Offline Action (<code>vauban-ctl</code>)</th>
+                  <th>Diagnosis &amp; Offline CLI Command</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody id="findings-tbody"></tbody>
@@ -254,14 +433,125 @@
                   <th>Task ID</th>
                   <th>Target Agent</th>
                   <th>Compiled Action</th>
-                  <th>Parameters</th>
-                  <th>Ed25519 Sig</th>
-                  <th>Starfort Status</th>
+                  <th>Typed Parameters</th>
+                  <th>Ed25519 Signature</th>
+                  <th>Starfort Receipt</th>
                   <th>Auto Re-Check (<code>sapper</code>)</th>
                 </tr>
               </thead>
               <tbody id="tasks-tbody"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: Host Deep Inventory -->
+      <section id="view-inventory" class="view-panel hidden">
+        <div class="section-header">
+          <div>
+            <h2>Internal Host Deep Inventory (<code>starfort</code>)</h2>
+            <p class="muted">
+              Low-privilege Linux host telemetry collected natively without root shells: kernel &amp; OS release,
+              <code>/proc/net/tcp*</code> &amp; <code>udp*</code> listening sockets, active services/containers, and installed packages.
+            </p>
+          </div>
+          <div class="inline-controls">
+            <label class="select-inline">
+              <span>Host</span>
+              <select id="inventory-host-select"></select>
+            </label>
+            <input id="inventory-pkg-filter" class="search-input" type="search" placeholder="Filter sockets, units or packages..." />
+          </div>
+        </div>
+
+        <div id="inventory-host-summary" class="mini-stats-grid"></div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <h3>Listening TCP &amp; UDP Sockets (<code>/proc/net</code>)</h3>
+            <div class="table-wrap table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Proto</th>
+                    <th>Bind Address</th>
+                    <th>Port</th>
+                    <th>Scope</th>
+                    <th>Process / PID</th>
+                  </tr>
+                </thead>
+                <tbody id="inv-sockets-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Installed OS Packages &amp; Services</h3>
+            <div class="table-wrap table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Package / Unit</th>
+                    <th>Version / State</th>
+                    <th>Arch / Substate</th>
+                    <th>Source</th>
+                  </tr>
+                </thead>
+                <tbody id="inv-packages-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: PKI & Certificate Revocations -->
+      <section id="view-pki" class="view-panel hidden">
+        <div class="section-header">
+          <div>
+            <h2>Two-Tier mTLS PKI &amp; Certificate Revocation List</h2>
+            <p class="muted">
+              Agents authenticate with short-lived ECDSA P-256 certificates issued by the 90-day Intermediate Issuing CA and hot-renew via
+              <code>/api/v1/*/renew</code>. Compromised leaf serials can be revoked immediately below.
+            </p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <h3>Revoke Compromised Agent Certificate Serial</h3>
+            <p class="muted card-desc">
+              Revoked serial numbers are rejected immediately on the next mTLS request across both <code>starfort</code> and <code>sapper</code> routes,
+              including certificate renewal attempts.
+            </p>
+            <form id="revoke-cert-form" class="stack-form">
+              <label>
+                <span>Certificate Serial Number (Hex)</span>
+                <input id="revoke-serial-input" type="text" placeholder="e.g. 5489d44feada0e44a150d5f1aa44222a" required />
+              </label>
+              <label>
+                <span>Revocation Reason</span>
+                <input id="revoke-reason-input" type="text" placeholder="e.g. VPS decommissioned or suspected key compromise" />
+              </label>
+              <div>
+                <button type="submit" class="btn btn-danger">Revoke Certificate Immediately</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>Revoked X.509 Certificate Serials (CRL)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Serial (Hex)</th>
+                    <th>Reason</th>
+                    <th>Revoked At (UTC)</th>
+                  </tr>
+                </thead>
+                <tbody id="revocations-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
