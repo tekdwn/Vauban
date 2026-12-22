@@ -36,17 +36,17 @@ It continuously correlates internal host telemetry collected by **`starfort`** a
 Every component enforces four non-negotiable invariants (documented in full in [`ARCHITECTURE.md`](ARCHITECTURE.md)):
 
 1. **Pull-Only Communication**: `starfort` and `sapper` open **zero inbound listening sockets**. All agent communication is outbound HTTPS polling initiated by the agents toward `vauban-server`.
-2. **Strict TLS 1.3 mTLS & `OU` Role Separation**: All agent traffic enforces mutually authenticated **TLS 1.3** (`tls.RequireAndVerifyClientCert`). Client certificates encode a single role in Subject `OrganizationalUnit`:
-   - `OU=role:sapper` is locked strictly to `/api/v1/sapper/*` and receives `403 Forbidden` on `/api/v1/starfort/*` and `/api/v1/admin/*` (preventing a compromised external VPS from reading internal host inventory).
+2. **Strict TLS 1.3 mTLS, Two-Tier PKI Renewal, & `OU` Role Separation**: All agent traffic enforces mutually authenticated **TLS 1.3** (`tls.RequireAndVerifyClientCert`) backed by an offline Root CA and a 90-day `MaxPathLen=0` Intermediate Issuing CA (enabling automatic zero-restart leaf certificate renewal and immediate serial revocation). Client certificates encode a single role in Subject `OrganizationalUnit`:
+   - `OU=role:sapper` is locked strictly to `/api/v1/sapper/*` and receives `403 Forbidden` on `/api/v1/starfort/*` and `/api/v1/admin/*` (preventing a compromised external VPS from reading internal host inventory). Also enforces write-once leased job reports ordered strictly by server receipt sequence.
    - `OU=role:starfort` is locked strictly to `/api/v1/starfort/*`.
-   - `/api/v1/admin/*` and the embedded dashboard run on a separate local/VPN management listener (`127.0.0.1:9444`) that rejects all agent client certificates.
+   - `/api/v1/admin/*` and the embedded dashboard run on a separate local/VPN management listener (`127.0.0.1:9444`, with optional TLS 1.3) that rejects all agent client certificates, requires a mandatory Bearer token (`>= 16` chars), and enforces `Host`, `Origin`, and `Content-Type: application/json` checks against CSRF and DNS rebinding.
 3. **No Arbitrary Command Execution**:
    - `vauban-server` **never** holds the administrator Ed25519 private signing key.
-   - `starfort` runs in `--read-only=true` mode by default (collecting inventory only and rejecting all remediation tasks).
-   - Even when `--read-only=false` is explicitly enabled, `starfort` contains zero shell interpreters (`sh -c` / `bash` are blocked), accepts only a compiled enum of typed actions (`ACTION_RELOAD_SERVICE`, `ACTION_UPDATE_PACKAGE`, `ACTION_APPLY_FIREWALL_RULE`) validated against strict parameter regexes, verifies the canonical JSON **Ed25519** signature + target binding + TTL + single-use replay nonces, and restricts targets to a local read-only allowlist.
+   - `starfort` runs unprivileged in `--read-only=true` mode by default (collecting inventory only and rejecting all remediation tasks).
+   - Even when `--read-only=false` is explicitly enabled (which requires persistent on-disk `nonce_state_path`), `starfort` executes only verified absolute binary paths (zero shell interpreters; `sh`/`bash` and parent `PATH` lookups are blocked), accepts only a compiled enum of typed actions (`ACTION_RELOAD_SERVICE`, `ACTION_UPDATE_PACKAGE`, `ACTION_APPLY_FIREWALL_RULE`) validated against strict parameter regexes, verifies the canonical JSON **Ed25519** signature + target binding + TTL + single-use replay nonces, and restricts targets to a local read-only allowlist.
 4. **Safe & Scoped Perimeter Auditing**:
    - `sapper` enforces a local `allowed_targets` list of owned domains and CIDRs, refusing out-of-scope jobs even if dispatched by a compromised server.
-   - For domain targets, `sapper` queries `_vauban-verify.<domain>` DNS `TXT` records and verifies `ownership_txt_token` before opening any probe socket, pins the verified IP to block DNS rebinding (including `169.254.169.254` cloud IMDS and RFC 1918 addresses), enforces concurrency and RPS ceilings, never follows HTTP redirects, and performs strictly non-destructive checks.
+   - For domain targets, `sapper` queries `_vauban-verify.<domain>` DNS `TXT` records and verifies a deterministic per-domain `HMAC-SHA256(secret, domain)` token before opening any probe socket, pins the verified unmapped IP to block DNS rebinding across all IANA special-use ranges (RFC 1918, `169.254.169.254` cloud IMDS, `100.64.0.0/10` CGNAT, NAT64, 6to4), enforces global and per-target concurrency/RPS ceilings, never follows HTTP redirects, and performs strictly non-destructive checks.
 
 ---
 
@@ -137,7 +137,13 @@ CGO_ENABLED=0 go build -o bin/sapper        ./cmd/sapper
   -ca-cert ./pki/issuing_ca.crt -ca-key ./pki/issuing_ca.key \
   -role role:sapper -cn sapper-eu-01 \
   -cert ./pki/sapper-eu-01.crt -key ./pki/sapper-eu-01.key
+
+# (When rotating the 90-day Intermediate Issuing CA later from your offline Root CA):
+# ./bin/vauban-server pki intermediate -ca-cert ./pki/ca.crt -ca-key ./offline/ca.key \
+#   -cert ./pki/issuing_ca.crt -key ./pki/issuing_ca.key -force
 ```
+
+> Agents (`starfort` and `sapper`) automatically renew and hot-reload their 24h certificates over mTLS when `< 1/3` lifetime remains—no daemon restart or online Root CA key required.
 
 ### 3. Start `vauban-server`
 
@@ -145,6 +151,7 @@ CGO_ENABLED=0 go build -o bin/sapper        ./cmd/sapper
 umask 0077
 openssl rand -hex 32 > ./admin.token
 
+# Optional: pass -admin-tls-cert / -admin-tls-key to serve the admin listener over TLS 1.3 HTTPS
 ./bin/vauban-server serve \
   -db vauban.db \
   -agent-listen 0.0.0.0:8443 \
@@ -177,10 +184,12 @@ Create `/etc/vauban/starfort.json` (`chmod 0600` or `0400`):
     "allowed_packages": ["openssl", "openssh-server"],
     "allowed_firewall_ports": [5432, 9090],
     "package_manager": "apt",
-    "firewall_backend": "ufw"
+    "firewall_backend": "iptables"
   }
 }
 ```
+
+> Note: `nonce_state_path` is mandatory whenever `-read-only=false` is used so single-use task/nonce replay protection persists across restarts.
 
 ```bash
 # Default safe mode: inventory-only (--read-only=true rejects all remediation tasks)
@@ -192,6 +201,8 @@ Create `/etc/vauban/starfort.json` (`chmod 0600` or `0400`):
 Derive the deterministic per-domain `_vauban-verify.<your-domain>` DNS `TXT` token from your local HMAC secret using `vauban-ctl dns-token` (publishing one domain's TXT token never exposes the secret or any other domain's token), publish it in DNS, and create `/etc/vauban/sapper.json` (`chmod 0600` or `0400`):
 
 ```bash
+umask 0077
+openssl rand -hex 32 > ./ownership.secret
 ./bin/vauban-ctl dns-token -secret-file ./ownership.secret -domain edge.example.com
 # -> _vauban-verify.edge.example.com TXT "vauban-verify=<32-hex-hmac>"
 ```
@@ -204,7 +215,7 @@ Derive the deterministic per-domain `_vauban-verify.<your-domain>` DNS `TXT` tok
   "client_cert_path": "/etc/vauban/sapper-eu-01.crt",
   "client_key_path": "/etc/vauban/sapper-eu-01.key",
   "allowed_targets": ["edge.example.com", "*.app.example.com"],
-  "ownership_txt_token": "vauban-domain-verify-token-example",
+  "ownership_txt_token": "<paste-hex-secret-from-ownership.secret>",
   "max_concurrency": 4,
   "requests_per_second": 5.0
 }
@@ -251,10 +262,11 @@ Derive the deterministic per-domain `_vauban-verify.<your-domain>` DNS `TXT` tok
 
 ## Production Hardening & Testing
 
-- **Hardened `systemd` Units**: See [`deploy/systemd/`](deploy/systemd/) (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, empty `CapabilityBoundingSet`).
-- **Run Full Test Suite**:
+- **Hardened `systemd` Units**: See [`deploy/systemd/`](deploy/systemd/) (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, empty `CapabilityBoundingSet` in read-only mode, plus [`vauban-starfort-remediation.override.conf`](deploy/systemd/vauban-starfort-remediation.override.conf) keeping `ReadOnlyPaths=/etc/vauban` and stripping `CAP_SYS_ADMIN` / `CAP_SYS_MODULE` / `CAP_SYS_PTRACE` when `-read-only=false` is enabled).
+- **Run Full Test & Vulnerability Suite**:
 
 ```bash
 go vet ./...
 go test -race -cover ./...
+govulncheck ./...
 ```

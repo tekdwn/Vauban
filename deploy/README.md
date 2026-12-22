@@ -5,7 +5,8 @@ This directory provides production-hardened `systemd` units and a local 3-node D
 ## 1. Hardened `systemd` Units (`deploy/systemd/`)
 
 - `vauban-server.service`: Runs the control plane with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, and empty `CapabilityBoundingSet`. **Never place `admin_ed25519.key` on the `vauban-server` host.**
-- `vauban-starfort.service`: Runs `starfort` with `-read-only=true` by default under `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, and read-only `/etc/vauban`.
+- `vauban-starfort.service`: Runs `starfort` unprivileged (`vauban-starfort`) with `-read-only=true` by default under `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, and read-only `/etc/vauban`.
+- `vauban-starfort-remediation.override.conf`: Optional `systemd` drop-in enabling `-read-only=false` while preserving `ProtectSystem=strict`, `ReadOnlyPaths=/etc/vauban`, `NoNewPrivileges=yes`, and stripping `CAP_SYS_ADMIN` / `CAP_SYS_MODULE` / `CAP_SYS_PTRACE`.
 - `vauban-sapper.service`: Runs `sapper` on an untrusted external VPS with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, and `RestrictAddressFamilies=AF_INET AF_INET6`.
 
 ## 2. Local 3-Node Docker Compose Lab
