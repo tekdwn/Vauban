@@ -1,0 +1,43 @@
+[Unit]
+Description=Vauban Sapper External Non-Destructive Perimeter Auditing Agent
+Documentation=https://github.com/tekdwn/Vauban
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vauban-sapper
+Group=vauban-sapper
+ExecStart=/usr/local/bin/sapper \
+  -config /etc/vauban/sapper.json
+Restart=on-failure
+RestartSec=5s
+
+# Hardened systemd sandboxing for untrusted external VPS environments (Invariant 4)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+ConfigurationDirectory=vauban
+ReadOnlyPaths=/etc/vauban
+
+[Install]
+WantedBy=multi-user.target

@@ -3,12 +3,270 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Vauban Control Plane</title>
+    <title>Vauban — Purple Team &amp; Security Posture Control Plane</title>
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <main>
-      <h1>Vauban</h1>
-      <p>Security posture &amp; Purple Team orchestration platform.</p>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-emblem" aria-hidden="true">&#x2726;</span>
+        <div>
+          <h1>VAUBAN</h1>
+          <p class="subtitle">Inside-Out Security Posture &amp; Purple Team Control Plane</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <span id="conn-badge" class="pill pill-neutral">Connecting&hellip;</span>
+        <label class="token-box" title="Optional Bearer token for /api/v1/admin/*">
+          <span class="token-label">Admin Token</span>
+          <input id="admin-token-input" type="password" placeholder="Optional Bearer token" autocomplete="off" />
+        </label>
+        <label class="toggle-label">
+          <input id="autorefresh-toggle" type="checkbox" checked />
+          <span>Auto (10s)</span>
+        </label>
+        <button id="refresh-btn" type="button" class="btn btn-primary">Refresh</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
+      <div id="notice-banner" class="banner banner-ok hidden" role="status"></div>
+
+      <!-- Operational KPI Strip -->
+      <section class="kpi-grid" aria-label="Operational summary">
+        <article class="kpi-card">
+          <span class="kpi-label">Registered Agents</span>
+          <strong id="kpi-agents" class="kpi-value">0</strong>
+          <span id="kpi-agents-sub" class="kpi-sub">0 starfort &middot; 0 sapper</span>
+        </article>
+        <article class="kpi-card kpi-danger">
+          <span class="kpi-label">Unexpected Exposures</span>
+          <strong id="kpi-exposures" class="kpi-value">0</strong>
+          <span class="kpi-sub">Reachable &amp; not intended_public</span>
+        </article>
+        <article class="kpi-card kpi-warn">
+          <span class="kpi-label">TLS &amp; Header Drift</span>
+          <strong id="kpi-drifts" class="kpi-value">0</strong>
+          <span class="kpi-sub">Open posture drift findings</span>
+        </article>
+        <article class="kpi-card kpi-accent">
+          <span class="kpi-label">Remediation &amp; Re-Checks</span>
+          <strong id="kpi-tasks" class="kpi-value">0</strong>
+          <span id="kpi-tasks-sub" class="kpi-sub">0 auto-verification jobs</span>
+        </article>
+      </section>
+
+      <!-- Navigation Tabs + Operational Actions -->
+      <div class="nav-row">
+        <nav class="tabs" role="tablist" aria-label="Dashboard views">
+          <button type="button" class="tab active" data-tab="topology" role="tab" aria-selected="true">
+            1. Topology &amp; Diff Matrix
+          </button>
+          <button type="button" class="tab" data-tab="posture" role="tab" aria-selected="false">
+            2. TLS &amp; Header Posture
+          </button>
+          <button type="button" class="tab" data-tab="remediation" role="tab" aria-selected="false">
+            3. Remediation Queue &amp; Audit Trail
+          </button>
+        </nav>
+
+        <div class="quick-actions">
+          <button id="toggle-job-form-btn" type="button" class="btn btn-secondary">+ Enqueue Perimeter Audit</button>
+          <button id="toggle-policy-form-btn" type="button" class="btn btn-secondary">Configure Host Policy</button>
+        </div>
+      </div>
+
+      <!-- Collapsible Enqueue Audit Job Panel -->
+      <section id="job-form-panel" class="drawer hidden">
+        <h2>Enqueue Scoped Perimeter Audit Job (<code>sapper</code>)</h2>
+        <form id="enqueue-job-form" class="inline-form">
+          <label>
+            <span>Target Domain / IP</span>
+            <input id="job-target" type="text" placeholder="edge.vauban.example.com" required />
+          </label>
+          <label>
+            <span>TCP Ports (CSV)</span>
+            <input id="job-ports" type="text" value="80,443,5432,8080" required />
+          </label>
+          <label class="checkbox-inline">
+            <input id="job-tls" type="checkbox" checked />
+            <span>Inspect TLS</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="job-http" type="checkbox" checked />
+            <span>Inspect HTTP Headers</span>
+          </label>
+          <button type="submit" class="btn btn-primary">Dispatch Job</button>
+        </form>
+      </section>
+
+      <!-- Collapsible Host Exposure Policy Panel -->
+      <section id="policy-form-panel" class="drawer hidden">
+        <h2>Host Exposure Policy (<code>intended_public</code>)</h2>
+        <form id="upsert-policy-form" class="inline-form">
+          <label>
+            <span>Starfort Agent ID</span>
+            <input id="pol-agent" type="text" placeholder="starfort-01" required />
+          </label>
+          <label>
+            <span>External Targets (CSV)</span>
+            <input id="pol-targets" type="text" placeholder="edge.vauban.example.com" />
+          </label>
+          <label>
+            <span>Intended Public Ports (CSV)</span>
+            <input id="pol-ports" type="text" placeholder="80,443" />
+          </label>
+          <button type="submit" class="btn btn-primary">Save Policy</button>
+        </form>
+      </section>
+
+      <!-- VIEW 1: Topology & Diff Matrix -->
+      <section id="view-topology" class="view-panel">
+        <div class="section-header">
+          <div>
+            <h2>Inside-Out Topology &amp; Port Diff Matrix</h2>
+            <p class="muted">
+              Side-by-side comparison of internal listening sockets reported by <code>starfort</code>
+              (<code>0.0.0.0</code>/<code>::</code> vs <code>127.0.0.1</code>/<code>::1</code>) against external TCP reachability confirmed by <code>sapper</code>.
+            </p>
+          </div>
+          <div class="legend">
+            <span class="pill pill-danger">Unexpected Exposure</span>
+            <span class="pill pill-ok">Intended Public</span>
+            <span class="pill pill-info">Firewall Filtered</span>
+            <span class="pill pill-neutral">Loopback Only</span>
+          </div>
+        </div>
+
+        <div id="topology-matrix-root" class="stack"></div>
+
+        <div class="card">
+          <h3>Connected mTLS Fleet (TLS 1.3 Strict Role Separation)</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Agent CN</th>
+                  <th>Cert OU Role</th>
+                  <th>Hostname</th>
+                  <th>Version</th>
+                  <th>Last Heartbeat (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="agents-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: TLS & Header Posture -->
+      <section id="view-posture" class="view-panel hidden">
+        <div class="section-header">
+          <div>
+            <h2>Public TLS &amp; HTTP Security Header Posture</h2>
+            <p class="muted">
+              Passive external audit findings from <code>sapper</code>: negotiated TLS protocol, certificate chain validity,
+              14-day expiry threshold countdown, baseline security headers, and Server banner exposure.
+            </p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>TLS Certificate &amp; Protocol Summary</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th>Ownership TXT</th>
+                  <th>Protocol &amp; Cipher</th>
+                  <th>Chain Trust</th>
+                  <th>Issuer</th>
+                  <th>Expiration Countdown</th>
+                </tr>
+              </thead>
+              <tbody id="tls-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>HTTP Security Header &amp; Banner Audit</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th>HTTP</th>
+                  <th>HSTS</th>
+                  <th>CSP</th>
+                  <th>X-Frame-Options</th>
+                  <th>X-Content-Type-Options</th>
+                  <th>Referrer-Policy</th>
+                  <th>Server Banner</th>
+                </tr>
+              </thead>
+              <tbody id="headers-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Remediation Queue & Audit Trail -->
+      <section id="view-remediation" class="view-panel hidden">
+        <div class="section-header">
+          <div>
+            <h2>Offline-Signed Remediation Queue &amp; Verification Audit Trail</h2>
+            <p class="muted">
+              <code>vauban-server</code> never holds the administrator Ed25519 private signing key. Copy a pre-filled
+              <code>vauban-ctl sign</code> command below to sign locally and submit an allowlisted remediation task.
+            </p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Correlated Security Findings &amp; Offline Signing Recommendations</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Severity</th>
+                  <th>Status</th>
+                  <th>Category</th>
+                  <th>Target &amp; Host</th>
+                  <th>Description</th>
+                  <th>Offline Action (<code>vauban-ctl</code>)</th>
+                </tr>
+              </thead>
+              <tbody id="findings-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Signed Remediation Tasks &amp; Automatic <code>sapper</code> Post-Remediation Verification</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Task ID</th>
+                  <th>Target Agent</th>
+                  <th>Compiled Action</th>
+                  <th>Parameters</th>
+                  <th>Ed25519 Sig</th>
+                  <th>Starfort Status</th>
+                  <th>Auto Re-Check (<code>sapper</code>)</th>
+                </tr>
+              </thead>
+              <tbody id="tasks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </main>
+
+    <script src="/app.js"></script>
   </body>
 </html>

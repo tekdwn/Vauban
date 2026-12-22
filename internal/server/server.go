@@ -268,6 +268,12 @@ func (cp *ControlPlane) agentRoleMiddleware(next http.Handler) http.Handler {
 
 func (cp *ControlPlane) adminAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Apply strict baseline security headers to the embedded dashboard and admin API.
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+
 		// Invariant 2: Administrative and dashboard routes cannot be accessed with agent certificates.
 		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 			writeJSONError(w, http.StatusForbidden, "forbidden: agent client certificates cannot access admin listener")

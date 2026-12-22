@@ -1,0 +1,189 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tekdwn/Vauban/internal/correlator"
+	"github.com/tekdwn/Vauban/internal/server"
+	"github.com/tekdwn/Vauban/internal/store"
+	"github.com/tekdwn/Vauban/pkg/crypto"
+	"github.com/tekdwn/Vauban/pkg/protocol"
+)
+
+func TestVaubanCtlOfflineSigningWorkflow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Start vauban-server admin listener with ONLY the offline admin Ed25519 PUBLIC key.
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	adminPub, adminPriv, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair: %v", err)
+	}
+
+	const bearer = "ctl-admin-token-secret"
+	cp, err := server.New(server.Config{
+		Store:           st,
+		Correlator:      correlator.New(st, nil),
+		AdminToken:      bearer,
+		AdminEd25519Pub: adminPub,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	dummyAgentLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen dummy agent: %v", err)
+	}
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen admin: %v", err)
+	}
+	go func() { _ = cp.ServeListeners(ctx, dummyAgentLn, adminLn) }()
+	adminURL := "http://" + adminLn.Addr().String()
+
+	// Seed an open UNEXPECTED_EXPOSURE finding so `vauban-ctl findings` recommends a signed firewall task.
+	now := time.Now().UTC()
+	if err := st.UpsertFinding(ctx, protocol.SecurityFinding{
+		FindingID:   "UNEXPECTED_EXPOSURE:edge.vauban.example.com:5432",
+		Category:    protocol.FindingUnexpectedExposure,
+		Rule:        "unintended_public_port",
+		Severity:    protocol.SeverityHigh,
+		Status:      protocol.FindingStatusOpen,
+		AgentID:     "starfort-db-01",
+		Hostname:    "db01.internal",
+		TargetHost:  "edge.vauban.example.com",
+		Port:        5432,
+		Title:       "Unexpected external exposure on TCP port 5432",
+		Description: "Port 5432 (postgres) is externally reachable.",
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}); err != nil {
+		t.Fatalf("UpsertFinding: %v", err)
+	}
+
+	// Write offline admin Ed25519 keypair to operator TempDir (0600 on private key).
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "admin_ed25519.key")
+	pubPath := filepath.Join(dir, "admin_ed25519.pub")
+	signedTaskPath := filepath.Join(dir, "signed-fw-task.json")
+
+	privPEM, _ := crypto.EncodeEd25519PrivateKeyPEM(adminPriv)
+	pubPEM, _ := crypto.EncodeEd25519PublicKeyPEM(adminPub)
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		t.Fatalf("write priv: %v", err)
+	}
+	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
+		t.Fatalf("write pub: %v", err)
+	}
+
+	// 2. Test `vauban-ctl findings` listing open recommendations.
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"findings", "-server", adminURL, "-token", bearer}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl findings failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "ACTION_APPLY_FIREWALL_RULE") || !strings.Contains(out.String(), "5432") {
+		t.Fatalf("expected firewall recommendation for port 5432 in findings output, got:\n%s", out.String())
+	}
+
+	// 3. Test shell-injection rejection in `vauban-ctl sign` before signing.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-agent", "starfort-db-01",
+		"-action", "ACTION_RELOAD_SERVICE",
+		"-unit", "nginx.service;id",
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected vauban-ctl sign to reject shell metacharacters in -unit")
+	}
+
+	// 4. Test offline `vauban-ctl sign` writing signed JSON to disk (zero server interaction).
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-task-id", "task-ctl-fw-5432",
+		"-agent", "starfort-db-01",
+		"-action", "ACTION_APPLY_FIREWALL_RULE",
+		"-direction", "inbound",
+		"-decision", "deny",
+		"-proto", "tcp",
+		"-cidr", "0.0.0.0/0",
+		"-port", "5432",
+		"-out", signedTaskPath,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl sign failed: %v\nstderr=%s", err, errBuf.String())
+	}
+
+	// 5. Test `vauban-ctl inspect` verifying the signed file against admin_ed25519.pub.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"inspect",
+		"-file", signedTaskPath,
+		"-pub", pubPath,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl inspect failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "VERIFIED OK") {
+		t.Fatalf("expected VERIFIED OK from inspect, got:\n%s", out.String())
+	}
+
+	// Verify `vauban-ctl inspect` detects tampering.
+	rawSigned, _ := os.ReadFile(signedTaskPath)
+	var tampered protocol.SignedRemediationTask
+	_ = json.Unmarshal(rawSigned, &tampered)
+	tampered.Parameters.ApplyFirewallRule.Port = 22
+	tamperedBytes, _ := json.Marshal(tampered)
+	tamperedPath := filepath.Join(dir, "tampered.json")
+	_ = os.WriteFile(tamperedPath, tamperedBytes, 0o600)
+
+	if err := run([]string{"inspect", "-file", tamperedPath, "-pub", pubPath}, &out, &errBuf); err == nil {
+		t.Fatalf("expected vauban-ctl inspect to fail on tampered signed task")
+	}
+
+	// 6. Test `vauban-ctl submit` pushing the pre-signed payload to `/api/v1/admin/tasks` (without private key).
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"submit",
+		"-file", signedTaskPath,
+		"-pub", pubPath,
+		"-server", adminURL,
+		"-token", bearer,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl submit failed: %v\nstderr=%s", err, errBuf.String())
+	}
+
+	// 7. Test `vauban-ctl tasks -id task-ctl-fw-5432` inspecting queued task from server.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"tasks",
+		"-server", adminURL,
+		"-token", bearer,
+		"-id", "task-ctl-fw-5432",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl tasks -id failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "task-ctl-fw-5432") || !strings.Contains(out.String(), "queued") {
+		t.Fatalf("unexpected tasks inspection output:\n%s", out.String())
+	}
+}

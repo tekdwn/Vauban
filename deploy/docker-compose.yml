@@ -1,0 +1,204 @@
+name: vauban-lab
+
+services:
+  # 1. One-shot PKI & config bootstrapper.
+  #    Separates credentials into per-role volumes and isolates admin_ed25519.key
+  #    in operator_keys (never mounted into vauban-server!).
+  pki-init:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        mkdir -p /tmp/pki /out/server /out/starfort /out/sapper /out/operator
+        vauban-server pki bootstrap \
+          -out-dir /tmp/pki \
+          -server-cn vauban-server \
+          -server-dns localhost,vauban-server \
+          -server-ips 127.0.0.1,172.28.10.10
+
+        vauban-server pki issue \
+          -ca-cert /tmp/pki/ca.crt \
+          -ca-key /tmp/pki/ca.key \
+          -role role:starfort \
+          -cn starfort-lab-01 \
+          -cert /out/starfort/client.crt \
+          -key /out/starfort/client.key
+
+        vauban-server pki issue \
+          -ca-cert /tmp/pki/ca.crt \
+          -ca-key /tmp/pki/ca.key \
+          -role role:sapper \
+          -cn sapper-lab-01 \
+          -cert /out/sapper/client.crt \
+          -key /out/sapper/client.key
+
+        # Server volume gets ONLY ca.crt, server.crt, server.key, and admin_ed25519.pub
+        cp /tmp/pki/ca.crt /tmp/pki/server.crt /tmp/pki/server.key /tmp/pki/admin_ed25519.pub /out/server/
+
+        # Operator volume gets the offline admin Ed25519 private signing key
+        cp /tmp/pki/admin_ed25519.key /tmp/pki/admin_ed25519.pub /out/operator/
+
+        # Starfort read-only config
+        cp /tmp/pki/ca.crt /tmp/pki/admin_ed25519.pub /out/starfort/
+        cat > /out/starfort/starfort.json <<'EOF'
+        {
+          "server_url": "https://vauban-server:8443",
+          "server_name": "vauban-server",
+          "ca_cert_path": "/etc/vauban/ca.crt",
+          "client_cert_path": "/etc/vauban/client.crt",
+          "client_key_path": "/etc/vauban/client.key",
+          "admin_ed25519_pub_path": "/etc/vauban/admin_ed25519.pub",
+          "poll_interval_seconds": 5,
+          "allowlist": {
+            "allowed_services": ["nginx.service"],
+            "allowed_firewall_ports": [9090]
+          }
+        }
+        EOF
+
+        # Sapper read-only config (scoped strictly to the starfort lab IP 172.28.10.20/32)
+        cp /tmp/pki/ca.crt /out/sapper/
+        cat > /out/sapper/sapper.json <<'EOF'
+        {
+          "server_url": "https://vauban-server:8443",
+          "server_name": "vauban-server",
+          "ca_cert_path": "/etc/vauban/ca.crt",
+          "client_cert_path": "/etc/vauban/client.crt",
+          "client_key_path": "/etc/vauban/client.key",
+          "allowed_targets": ["172.28.10.20/32"],
+          "ownership_txt_token": "vauban-lab-txt-token-2026",
+          "allow_raw_ip_without_txt": true,
+          "poll_interval_seconds": 5,
+          "requests_per_second": 10.0,
+          "max_concurrency": 2
+        }
+        EOF
+
+        chmod -R a+rX /out/server /out/starfort /out/sapper
+        chmod 0640 /out/server/server.key /out/starfort/client.key /out/sapper/client.key
+        chmod 0600 /out/operator/admin_ed25519.key
+        chmod 0444 /out/starfort/starfort.json /out/sapper/sapper.json
+        chown -R 100:101 /out/server /out/starfort /out/sapper /out/operator || true
+    volumes:
+      - server_pki:/out/server
+      - starfort_cfg:/out/starfort
+      - sapper_cfg:/out/sapper
+      - operator_keys:/out/operator
+
+  # 2. Central Control Plane (mTLS on :8443, local admin dashboard bound to 127.0.0.1:9444)
+  vauban-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      pki-init:
+        condition: service_completed_successfully
+    command:
+      - serve
+      - -db
+      - /data/vauban.db
+      - -agent-listen
+      - 0.0.0.0:8443
+      - -admin-listen
+      - 0.0.0.0:9444
+      - -ca-cert
+      - /etc/vauban/ca.crt
+      - -server-cert
+      - /etc/vauban/server.crt
+      - -server-key
+      - /etc/vauban/server.key
+      - -admin-ed25519-pub
+      - /etc/vauban/admin_ed25519.pub
+      - -admin-token
+      - vauban-lab-admin-token
+    ports:
+      - "127.0.0.1:9444:9444"
+    volumes:
+      - server_pki:/etc/vauban:ro
+      - server_db:/data
+    networks:
+      vauban_lab_net:
+        ipv4_address: 172.28.10.10
+
+  # 3. Internal Starfort Node (exposes unintended TCP :9090 + loopback :5432 + intended HTTP :8080)
+  starfort:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      vauban-server:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        # Simulated internal services picked up natively by starfort via /proc/net/tcp:
+        # - 0.0.0.0:8080 (intended public HTTP service)
+        # - 0.0.0.0:9090 (unintended exposed metrics port -> triggers UNEXPECTED_EXPOSURE!)
+        # - 127.0.0.1:5432 (loopback-only database socket)
+        socat TCP-LISTEN:8080,bind=0.0.0.0,reuseaddr,fork SYSTEM:'printf "HTTP/1.1 200 OK\r\nServer: lab-httpd/1.0\r\nContent-Length: 2\r\n\r\nok"' &
+        socat TCP-LISTEN:9090,bind=0.0.0.0,reuseaddr,fork SYSTEM:'printf "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nmetrics"' &
+        socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork EXEC:'/bin/cat' &
+        exec /usr/local/bin/starfort -config /etc/vauban/starfort.json -read-only=true
+    volumes:
+      - starfort_cfg:/etc/vauban:ro
+    networks:
+      vauban_lab_net:
+        ipv4_address: 172.28.10.20
+
+  # 4. External Sapper Perimeter Auditor Node
+  sapper:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      vauban-server:
+        condition: service_started
+    entrypoint: ["/usr/local/bin/sapper"]
+    command: ["-config", "/etc/vauban/sapper.json"]
+    volumes:
+      - sapper_cfg:/etc/vauban:ro
+    networks:
+      vauban_lab_net:
+        ipv4_address: 172.28.10.30
+
+  # 5. Lab Seeder: configures host policy (marking only 8080 intended_public) and queues initial audit
+  lab-seed:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      vauban-server:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        sleep 3
+        curl -fsS -X PUT http://vauban-server:9444/api/v1/admin/policies \
+          -H "Authorization: Bearer vauban-lab-admin-token" \
+          -H "Content-Type: application/json" \
+          -d '{"agent_id":"starfort-lab-01","external_targets":["172.28.10.20"],"intended_public_ports":[8080]}'
+
+        curl -fsS -X POST http://vauban-server:9444/api/v1/admin/jobs \
+          -H "Authorization: Bearer vauban-lab-admin-token" \
+          -H "Content-Type: application/json" \
+          -d '{"job_id":"job-lab-initial","target_host":"172.28.10.20","ports":[5432,8080,9090],"check_tls":true,"check_http_headers":true}'
+    networks:
+      vauban_lab_net:
+        ipv4_address: 172.28.10.40
+
+networks:
+  vauban_lab_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+
+volumes:
+  server_pki:
+  server_db:
+  starfort_cfg:
+  sapper_cfg:
+  operator_keys:

@@ -1,0 +1,49 @@
+[Unit]
+Description=Vauban Starfort Internal Defensive & Inventory Agent
+Documentation=https://github.com/tekdwn/Vauban
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vauban-starfort
+Group=vauban-starfort
+# Safe default: --read-only=true enforces inventory-only telemetry and rejects all remediation tasks.
+# To enable offline-Ed25519-verified, locally allowlisted remediations, override in a drop-in unit
+# with --read-only=false and grant only the minimum required privileges/sudoers rules.
+ExecStart=/usr/local/bin/starfort \
+  -config /etc/vauban/starfort.json \
+  -read-only=true
+Restart=on-failure
+RestartSec=5s
+
+# Hardened systemd sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+ConfigurationDirectory=vauban
+StateDirectory=vauban-starfort
+ReadOnlyPaths=/etc/vauban
+ReadWritePaths=/var/lib/vauban-starfort
+
+[Install]
+WantedBy=multi-user.target

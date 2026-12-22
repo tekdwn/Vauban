@@ -10,8 +10,10 @@
 Vauban/
 ├── cmd/
 │   ├── vauban-server/   # Central control plane, correlation engine, and REST/web server
+│   ├── vauban-ctl/      # Offline/workstation admin CLI for local Ed25519 task signing
 │   ├── starfort/        # Internal defensive agent (inventory + signed defensive actions)
 │   └── sapper/          # External perimeter auditing agent (non-destructive exposure checks)
+├── deploy/              # Hardened systemd units and 3-node Docker Compose lab
 ├── pkg/
 │   ├── protocol/        # Shared data models, JSON schemas, and strongly typed task definitions
 │   └── crypto/          # Internal CA helpers, TLS 1.3 mTLS builders, Ed25519 signing/verification

@@ -1,0 +1,51 @@
+[Unit]
+Description=Vauban Central Security Posture & Purple Team Control Plane
+Documentation=https://github.com/tekdwn/Vauban
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vauban
+Group=vauban
+EnvironmentFile=-/etc/vauban/vauban-server.env
+ExecStart=/usr/local/bin/vauban-server serve \
+  -db /var/lib/vauban-server/vauban.db \
+  -agent-listen 0.0.0.0:8443 \
+  -admin-listen 127.0.0.1:9444 \
+  -ca-cert /etc/vauban/pki/ca.crt \
+  -server-cert /etc/vauban/pki/server.crt \
+  -server-key /etc/vauban/pki/server.key \
+  -admin-ed25519-pub /etc/vauban/pki/admin_ed25519.pub
+Restart=on-failure
+RestartSec=5s
+
+# Hardened systemd sandboxing (Invariant 3: admin_ed25519.key MUST NEVER exist on this host)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+ConfigurationDirectory=vauban
+StateDirectory=vauban-server
+ReadWritePaths=/var/lib/vauban-server
+
+[Install]
+WantedBy=multi-user.target
