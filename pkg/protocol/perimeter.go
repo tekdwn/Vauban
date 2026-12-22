@@ -78,6 +78,7 @@ type TLSCertificateMetadata struct {
 	SANs            []string  `json:"sans,omitempty"`
 	NotBefore       time.Time `json:"not_before"`
 	ExpiresAt       time.Time `json:"expires_at"`
+	DaysUntilExpiry int       `json:"days_until_expiry"`
 	Expired         bool      `json:"expired"`
 	VerifiedChain   bool      `json:"verified_chain"`
 }
