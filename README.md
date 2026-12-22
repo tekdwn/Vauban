@@ -1,0 +1,241 @@
+# Vauban
+
+**Vauban** is a self-hosted **inside-out security posture and Purple Team orchestration platform** written in Go (`1.23+`).
+
+It continuously correlates internal host telemetry collected by **`starfort`** agents against external perimeter exposure verified by **`sapper`** vantage agents—surfacing **Unexpected Firewall Exposures** and **TLS / HTTP Security Header Drift**—while enforcing strict cryptographic and architectural guardrails so that compromising any single node (even the central control plane) cannot escalate into arbitrary remote code execution or unauthorized third-party scanning.
+
+---
+
+## Key Capabilities
+
+- **Inside-Out Port & Exposure Diffing**: Compares native Linux `/proc/net/{tcp,tcp6,udp,udp6}` socket inventories (`0.0.0.0`/`::` vs. `127.0.0.1`/`::1`) and `intended_public` host policies against external TCP reachability probes.
+- **Passive TLS & HTTP Header Auditing**: Audits negotiated TLS protocol versions, cipher suites, X.509 chain trust, 14-day certificate expiration windows, baseline HTTP security headers (`HSTS`, `CSP`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`), and `Server` banner leakage.
+- **Offline-Signed Remediations & Closed-Loop Verification**: Administrators sign typed remediation actions locally with an offline **Ed25519** private key via `vauban-ctl`. Once `starfort` verifies and executes an allowlisted action, `vauban-server` automatically schedules a targeted `sapper` re-check to verify resolution.
+- **Zero-CDN Air-Gapped Dark-Mode Console**: Embedded directly into `vauban-server` via Go `embed.FS` with strict `Content-Security-Policy` headers and zero external dependencies—ready for isolated management VPNs.
+
+---
+
+## Architecture & Non-Negotiable Security Invariants
+
+```text
+   External Untrusted VPS                Private Admin Network               Internal Protected Hosts
+  ┌──────────────────────┐              ┌──────────────────────┐             ┌──────────────────────┐
+  │       sapper         │  Outbound    │    vauban-server     │   Outbound  │       starfort       │
+  │  cert OU=role:sapper ├─────────────►│  TLS 1.3 mTLS (:8443)│◄────────────┤ cert OU=role:starfort│
+  │                      │  HTTPS Pull  │  SQLite + Correlator │  HTTPS Pull │  (--read-only=true)  │
+  └──────────┬───────────┘              └──────────▲───────────┘             └──────────┬───────────┘
+             │                                     │                                    │
+             ▼                            Local/VPN│Admin (:9444)                       ▼
+   Local Domain/CIDR Lock                ┌─────────┴──────────┐               Offline Admin Ed25519
+   + _vauban-verify TXT Proof            │  vauban-ctl & Web  │               Public Key Verification
+   + DNS Rebinding Guard                 │  (Holds Offline    │               + Replay Nonce Cache
+   + Rate-Limited Passive Checks         │   Ed25519 Key)     │               + Compiled Action Enum
+                                         └────────────────────┘
+```
+
+Every component enforces four non-negotiable invariants (documented in full in [`ARCHITECTURE.md`](ARCHITECTURE.md)):
+
+1. **Pull-Only Communication**: `starfort` and `sapper` open **zero inbound listening sockets**. All agent communication is outbound HTTPS polling initiated by the agents toward `vauban-server`.
+2. **Strict TLS 1.3 mTLS & `OU` Role Separation**: All agent traffic enforces mutually authenticated **TLS 1.3** (`tls.RequireAndVerifyClientCert`). Client certificates encode a single role in Subject `OrganizationalUnit`:
+   - `OU=role:sapper` is locked strictly to `/api/v1/sapper/*` and receives `403 Forbidden` on `/api/v1/starfort/*` and `/api/v1/admin/*` (preventing a compromised external VPS from reading internal host inventory).
+   - `OU=role:starfort` is locked strictly to `/api/v1/starfort/*`.
+   - `/api/v1/admin/*` and the embedded dashboard run on a separate local/VPN management listener (`127.0.0.1:9444`) that rejects all agent client certificates.
+3. **No Arbitrary Command Execution**:
+   - `vauban-server` **never** holds the administrator Ed25519 private signing key.
+   - `starfort` runs in `--read-only=true` mode by default (collecting inventory only and rejecting all remediation tasks).
+   - Even when `--read-only=false` is explicitly enabled, `starfort` contains zero shell interpreters (`sh -c` / `bash` are blocked), accepts only a compiled enum of typed actions (`ACTION_RELOAD_SERVICE`, `ACTION_UPDATE_PACKAGE`, `ACTION_APPLY_FIREWALL_RULE`) validated against strict parameter regexes, verifies the canonical JSON **Ed25519** signature + target binding + TTL + single-use replay nonces, and restricts targets to a local read-only allowlist.
+4. **Safe & Scoped Perimeter Auditing**:
+   - `sapper` enforces a local `allowed_targets` list of owned domains and CIDRs, refusing out-of-scope jobs even if dispatched by a compromised server.
+   - For domain targets, `sapper` queries `_vauban-verify.<domain>` DNS `TXT` records and verifies `ownership_txt_token` before opening any probe socket, pins the verified IP to block DNS rebinding (including `169.254.169.254` cloud IMDS and RFC 1918 addresses), enforces concurrency and RPS ceilings, never follows HTTP redirects, and performs strictly non-destructive checks.
+
+---
+
+## Repository Layout
+
+```text
+Vauban/
+├── cmd/
+│   ├── vauban-server/   # Central mTLS control plane, correlator, web UI, and `pki` CLI
+│   ├── vauban-ctl/      # Offline/workstation admin CLI for findings & local Ed25519 task signing
+│   ├── starfort/        # Internal Linux inventory & allowlisted defensive remediation agent
+│   └── sapper/          # External scoped, non-destructive perimeter auditing agent
+├── internal/
+│   ├── correlator/      # Inside-out correlation engine & post-remediation verification scheduler
+│   ├── server/          # Dual-listener TLS 1.3 mTLS agent router & local/VPN admin API
+│   ├── store/           # Pure-Go SQLite persistence (`modernc.org/sqlite`)
+│   ├── starfort/        # Native `/proc/net/*` collector, config loader, and allowlisted executor
+│   └── sapper/          # Scope/DNS-TXT guard, rate-limited TCP/TLS/HTTP auditor, and mTLS worker
+├── pkg/
+│   ├── crypto/          # ECDSA P-256 internal CA, TLS 1.3 mTLS builders, Ed25519 canonical JSON signing
+│   └── protocol/        # Shared wire DTOs, action enums, and shell-metacharacter/regex validators
+├── web/                 # Zero-CDN dark-mode operational dashboard embedded via `embed.FS`
+├── deploy/              # Hardened systemd units (`systemd/`) and 3-node Docker Compose lab
+└── ARCHITECTURE.md      # Threat model and non-negotiable security invariants
+```
+
+---
+
+## Quickstart: 3-Node Docker Compose Lab
+
+Spin up the complete 3-node topology (`vauban-server`, `starfort`, and `sapper`) with automatic PKI bootstrapping and an intentionally exposed internal port (`0.0.0.0:9090`) to see inside-out correlation in action:
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+1. Open **`http://127.0.0.1:9444`** in your browser.
+2. Enter the lab Admin Bearer Token in the top bar: `vauban-lab-admin-token`.
+3. Inspect the three operational tabs:
+   - **1. Topology & Diff Matrix**: Shows `127.0.0.1:5432` (Loopback Bound), `0.0.0.0:8080` (Intended Public), and `0.0.0.0:9090` highlighted in red as **`UNEXPECTED EXPOSURE`**.
+   - **2. TLS & Header Posture**: Displays missing HTTP security headers and `Server` banner exposure.
+   - **3. Remediation Queue & Audit Trail**: Displays correlated findings, one-click `vauban-ctl` offline signing commands, and post-remediation `sapper` re-check status.
+
+To tear down the lab:
+
+```bash
+docker compose -f deploy/docker-compose.yml down -v
+```
+
+---
+
+## Building & Running from Source
+
+### 1. Build Binaries
+
+Requires **Go 1.23+** (pure Go, `CGO_ENABLED=0` compatible):
+
+```bash
+CGO_ENABLED=0 go build -o bin/vauban-server ./cmd/vauban-server
+CGO_ENABLED=0 go build -o bin/vauban-ctl    ./cmd/vauban-ctl
+CGO_ENABLED=0 go build -o bin/starfort      ./cmd/starfort
+CGO_ENABLED=0 go build -o bin/sapper        ./cmd/sapper
+```
+
+### 2. Bootstrap Internal PKI & Offline Admin Ed25519 Keypair
+
+```bash
+# Generates Root CA (ca.crt/ca.key), server TLS cert (server.crt/server.key),
+# and offline admin Ed25519 signing keypair (admin_ed25519.pub / admin_ed25519.key).
+./bin/vauban-server pki bootstrap \
+  -out-dir ./pki \
+  -server-cn vauban-server.internal \
+  -server-dns localhost,vauban-server.internal \
+  -server-ips 127.0.0.1
+
+# Issue short-lived ECDSA P-256 client certificates with strict OU roles:
+./bin/vauban-server pki issue \
+  -ca-cert ./pki/ca.crt -ca-key ./pki/ca.key \
+  -role role:starfort -cn starfort-prod-01 \
+  -cert ./pki/starfort-prod-01.crt -key ./pki/starfort-prod-01.key
+
+./bin/vauban-server pki issue \
+  -ca-cert ./pki/ca.crt -ca-key ./pki/ca.key \
+  -role role:sapper -cn sapper-eu-01 \
+  -cert ./pki/sapper-eu-01.crt -key ./pki/sapper-eu-01.key
+```
+
+> **Security Note**: Move `./pki/admin_ed25519.key` (and `ca.key`) off the `vauban-server` host onto your administrative workstation / hardware-backed vault. `vauban-server` and `starfort` only need `admin_ed25519.pub`.
+
+### 3. Start `vauban-server`
+
+```bash
+export VAUBAN_ADMIN_TOKEN="replace-with-strong-random-token"
+
+./bin/vauban-server serve \
+  -db vauban.db \
+  -agent-listen 0.0.0.0:8443 \
+  -admin-listen 127.0.0.1:9444 \
+  -ca-cert ./pki/ca.crt \
+  -server-cert ./pki/server.crt \
+  -server-key ./pki/server.key \
+  -admin-ed25519-pub ./pki/admin_ed25519.pub
+```
+
+### 4. Configure & Run `starfort` (Internal Host)
+
+Create `/etc/vauban/starfort.json` (`chmod 0600` or `0400`):
+
+```json
+{
+  "server_url": "https://vauban-server.internal:8443",
+  "ca_cert_path": "/etc/vauban/ca.crt",
+  "client_cert_path": "/etc/vauban/starfort-prod-01.crt",
+  "client_key_path": "/etc/vauban/starfort-prod-01.key",
+  "admin_ed25519_pub_path": "/etc/vauban/admin_ed25519.pub",
+  "nonce_state_path": "/var/lib/vauban-starfort/nonces.json",
+  "poll_interval_seconds": 30,
+  "poll_jitter_fraction": 0.2,
+  "allowlist": {
+    "allowed_services": ["nginx.service", "sshd.service"],
+    "allowed_packages": ["openssl", "openssh-server"],
+    "allowed_firewall_ports": [5432, 9090],
+    "package_manager": "apt",
+    "firewall_backend": "ufw"
+  }
+}
+```
+
+```bash
+# Default safe mode: inventory-only (--read-only=true rejects all remediation tasks)
+./bin/starfort -config /etc/vauban/starfort.json -read-only=true
+```
+
+### 5. Configure & Run `sapper` (External Perimeter VPS)
+
+Publish a DNS `TXT` ownership record on `_vauban-verify.<your-domain>` matching `ownership_txt_token`, then create `/etc/vauban/sapper.json` (`chmod 0600` or `0400`):
+
+```json
+{
+  "server_url": "https://vauban-server.example.net:8443",
+  "server_name": "vauban-server.internal",
+  "ca_cert_path": "/etc/vauban/ca.crt",
+  "client_cert_path": "/etc/vauban/sapper-eu-01.crt",
+  "client_key_path": "/etc/vauban/sapper-eu-01.key",
+  "allowed_targets": ["edge.example.com", "*.app.example.com"],
+  "ownership_txt_token": "vauban-domain-verify-token-example",
+  "max_concurrency": 4,
+  "requests_per_second": 5.0
+}
+```
+
+```bash
+./bin/sapper -config /etc/vauban/sapper.json
+```
+
+### 6. Review Findings & Sign Remediations Offline with `vauban-ctl`
+
+```bash
+# 1. Inspect correlated open findings and recommended commands
+./bin/vauban-ctl findings \
+  -server http://127.0.0.1:9444 \
+  -token "$VAUBAN_ADMIN_TOKEN"
+
+# 2. Sign an approved remediation task offline with your local Ed25519 private key
+./bin/vauban-ctl sign \
+  -key ./admin_ed25519.key \
+  -agent starfort-prod-01 \
+  -action ACTION_APPLY_FIREWALL_RULE \
+  -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port 9090 \
+  -out signed-task.json
+
+# 3. Inspect & cryptographically verify the signed payload locally
+./bin/vauban-ctl inspect -file signed-task.json -pub ./pki/admin_ed25519.pub
+
+# 4. Submit the pre-signed payload to vauban-server
+./bin/vauban-ctl submit \
+  -file signed-task.json \
+  -server http://127.0.0.1:9444 \
+  -token "$VAUBAN_ADMIN_TOKEN"
+```
+
+---
+
+## Production Hardening & Testing
+
+- **Hardened `systemd` Units**: See [`deploy/systemd/`](deploy/systemd/) (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, empty `CapabilityBoundingSet`).
+- **Run Full Test Suite**:
+
+```bash
+go vet ./...
+go test -race -cover ./...
+```
