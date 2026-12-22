@@ -1,5 +1,8 @@
 # Vauban
 
+[![CI](https://github.com/tekdwn/Vauban/actions/workflows/ci.yml/badge.svg)](https://github.com/tekdwn/Vauban/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 **Vauban** is a self-hosted **inside-out security posture and Purple Team orchestration platform** written in Go (`1.23+`).
 
 It continuously correlates internal host telemetry collected by **`starfort`** agents against external perimeter exposure verified by **`sapper`** vantage agents—surfacing **Unexpected Firewall Exposures** and **TLS / HTTP Security Header Drift**—while enforcing strict cryptographic and architectural guardrails so that compromising any single node (even the central control plane) cannot escalate into arbitrary remote code execution or unauthorized third-party scanning.
@@ -260,9 +263,11 @@ openssl rand -hex 32 > ./ownership.secret
 
 ---
 
-## Production Hardening & Testing
+## Production Hardening, Releases & Security Policy
 
 - **Hardened `systemd` Units**: See [`deploy/systemd/`](deploy/systemd/) (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, empty `CapabilityBoundingSet` in read-only mode, plus [`vauban-starfort-remediation.override.conf`](deploy/systemd/vauban-starfort-remediation.override.conf) keeping `ReadOnlyPaths=/etc/vauban` and stripping `CAP_SYS_ADMIN` / `CAP_SYS_MODULE` / `CAP_SYS_PTRACE` when `-read-only=false` is enabled).
+- **Automated Static Releases (`CGO_ENABLED=0`)**: Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.goreleaser.yaml`](.goreleaser.yaml) via GitHub Actions to publish stripped static `linux/amd64` and `linux/arm64` binaries (`vauban-server`, `starfort`, `sapper`, `vauban-ctl`) with `SHA-256` checksums.
+- **Vulnerability Disclosure & License**: See [`SECURITY.md`](SECURITY.md) for threat-boundary reporting guidelines and [`LICENSE`](LICENSE) (`Apache-2.0`).
 - **Run Full Test & Vulnerability Suite**:
 
 ```bash
