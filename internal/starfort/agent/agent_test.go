@@ -1,0 +1,229 @@
+package agent
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tekdwn/Vauban/internal/correlator"
+	"github.com/tekdwn/Vauban/internal/server"
+	"github.com/tekdwn/Vauban/internal/starfort/collector"
+	"github.com/tekdwn/Vauban/internal/starfort/config"
+	"github.com/tekdwn/Vauban/internal/starfort/executor"
+	"github.com/tekdwn/Vauban/internal/store"
+	"github.com/tekdwn/Vauban/pkg/crypto"
+	"github.com/tekdwn/Vauban/pkg/protocol"
+)
+
+type noopCollectorRunner struct{}
+
+func (noopCollectorRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	return nil, nil
+}
+
+type recordingExecRunner struct {
+	executed []string
+}
+
+func (r *recordingExecRunner) Run(_ context.Context, binary string, args ...string) ([]byte, error) {
+	r.executed = append(r.executed, binary+" "+strings.Join(args, " "))
+	return []byte("done"), nil
+}
+
+func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Spin up real ControlPlane with in-memory SQLite and strict TLS 1.3 mTLS.
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ca, err := crypto.NewRootCA("Vauban Starfort Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewRootCA: %v", err)
+	}
+	srvIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+		CommonName:  "vauban-server.internal",
+		Role:        crypto.RoleServer,
+		DNSNames:    []string{"vauban-server.internal", "localhost"},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	})
+	if err != nil {
+		t.Fatalf("issue server cert: %v", err)
+	}
+	srvTLSCert, _ := srvIssued.TLSCertificate()
+	srvTLSConfig, err := crypto.BuildServerTLSConfig(ca.CertPool(), srvTLSCert)
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig: %v", err)
+	}
+
+	starfortIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+		CommonName: "starfort-node-01",
+		Role:       crypto.RoleStarfort,
+	})
+	if err != nil {
+		t.Fatalf("issue starfort cert: %v", err)
+	}
+
+	adminPub, adminPriv, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair: %v", err)
+	}
+
+	cp, err := server.New(server.Config{
+		Store:           st,
+		Correlator:      correlator.New(st, nil),
+		AgentTLSConfig:  srvTLSConfig,
+		AdminEd25519Pub: adminPub,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	agentRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent: %v", err)
+	}
+	agentLn := tls.NewListener(agentRawLn, srvTLSConfig)
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen admin: %v", err)
+	}
+	go func() { _ = cp.ServeListeners(ctx, agentLn, adminLn) }()
+
+	// 2. Write starfort config and PEM credentials into TempDir.
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	certPath := filepath.Join(dir, "starfort.crt")
+	keyPath := filepath.Join(dir, "starfort.key")
+	pubPath := filepath.Join(dir, "admin.pub")
+	cfgPath := filepath.Join(dir, "starfort.json")
+
+	pubPEM, _ := crypto.EncodeEd25519PublicKeyPEM(adminPub)
+	_ = os.WriteFile(caPath, ca.CertPEM(), 0o600)
+	_ = os.WriteFile(certPath, starfortIssued.CertPEM, 0o600)
+	_ = os.WriteFile(keyPath, starfortIssued.KeyPEM, 0o600)
+	_ = os.WriteFile(pubPath, pubPEM, 0o600)
+
+	cfgObj := config.Config{
+		ServerURL:           "https://" + agentLn.Addr().String(),
+		ServerName:          "vauban-server.internal",
+		CACertPath:          caPath,
+		ClientCertPath:      certPath,
+		ClientKeyPath:       keyPath,
+		AdminEd25519PubPath: pubPath,
+		Allowlist: config.RemediationAllowlist{
+			AllowedServices: []string{"nginx.service"},
+		},
+	}
+	cfgBytes, _ := json.Marshal(cfgObj)
+	_ = os.WriteFile(cfgPath, cfgBytes, 0o600)
+
+	loadedCfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("config.LoadFile: %v", err)
+	}
+
+	// Synthetic /proc directory for deterministic inventory on any OS.
+	procRoot := filepath.Join(dir, "proc")
+	_ = os.MkdirAll(filepath.Join(procRoot, "net"), 0o755)
+	_ = os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(
+		"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+			"   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001 1 0\n",
+	), 0o644)
+	le := true
+	coll := collector.New(collector.Options{
+		ProcRoot:     procRoot,
+		HostnameFn:   func() (string, error) { return "node01.internal.vauban.local", nil },
+		Runner:       noopCollectorRunner{},
+		LittleEndian: &le,
+	})
+
+	// 3. Enqueue a validly signed task and run starfort in default --read-only=true mode.
+	now := time.Now().UTC()
+	task1 := protocol.SignedRemediationTask{
+		TaskID:        "task-agent-ro-1",
+		TargetAgentID: "starfort-node-01",
+		Action:        protocol.ActionReloadService,
+		Parameters: protocol.ActionParameters{
+			ReloadService: &protocol.ReloadServiceParams{UnitName: "nginx.service"},
+		},
+		IssuedAt:  now.Add(-5 * time.Second),
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &task1)
+	if err := st.EnqueueRemediationTask(ctx, task1); err != nil {
+		t.Fatalf("EnqueueRemediationTask(task1): %v", err)
+	}
+
+	roAgent, err := New(loadedCfg, true, Options{Collector: coll})
+	if err != nil {
+		t.Fatalf("agent.New(readOnly=true): %v", err)
+	}
+	if err := roAgent.PollOnce(ctx); err != nil {
+		t.Fatalf("roAgent.PollOnce: %v", err)
+	}
+
+	// Confirm inventory was pushed AND task1 was rejected as "failed" due to read-only mode.
+	storedInv, err := st.GetHostInventory(ctx, "starfort-node-01")
+	if err != nil || len(storedInv.ListeningSockets) != 1 || storedInv.ListeningSockets[0].Port != 443 {
+		t.Fatalf("expected stored HostInventory with port 443, got %+v (err=%v)", storedInv, err)
+	}
+	tasks, err := st.ListRemediationTasks(ctx)
+	if err != nil || len(tasks) != 1 || tasks[0].Status != string(protocol.TaskStatusFailed) {
+		t.Fatalf("expected task1 marked failed in --read-only mode, got %+v (err=%v)", tasks, err)
+	}
+
+	// 4. Now run with --read-only=false and verify signed allowlisted task executes and reports succeeded.
+	task2 := protocol.SignedRemediationTask{
+		TaskID:        "task-agent-rw-2",
+		TargetAgentID: "starfort-node-01",
+		Action:        protocol.ActionReloadService,
+		Parameters: protocol.ActionParameters{
+			ReloadService: &protocol.ReloadServiceParams{UnitName: "nginx.service"},
+		},
+		IssuedAt:  now.Add(-5 * time.Second),
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &task2)
+	if err := st.EnqueueRemediationTask(ctx, task2); err != nil {
+		t.Fatalf("EnqueueRemediationTask(task2): %v", err)
+	}
+
+	recRunner := &recordingExecRunner{}
+	rwExec, err := executor.New("starfort-node-01", adminPub, false, loadedCfg.Allowlist, executor.WithRunner(recRunner))
+	if err != nil {
+		t.Fatalf("executor.New(readOnly=false): %v", err)
+	}
+	rwAgent, err := New(loadedCfg, false, Options{
+		Collector: coll,
+		Executor:  rwExec,
+	})
+	if err != nil {
+		t.Fatalf("agent.New(readOnly=false): %v", err)
+	}
+	if err := rwAgent.PollOnce(ctx); err != nil {
+		t.Fatalf("rwAgent.PollOnce: %v", err)
+	}
+	if len(recRunner.executed) != 1 || recRunner.executed[0] != "systemctl reload -- nginx.service" {
+		t.Fatalf("unexpected executed commands: %+v", recRunner.executed)
+	}
+
+	// Verify jitter helper stays strictly within [base*(1-jitter), base*(1+jitter)].
+	base := 30 * time.Second
+	for i := 0; i < 50; i++ {
+		d := ComputeJitteredInterval(base, 0.2)
+		if d < 24*time.Second || d > 36*time.Second {
+			t.Fatalf("ComputeJitteredInterval(30s, 0.2) = %s out of [24s, 36s]", d)
+		}
+	}
+}
