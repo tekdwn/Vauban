@@ -1,13 +1,43 @@
-/* Vauban Control Plane — Zero-CDN Dark-Mode Operational Console */
+/* Vauban Embedded Security-Ops Console — Zero-CDN Strict-CSP Client */
 (function () {
   "use strict";
 
   const TOKEN_STORAGE_KEY = "vauban_admin_bearer_token";
+  const RING_CIRCUMFERENCE = 301.59;
+
+  // Protocol-aligned validation patterns (mirrors pkg/protocol/validation.go)
   const SAFE_IDENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,127}$/;
+  const SAFE_KEYPATH_RE = /^[a-zA-Z0-9._][a-zA-Z0-9._/-]{0,127}$/;
+  const SYSTEMD_UNIT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,127}\.(service|socket|timer|target|mount|path)$/;
+  const PKG_NAME_RE = /^[a-zA-Z0-9]([a-zA-Z0-9.+_-]{0,125}[a-zA-Z0-9])?$/;
+  const PKG_VERSION_RE = /^[0-9]([a-zA-Z0-9.+:~_-]{0,61}[a-zA-Z0-9])?$/;
+  const CIDR_RE = /^[0-9a-fA-F:.]+\/[0-9]{1,3}$/;
+  const HEX_SERIAL_RE = /^(0x)?[0-9a-fA-F]{1,80}$/;
+  const SHELL_META_RE = /[;|&$`()<>\\'"!*?[\]{}#\s\x00-\x1f\x7f]/;
+
+  const VIEW_TITLES = {
+    overview: "Overview",
+    topology: "Topology & Diff",
+    posture: "TLS & Headers",
+    remediation: "Remediation",
+    inventory: "Host Inventory",
+    pki: "PKI & CRL",
+  };
+
+  const SEVERITY_RANK = {
+    CRITICAL: 0,
+    HIGH: 1,
+    MEDIUM: 2,
+    LOW: 3,
+  };
 
   const state = {
     token: "",
     authenticated: false,
+    syncing: false,
+    activeTab: "overview",
+    activeSheet: "",
+    inventorySubTab: "sockets",
     agents: [],
     inventories: [],
     policies: [],
@@ -19,7 +49,14 @@
     portFilter: "all",
     findingFilter: "open",
     selectedInventoryAgent: "",
-    inventoryQuery: "",
+    queries: {
+      topology: "",
+      posture: "",
+      remediation: "",
+      inventory: "",
+      pki: "",
+    },
+    builderCommand: "",
     timerId: null,
   };
 
@@ -39,7 +76,7 @@
 
   function fmtTime(iso) {
     if (!iso) {
-      return "-";
+      return "—";
     }
     return String(iso).replace("T", " ").slice(0, 19);
   }
@@ -59,10 +96,115 @@
     if (sec < 3600) {
       return Math.floor(sec / 60) + "m ago";
     }
-    return Math.floor(sec / 3600) + "h ago";
+    if (sec < 86400) {
+      return Math.floor(sec / 3600) + "h ago";
+    }
+    return Math.floor(sec / 86400) + "d ago";
+  }
+
+  function hasShellMeta(str) {
+    return SHELL_META_RE.test(String(str || ""));
+  }
+
+  function isValidCIDR(val) {
+    const s = String(val || "").trim();
+    if (!s || hasShellMeta(s) || !CIDR_RE.test(s)) {
+      return false;
+    }
+    const slashIdx = s.indexOf("/");
+    const hostPart = s.slice(0, slashIdx);
+    const prefix = parseInt(s.slice(slashIdx + 1), 10);
+    if (Number.isNaN(prefix) || prefix < 0) {
+      return false;
+    }
+    if (hostPart.indexOf(":") !== -1) {
+      return prefix <= 128;
+    }
+    const octets = hostPart.split(".");
+    if (octets.length !== 4 || prefix > 32) {
+      return false;
+    }
+    return octets.every(function (o) {
+      if (!/^[0-9]{1,3}$/.test(o)) {
+        return false;
+      }
+      const n = parseInt(o, 10);
+      return n >= 0 && n <= 255;
+    });
+  }
+
+  /* =========================================================================
+     Toast Notifications & Persistent Sync Error Bar
+     ========================================================================= */
+  function showToast(message, tone) {
+    const stack = $("toast-stack");
+    if (!stack || !message) {
+      return;
+    }
+    const kind = tone || "ok";
+    const dotClass =
+      kind === "danger" ? "dot-danger" : kind === "warn" ? "dot-warn" : kind === "info" ? "dot-neutral" : "dot-ok";
+
+    const toast = document.createElement("div");
+    toast.className = "toast toast-" + kind;
+    toast.setAttribute("role", kind === "danger" ? "alert" : "status");
+    toast.innerHTML =
+      '<div class="toast-left">' +
+      '<span class="status-dot ' +
+      dotClass +
+      '"></span>' +
+      "<span>" +
+      esc(message) +
+      "</span>" +
+      "</div>" +
+      '<button type="button" class="icon-btn toast-close" aria-label="Dismiss notification">&times;</button>';
+
+    const removeToast = function () {
+      if (toast.parentNode) {
+        toast.parentNode.removeChild(toast);
+      }
+    };
+
+    const closeBtn = toast.querySelector(".toast-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", removeToast);
+    }
+
+    stack.appendChild(toast);
+    while (stack.children.length > 4) {
+      stack.removeChild(stack.firstChild);
+    }
+    window.setTimeout(removeToast, kind === "danger" ? 6500 : 4200);
+  }
+
+  function setSyncError(msg) {
+    const bar = $("sync-error-bar");
+    const txt = $("sync-error-text");
+    if (!msg) {
+      txt.textContent = "";
+      bar.classList.add("hidden");
+      return;
+    }
+    txt.textContent = msg;
+    bar.classList.remove("hidden");
+  }
+
+  /* =========================================================================
+     Authentication Modal & Connection Indicator
+     ========================================================================= */
+  function setConnectionStatus(tone, label, syncClock) {
+    const dot = $("conn-dot");
+    const txt = $("conn-label");
+    dot.className = "status-dot dot-" + tone;
+    txt.textContent = label;
+    if (syncClock !== undefined) {
+      $("last-sync-time").textContent = syncClock;
+    }
   }
 
   function showAuthModal(errMsg) {
+    closeAllSheets();
+    closeMobileSidebar();
     const modal = $("auth-modal");
     const errEl = $("auth-modal-error");
     if (errMsg) {
@@ -73,8 +215,7 @@
       errEl.classList.add("hidden");
     }
     modal.classList.remove("hidden");
-    $("auth-state-badge").className = "pill pill-warn";
-    $("auth-state-badge").textContent = "Auth Required";
+    setConnectionStatus("warn", "Locked", "--:--:--");
     window.setTimeout(function () {
       $("auth-token-field").focus();
     }, 30);
@@ -84,10 +225,11 @@
     $("auth-modal").classList.add("hidden");
     $("auth-modal-error").textContent = "";
     $("auth-modal-error").classList.add("hidden");
-    $("auth-state-badge").className = "pill pill-ok";
-    $("auth-state-badge").textContent = "Authenticated";
   }
 
+  /* =========================================================================
+     API Transport & Control-Plane Sync
+     ========================================================================= */
   async function apiFetch(path, options) {
     const opts = options || {};
     const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
@@ -120,42 +262,19 @@
     return data;
   }
 
-  function showError(msg) {
-    const el = $("error-banner");
-    if (!msg) {
-      el.textContent = "";
-      el.classList.add("hidden");
-      return;
-    }
-    el.textContent = msg;
-    el.classList.remove("hidden");
-  }
-
-  function showNotice(msg) {
-    const el = $("notice-banner");
-    el.textContent = msg;
-    el.classList.remove("hidden");
-    window.setTimeout(function () {
-      el.classList.add("hidden");
-    }, 4500);
-  }
-
-  function renderAllViews() {
-    renderKPIs();
-    renderTopologyView();
-    renderPostureView();
-    renderRemediationView();
-    renderInventoryView();
-    renderPKIView();
-  }
-
-  async function refreshAll(overrideToken) {
+  async function refreshAll(overrideToken, manualNotify) {
     const candidateToken = overrideToken !== undefined ? overrideToken : state.token;
     if (!candidateToken) {
       renderAllViews();
       showAuthModal("");
       return false;
     }
+    if (state.syncing) {
+      return false;
+    }
+
+    state.syncing = true;
+    $("refresh-btn").classList.add("is-syncing");
 
     try {
       const [agentsRes, invRes, polRes, jobsRes, repRes, findRes, tasksRes, revRes] = await Promise.all([
@@ -187,32 +306,203 @@
       }
 
       hideAuthModal();
-      showError("");
+      setSyncError("");
+      setConnectionStatus("ok", "Connected", new Date().toISOString().slice(11, 19) + " UTC");
 
-      const badge = $("conn-badge");
-      badge.className = "pill pill-ok";
-      badge.textContent = "Live · " + new Date().toISOString().slice(11, 19) + " UTC";
-
+      syncDatalistsAndPresets();
       renderAllViews();
+
+      if (manualNotify) {
+        showToast("Synced telemetry with Vauban control plane.", "ok");
+      }
       return true;
     } catch (err) {
-      const badge = $("conn-badge");
       if (err.status === 401 || err.status === 403) {
         state.authenticated = false;
-        badge.className = "pill pill-warn";
-        badge.textContent = "Locked";
         renderAllViews();
         showAuthModal("Authentication rejected: " + err.message);
         return false;
       }
-      badge.className = "pill pill-danger";
-      badge.textContent = "Sync Error";
-      showError("Control plane sync failed: " + err.message);
+      setConnectionStatus("danger", "Sync Error");
+      setSyncError("Control-plane sync failed: " + err.message);
       return false;
+    } finally {
+      state.syncing = false;
+      $("refresh-btn").classList.remove("is-syncing");
     }
   }
 
-  function renderKPIs() {
+  /* =========================================================================
+     Shared Helpers & Autocomplete Datalists
+     ========================================================================= */
+  function isLoopbackAddr(addr) {
+    return addr === "127.0.0.1" || addr === "::1" || (addr && addr.indexOf("127.") === 0);
+  }
+
+  function knownStarfortIDs() {
+    const ids = new Set();
+    state.agents.forEach(function (a) {
+      if (a.role === "role:starfort" && a.agent_id) {
+        ids.add(a.agent_id);
+      }
+    });
+    state.inventories.forEach(function (inv) {
+      if (inv.agent_id) {
+        ids.add(inv.agent_id);
+      }
+    });
+    state.policies.forEach(function (p) {
+      if (p.agent_id) {
+        ids.add(p.agent_id);
+      }
+    });
+    return Array.from(ids).sort();
+  }
+
+  function syncDatalistsAndPresets() {
+    const starfortIDs = knownStarfortIDs();
+    $("starfort-agents-datalist").innerHTML = starfortIDs
+      .map(function (id) {
+        return '<option value="' + esc(id) + '"></option>';
+      })
+      .join("");
+
+    // Ensure builder has a sensible real agent ID once telemetry arrives
+    const bldAgent = $("bld-agent");
+    if (starfortIDs.length > 0 && (!bldAgent.value || (bldAgent.value === "starfort-01" && starfortIDs.indexOf("starfort-01") === -1))) {
+      bldAgent.value = starfortIDs[0];
+    }
+
+    // Collect systemd units across inventories for reload autocomplete
+    const unitNames = new Set(["nginx.service", "caddy.service", "haproxy.service", "postgresql.service", "sshd.service"]);
+    state.inventories.forEach(function (inv) {
+      (inv.systemd_units || []).forEach(function (u) {
+        if (u.name && SYSTEMD_UNIT_RE.test(u.name)) {
+          unitNames.add(u.name);
+        }
+      });
+    });
+    $("systemd-units-datalist").innerHTML = Array.from(unitNames)
+      .sort()
+      .slice(0, 60)
+      .map(function (u) {
+        return '<option value="' + esc(u) + '"></option>';
+      })
+      .join("");
+
+    // Populate Policy sheet agent quick-picker
+    const polWrap = $("pol-agent-picker-wrap");
+    const polSel = $("pol-agent-select");
+    if (starfortIDs.length > 0) {
+      polWrap.classList.remove("hidden");
+      polSel.innerHTML =
+        '<option value="">Select an existing starfort agent...</option>' +
+        starfortIDs
+          .map(function (id) {
+            return '<option value="' + esc(id) + '">' + esc(id) + "</option>";
+          })
+          .join("");
+    } else {
+      polWrap.classList.add("hidden");
+    }
+
+    // Populate Enqueue Audit Job target presets
+    const targetPresets = [];
+    const seenTargets = new Set();
+    state.policies.forEach(function (p) {
+      const portsCSV = (p.intended_public_ports || []).length ? p.intended_public_ports.join(",") : "80,443";
+      (p.external_targets || []).forEach(function (t) {
+        const key = String(t).toLowerCase();
+        if (!seenTargets.has(key)) {
+          seenTargets.add(key);
+          targetPresets.push({ target: t, ports: portsCSV, label: t + " (" + p.agent_id + ")" });
+        }
+      });
+    });
+    state.reports.forEach(function (r) {
+      const key = String(r.target_host || "").toLowerCase();
+      if (key && !seenTargets.has(key)) {
+        seenTargets.add(key);
+        const portsCSV = (r.port_results || []).map(function (pr) {
+          return pr.port;
+        }).join(",") || "80,443";
+        targetPresets.push({ target: r.target_host, ports: portsCSV, label: r.target_host });
+      }
+    });
+
+    const jobPreWrap = $("job-presets-wrap");
+    const jobPreList = $("job-presets-list");
+    if (targetPresets.length > 0) {
+      jobPreWrap.classList.remove("hidden");
+      jobPreList.innerHTML = targetPresets
+        .slice(0, 8)
+        .map(function (pr) {
+          return (
+            '<button type="button" class="filter-chip job-preset-chip" data-preset-target="' +
+            esc(pr.target) +
+            '" data-preset-ports="' +
+            esc(pr.ports) +
+            '">' +
+            esc(pr.label) +
+            "</button>"
+          );
+        })
+        .join("");
+    } else {
+      jobPreWrap.classList.add("hidden");
+      jobPreList.innerHTML = "";
+    }
+  }
+
+  function buildSignCommandForFinding(f) {
+    if (!f || !SAFE_IDENT_RE.test(String(f.agent_id || ""))) {
+      return "";
+    }
+    const portNum = Number(f.port);
+    if (f.category === "UNEXPECTED_EXPOSURE") {
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return "";
+      }
+      return (
+        "vauban-ctl sign -key admin_ed25519.key -agent " +
+        f.agent_id +
+        " -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port " +
+        portNum +
+        " -submit"
+      );
+    }
+    return "vauban-ctl sign -key admin_ed25519.key -agent " + f.agent_id + " -action ACTION_RELOAD_SERVICE -unit nginx.service -submit";
+  }
+
+  function severityBadge(sev) {
+    const s = String(sev || "LOW").toUpperCase();
+    const cls = s === "CRITICAL" || s === "HIGH" ? "badge-danger" : s === "MEDIUM" ? "badge-warn" : "badge-neutral";
+    return '<span class="badge ' + cls + '">' + esc(s) + "</span>";
+  }
+
+  function renderAllViews() {
+    renderSidebarCountsAndOverview();
+    renderTopologyView();
+    renderPostureView();
+    renderRemediationView();
+    renderCommandBuilder();
+    renderInventoryView();
+    renderPKIView();
+  }
+
+  /* =========================================================================
+     VIEW 0: Overview & Sidebar Counts
+     ========================================================================= */
+  function setPostureRing(score, toneClass) {
+    const arc = $("posture-ring-arc");
+    const clamped = Math.max(0, Math.min(100, score));
+    const offset = RING_CIRCUMFERENCE * (1 - clamped / 100);
+    arc.setAttribute("class", "gauge-arc " + toneClass);
+    arc.setAttribute("stroke-dasharray", String(RING_CIRCUMFERENCE));
+    arc.setAttribute("stroke-dashoffset", offset.toFixed(2));
+  }
+
+  function renderSidebarCountsAndOverview() {
     const starfortCount = state.agents.filter(function (a) {
       return a.role === "role:starfort";
     }).length;
@@ -220,13 +510,17 @@
       return a.role === "role:sapper";
     }).length;
 
-    $("arch-starfort-count").textContent = starfortCount + (starfortCount === 1 ? " internal agent" : " internal agents");
-    $("arch-policy-count").textContent = state.policies.length + (state.policies.length === 1 ? " host policy" : " host policies");
-    $("arch-sapper-count").textContent = sapperCount + (sapperCount === 1 ? " external auditor" : " external auditors");
+    const openFindings = state.findings
+      .filter(function (f) {
+        return f.status === "open";
+      })
+      .slice()
+      .sort(function (a, b) {
+        const ra = SEVERITY_RANK[a.severity] !== undefined ? SEVERITY_RANK[a.severity] : 9;
+        const rb = SEVERITY_RANK[b.severity] !== undefined ? SEVERITY_RANK[b.severity] : 9;
+        return ra - rb;
+      });
 
-    const openFindings = state.findings.filter(function (f) {
-      return f.status === "open";
-    });
     const resolvedFindings = state.findings.filter(function (f) {
       return f.status === "resolved";
     });
@@ -247,50 +541,11 @@
       totalPackages += (inv.packages || []).length;
     });
 
-    // Compute Posture Score & Verdict
-    const postureCard = $("kpi-posture-card");
-    const postureBar = $("kpi-posture-bar");
-    if (!state.authenticated) {
-      postureCard.className = "kpi-card kpi-accent";
-      $("kpi-posture").textContent = "LOCKED";
-      postureBar.value = 0;
-      $("kpi-posture-sub").textContent = "Sign in to load live telemetry";
-    } else if (state.agents.length === 0 && state.reports.length === 0) {
-      postureCard.className = "kpi-card kpi-accent";
-      $("kpi-posture").textContent = "AWAITING";
-      postureBar.value = 25;
-      $("kpi-posture-sub").textContent = "Waiting for first agent poll";
-    } else {
-      const score = Math.max(5, 100 - exposures * 35 - drifts * 12);
-      postureBar.value = score;
-      if (exposures > 0) {
-        postureCard.className = "kpi-card kpi-danger";
-        $("kpi-posture").textContent = "EXPOSED (" + score + "%)";
-        $("kpi-posture-sub").textContent = exposures + " unintended port(s) reachable externally";
-      } else if (drifts > 0) {
-        postureCard.className = "kpi-card kpi-warn";
-        $("kpi-posture").textContent = "DRIFT (" + score + "%)";
-        $("kpi-posture-sub").textContent = "Zero unexpected ports · " + drifts + " TLS/header drift(s)";
-      } else {
-        postureCard.className = "kpi-card kpi-ok";
-        $("kpi-posture").textContent = "VERIFIED (100%)";
-        $("kpi-posture-sub").textContent = "Perimeter matches intended_public policy";
-      }
-    }
+    // Sidebar Navigation Pills
+    const ovBadge = $("badge-tab-overview");
+    ovBadge.textContent = String(openFindings.length);
+    ovBadge.classList.toggle("nav-pill-alert", openFindings.length > 0);
 
-    $("kpi-agents").textContent = String(state.agents.length);
-    $("kpi-agents-sub").textContent = starfortCount + " starfort · " + sapperCount + " sapper";
-    $("kpi-exposures").textContent = String(exposures);
-    $("kpi-exposures-sub").textContent =
-      resolvedFindings.length > 0 ? resolvedFindings.length + " verified resolved" : "Reachable & not intended_public";
-    $("kpi-drifts").textContent = String(drifts);
-    $("kpi-drifts-sub").textContent = state.reports.length + " perimeter report(s) correlated";
-    $("kpi-tasks").textContent = String(state.tasks.length);
-    $("kpi-tasks-sub").textContent = verifyJobs + " auto-verification job(s)";
-    $("kpi-footprint").textContent = String(totalSockets);
-    $("kpi-footprint-sub").textContent = totalSockets + " listening sockets · " + totalPackages + " OS packages";
-
-    // Tab count badges
     $("badge-tab-topology").textContent = String(state.inventories.length || state.reports.length);
     const postureCount = state.reports.reduce(function (acc, r) {
       return acc + ((r.tls_findings || []).length + (r.http_findings || []).length);
@@ -299,16 +554,191 @@
 
     const remBadge = $("badge-tab-remediation");
     remBadge.textContent = String(openFindings.length);
-    remBadge.classList.toggle("tab-badge-alert", openFindings.length > 0);
+    remBadge.classList.toggle("nav-pill-alert", openFindings.length > 0);
 
-    $("badge-tab-inventory").textContent = String(totalPackages + totalSockets);
+    $("badge-tab-inventory").textContent = String(state.inventories.length);
     $("badge-tab-pki").textContent = String(state.revocations.length);
+
+    // Inside-Out Pipeline Micro Tags
+    $("pipe-starfort").textContent = starfortCount + " starfort";
+    $("pipe-policies").textContent = state.policies.length + (state.policies.length === 1 ? " policy" : " policies");
+    $("pipe-sapper").textContent = sapperCount + " sapper";
+
+    // Posture Health Ring Gauge
+    const verdictPill = $("posture-verdict-pill");
+    const verdictDesc = $("posture-verdict-desc");
+    const scoreNum = $("posture-score-num");
+
+    if (!state.authenticated) {
+      scoreNum.textContent = "--";
+      verdictPill.className = "badge badge-neutral";
+      verdictPill.textContent = "LOCKED";
+      verdictDesc.textContent = "Authenticate with your Admin Bearer Token to unlock live telemetry.";
+      setPostureRing(0, "arc-neutral");
+    } else if (state.agents.length === 0 && state.reports.length === 0) {
+      scoreNum.textContent = "—";
+      verdictPill.className = "badge badge-info";
+      verdictPill.textContent = "STANDBY";
+      verdictDesc.textContent = "Awaiting initial mTLS check-in from starfort or sapper workers.";
+      setPostureRing(22, "arc-neutral");
+    } else {
+      const score = Math.max(5, 100 - exposures * 35 - drifts * 12);
+      scoreNum.textContent = String(score);
+      if (exposures > 0) {
+        verdictPill.className = "badge badge-danger";
+        verdictPill.textContent = "EXPOSED";
+        verdictDesc.textContent =
+          exposures + " unintended port" + (exposures === 1 ? " is" : "s are") + " externally reachable right now.";
+        setPostureRing(score, "arc-danger");
+      } else if (drifts > 0) {
+        verdictPill.className = "badge badge-warn";
+        verdictPill.textContent = "DRIFT DETECTED";
+        verdictDesc.textContent =
+          "Zero unexpected ports exposed · " + drifts + " open TLS or HTTP security header drift finding(s).";
+        setPostureRing(score, "arc-warn");
+      } else {
+        verdictPill.className = "badge badge-ok";
+        verdictPill.textContent = "VERIFIED";
+        verdictDesc.textContent = "External perimeter matches declared intended_public host policies.";
+        setPostureRing(100, "arc-ok");
+      }
+    }
+
+    // 4 Focused KPI Tiles
+    $("kpi-agents").textContent = String(state.agents.length);
+    $("kpi-agents-sub").textContent =
+      starfortCount + " starfort · " + sapperCount + " sapper · " + totalSockets + " sockets";
+
+    $("kpi-exposures").textContent = String(exposures);
+    $("kpi-exposures-sub").textContent =
+      resolvedFindings.length > 0 ? resolvedFindings.length + " verified resolved" : "Reachable & not intended_public";
+    $("kpi-tile-exposures").classList.toggle("kpi-tile-alert", exposures > 0);
+
+    $("kpi-drifts").textContent = String(drifts);
+    $("kpi-drifts-sub").textContent = state.reports.length + " perimeter report(s) correlated";
+    $("kpi-tile-drifts").classList.toggle("kpi-tile-warn", drifts > 0);
+
+    $("kpi-tasks").textContent = String(state.tasks.length);
+    $("kpi-tasks-sub").textContent =
+      verifyJobs + " auto-verification job(s) · " + totalPackages + " pkgs";
+
+    // Overview Panel 1: Action Required Priority Findings List
+    const findingsRoot = $("overview-findings-list");
+    if (!state.authenticated) {
+      findingsRoot.innerHTML =
+        '<div class="empty-state"><strong>Console Locked</strong>Authenticate to view prioritized security findings.</div>';
+    } else if (openFindings.length === 0) {
+      findingsRoot.innerHTML =
+        '<div class="empty-state"><strong>No Open Security Findings</strong>' +
+        (state.reports.length > 0
+          ? "All audited perimeter endpoints conform to exposure and TLS/header policy."
+          : "Enqueue a perimeter audit or connect agents to begin inside-out correlation.") +
+        "</div>";
+    } else {
+      findingsRoot.innerHTML = openFindings
+        .slice(0, 6)
+        .map(function (f) {
+          const cmd = buildSignCommandForFinding(f);
+          let actionsHTML = "";
+          if (cmd) {
+            actionsHTML =
+              '<button type="button" class="btn btn-subtle btn-xs copy-cmd-btn" data-cmd="' +
+              esc(cmd) +
+              '">Copy Sign Cmd</button>' +
+              '<button type="button" class="btn btn-primary btn-xs load-builder-btn" ' +
+              'data-agent="' +
+              esc(f.agent_id) +
+              '" data-category="' +
+              esc(f.category) +
+              '" data-port="' +
+              esc(f.port) +
+              '">Remediate</button>';
+          } else {
+            actionsHTML =
+              '<button type="button" class="btn btn-subtle btn-xs open-policy-for-target-btn" data-target="' +
+              esc(f.target_host) +
+              '" data-port="' +
+              esc(f.port) +
+              '">Map Policy</button>';
+          }
+
+          return (
+            '<div class="priority-item">' +
+            '<div class="priority-item-main">' +
+            '<div class="priority-item-top">' +
+            severityBadge(f.severity) +
+            '<span class="priority-target">' +
+            esc(f.target_host) +
+            ":" +
+            esc(f.port) +
+            "</span>" +
+            '<span class="badge badge-neutral">' +
+            esc(f.category) +
+            "</span>" +
+            (f.agent_id ? '<span class="muted mono">' + esc(f.agent_id) + "</span>" : "") +
+            "</div>" +
+            '<p class="priority-desc">' +
+            esc(f.description || f.title || "") +
+            "</p>" +
+            "</div>" +
+            '<div class="priority-actions">' +
+            actionsHTML +
+            "</div>" +
+            "</div>"
+          );
+        })
+        .join("");
+    }
+
+    // Overview Panel 2: Live mTLS Fleet Pulse Table
+    const fleetTbody = $("overview-fleet-tbody");
+    if (state.agents.length === 0) {
+      fleetTbody.innerHTML =
+        '<tr><td colspan="4" class="empty-cell">' +
+        (state.authenticated ? "No mTLS agents have checked in yet." : "Authenticate to inspect connected mTLS agents.") +
+        "</td></tr>";
+    } else {
+      fleetTbody.innerHTML = state.agents
+        .map(function (a) {
+          const isStarfort = a.role === "role:starfort";
+          const roleBadge = isStarfort
+            ? '<span class="badge badge-info">starfort</span>'
+            : '<span class="badge badge-warn">sapper</span>';
+          const lastTs = new Date(a.last_seen_at || 0).getTime();
+          const ageSec = Number.isNaN(lastTs) ? 9999 : Math.floor((Date.now() - lastTs) / 1000);
+          const dotClass = ageSec <= 45 ? "dot-ok" : "dot-neutral";
+          return (
+            "<tr>" +
+            '<td class="mono"><strong>' +
+            esc(a.agent_id) +
+            "</strong></td>" +
+            "<td>" +
+            roleBadge +
+            "</td>" +
+            '<td class="mono">' +
+            esc(a.hostname || "—") +
+            (a.version ? ' <span class="muted">v' + esc(a.version) + "</span>" : "") +
+            "</td>" +
+            "<td>" +
+            '<span class="status-indicator">' +
+            '<span class="status-dot ' +
+            dotClass +
+            '"></span>' +
+            '<span class="mono">' +
+            esc(fmtRelativeAge(a.last_seen_at)) +
+            "</span>" +
+            "</span>" +
+            "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+    }
   }
 
-  function isLoopbackAddr(addr) {
-    return addr === "127.0.0.1" || addr === "::1" || (addr && addr.indexOf("127.") === 0);
-  }
-
+  /* =========================================================================
+     VIEW 1: Topology & Diff Matrix
+     ========================================================================= */
   function matchReportsForHost(inv, policy) {
     const targets = new Set();
     if (policy && Array.isArray(policy.external_targets)) {
@@ -337,24 +767,39 @@
       entry.internal.every(function (s) {
         return isLoopbackAddr(s.local_address);
       });
-    const isUnexpectedExposure = Boolean(entry.external && entry.external.reachable && !isIntended);
-    if (isUnexpectedExposure) {
-      return { kind: "exposure", badge: '<span class="pill pill-danger">UNEXPECTED EXPOSURE</span>' };
+    if (entry.external && entry.external.reachable && !isIntended) {
+      return {
+        kind: "exposure",
+        html: '<span class="verdict-indicator verdict-exposure"><span class="status-dot dot-danger"></span>Unexpected Exposure</span>',
+      };
     }
     if (entry.external && entry.external.reachable && isIntended) {
-      return { kind: "public", badge: '<span class="pill pill-ok">Intended Public</span>' };
+      return {
+        kind: "public",
+        html: '<span class="verdict-indicator verdict-public"><span class="status-dot dot-ok"></span>Intended Public</span>',
+      };
     }
     if (allLoopback) {
-      return { kind: "loopback", badge: '<span class="pill pill-neutral">Loopback Bound (127.0.0.1 / ::1)</span>' };
+      return {
+        kind: "loopback",
+        html: '<span class="verdict-indicator verdict-loopback"><span class="status-dot dot-neutral"></span>Loopback Only</span>',
+      };
     }
     if (entry.external && !entry.external.reachable) {
-      return { kind: "filtered", badge: '<span class="pill pill-info">Firewall Filtered / Closed</span>' };
+      return {
+        kind: "filtered",
+        html: '<span class="verdict-indicator verdict-filtered"><span class="status-dot dot-ok"></span>Firewall Filtered</span>',
+      };
     }
-    return { kind: "unverified", badge: '<span class="pill pill-neutral">Pending External Probe</span>' };
+    return {
+      kind: "unverified",
+      html: '<span class="verdict-indicator verdict-pending"><span class="status-dot dot-neutral"></span>Pending Probe</span>',
+    };
   }
 
   function renderTopologyView() {
     const root = $("topology-matrix-root");
+    const q = (state.queries.topology || "").toLowerCase();
     const polByAgent = {};
     state.policies.forEach(function (p) {
       polByAgent[p.agent_id] = p;
@@ -372,9 +817,13 @@
         matchedReportTargets.add(String(r.target_host).toLowerCase());
       });
 
+      const extTargetsList = pol && pol.external_targets && pol.external_targets.length ? pol.external_targets : [];
+      const extTargetsStr = extTargetsList.length ? extTargetsList.join(", ") : inv.hostname;
+      const hostHaystack = [inv.agent_id, inv.hostname, extTargetsStr].join(" ").toLowerCase();
+      const hostMatchesQuery = !q || hostHaystack.indexOf(q) !== -1;
+
       const portMap = new Map();
       (inv.listening_sockets || []).forEach(function (sock) {
-        // Hide Docker internal embedded DNS resolver sockets on 127.0.0.11 unless viewing deep inventory
         if (sock.local_address === "127.0.0.11") {
           return;
         }
@@ -394,7 +843,6 @@
             targetHost: rep.target_host,
             reachable: pr.reachable,
             latencyMs: pr.latency_ms,
-            error: pr.error,
           };
         });
       });
@@ -414,46 +862,67 @@
         if (state.portFilter !== "all" && verdict.kind !== state.portFilter) {
           return;
         }
+
+        if (q && !hostMatchesQuery) {
+          const rowHaystack =
+            String(port) +
+            " " +
+            entry.internal
+              .map(function (s) {
+                return [s.protocol, s.local_address, s.process_name].join(" ");
+              })
+              .join(" ") +
+            " " +
+            (entry.external ? entry.external.targetHost : "");
+          if (rowHaystack.toLowerCase().indexOf(q) === -1) {
+            return;
+          }
+        }
         visibleCount++;
 
-        const internalBadges = entry.internal.length
-          ? entry.internal
+        const internalHTML = entry.internal.length
+          ? '<div class="socket-list">' +
+            entry.internal
               .map(function (s) {
-                const bindClass = isLoopbackAddr(s.local_address) ? "pill-neutral" : "pill-info";
-                const proc = s.process_name ? " · " + esc(s.process_name) + (s.pid ? "#" + esc(s.pid) : "") : "";
+                const proc = s.process_name
+                  ? '<span class="socket-item-proc">· ' + esc(s.process_name) + (s.pid ? "#" + esc(s.pid) : "") + "</span>"
+                  : "";
                 return (
-                  '<span class="pill ' +
-                  bindClass +
-                  '">' +
+                  '<span class="socket-item">' +
                   esc(s.protocol) +
                   " " +
                   esc(s.local_address) +
                   ":" +
                   esc(s.port) +
+                  " " +
                   proc +
                   "</span>"
                 );
               })
-              .join(" ")
-          : '<span class="muted">Not listening internally</span>';
+              .join("") +
+            "</div>"
+          : '<span class="muted">No internal socket</span>';
 
-        let extCell = '<span class="muted">Not probed yet</span>';
+        let extCell = '<span class="muted">Unprobed</span>';
         if (entry.external) {
           if (entry.external.reachable) {
             extCell =
-              '<span class="pill ' +
-              (isIntended ? "pill-ok" : "pill-danger") +
-              '">REACHABLE on ' +
-              esc(entry.external.targetHost) +
-              " (" +
+              '<span class="badge ' +
+              (isIntended ? "badge-ok" : "badge-danger") +
+              '">Reachable · ' +
               esc(entry.external.latencyMs || 0) +
-              " ms)</span>";
+              ' ms</span> <span class="muted mono">' +
+              esc(entry.external.targetHost) +
+              "</span>";
           } else {
-            extCell = '<span class="pill pill-neutral">Blocked / Closed (' + esc(entry.external.targetHost) + ")</span>";
+            extCell =
+              '<span class="badge badge-neutral">Closed / Filtered</span> <span class="muted mono">' +
+              esc(entry.external.targetHost) +
+              "</span>";
           }
         }
 
-        let quickFix = "";
+        let quickActions = "";
         if (verdict.kind === "exposure" && SAFE_IDENT_RE.test(inv.agent_id)) {
           const signCmd =
             "vauban-ctl sign -key admin_ed25519.key -agent " +
@@ -461,10 +930,15 @@
             " -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port " +
             port +
             " -submit";
-          quickFix =
-            ' <button type="button" class="btn btn-danger btn-mini copy-cmd-btn" data-cmd="' +
+          quickActions =
+            '<button type="button" class="btn btn-danger btn-xs copy-cmd-btn" data-cmd="' +
             esc(signCmd) +
-            '">Copy Block Cmd</button>';
+            '">Copy Block Cmd</button> ' +
+            '<button type="button" class="btn btn-subtle btn-xs load-builder-btn" data-agent="' +
+            esc(inv.agent_id) +
+            '" data-category="UNEXPECTED_EXPOSURE" data-port="' +
+            esc(port) +
+            '">Builder</button>';
         }
 
         rowsHTML +=
@@ -475,27 +949,33 @@
           esc(port) +
           "</strong></td>" +
           "<td>" +
-          internalBadges +
+          internalHTML +
           "</td>" +
           "<td>" +
-          (isIntended ? '<span class="pill pill-ok">intended_public</span>' : '<span class="pill pill-neutral">internal_only</span>') +
+          (isIntended
+            ? '<span class="badge badge-ok">intended_public</span>'
+            : '<span class="badge badge-neutral">internal_only</span>') +
           "</td>" +
           "<td>" +
           extCell +
           "</td>" +
           "<td>" +
-          verdict.badge +
-          quickFix +
+          verdict.html +
+          "</td>" +
+          '<td class="col-right">' +
+          quickActions +
           "</td>" +
           "</tr>";
       });
 
-      if (visibleCount === 0) {
-        rowsHTML = '<tr><td colspan="5" class="empty-cell">No ports match the active filter on this host.</td></tr>';
+      if (q && !hostMatchesQuery && visibleCount === 0) {
+        return;
       }
 
-      const extTargetsList = pol && pol.external_targets && pol.external_targets.length ? pol.external_targets : [];
-      const extTargetsStr = extTargetsList.length ? extTargetsList.join(", ") : inv.hostname;
+      if (visibleCount === 0) {
+        rowsHTML = '<tr><td colspan="6" class="empty-cell">No ports match the active filter on this host.</td></tr>';
+      }
+
       const osDesc = inv.os
         ? [inv.os.distribution || inv.os.family, inv.os.version, inv.os.architecture].filter(Boolean).join(" ")
         : "";
@@ -510,23 +990,24 @@
       });
 
       cardsHTML.push(
-        '<div class="card">' +
-          '<div class="host-card-header">' +
-          '<div class="host-title">' +
-          '<span class="pill pill-info">starfort</span>' +
+        '<article class="surface host-card">' +
+          '<div class="host-card-head">' +
+          '<div class="host-identity">' +
+          '<span class="badge badge-info">starfort</span>' +
           "<h3>" +
           esc(inv.agent_id) +
           "</h3>" +
-          '<span class="pill pill-neutral">' +
+          '<span class="host-meta-sep">&middot;</span>' +
+          '<span class="host-meta-item mono">' +
           esc(inv.hostname) +
           "</span>" +
-          (osDesc ? '<span class="host-meta">' + esc(osDesc) + "</span>" : "") +
+          (osDesc ? '<span class="host-meta-sep">&middot;</span><span class="host-meta-item">' + esc(osDesc) + "</span>" : "") +
           "</div>" +
-          '<div class="host-actions">' +
-          '<span class="host-meta">External Target: <code>' +
+          '<div class="host-controls">' +
+          '<span class="host-meta-item">Target: <code>' +
           esc(extTargetsStr) +
           "</code></span>" +
-          '<button type="button" class="btn btn-secondary btn-compact edit-host-policy-btn" ' +
+          '<button type="button" class="btn btn-subtle btn-xs edit-host-policy-btn" ' +
           'data-agent="' +
           esc(inv.agent_id) +
           '" data-targets="' +
@@ -535,126 +1016,138 @@
           esc(intendedPorts.join(",")) +
           '">Edit Policy</button>' +
           (extTargetsList.length > 0
-            ? '<button type="button" class="btn btn-primary btn-compact quick-audit-host-btn" ' +
+            ? '<button type="button" class="btn btn-primary btn-xs quick-audit-host-btn" ' +
               'data-target="' +
               esc(extTargetsList[0]) +
               '" data-ports="' +
               esc((nonLoopbackPorts.length ? nonLoopbackPorts : [80, 443]).join(",")) +
-              '">Re-Audit Now</button>'
+              '">Re-Audit</button>'
             : "") +
           "</div>" +
           "</div>" +
-          '<div class="table-wrap"><table class="data-table">' +
-          "<thead><tr><th>Port</th><th>Internal Bind (starfort /proc/net)</th><th>Exposure Policy</th><th>External Probe (sapper)</th><th>Posture Verdict</th></tr></thead>" +
+          '<div class="table-container"><table class="data-table">' +
+          "<thead><tr><th>Port</th><th>Internal Socket (starfort)</th><th>Policy</th><th>External Probe (sapper)</th><th>Verdict</th><th class=\"col-right\">Action</th></tr></thead>" +
           "<tbody>" +
           rowsHTML +
-          "</tbody></table></div></div>"
+          "</tbody></table></div></article>"
       );
     });
 
-    // Standalone sapper perimeter reports without a mapped starfort inventory
+    // Unmapped external sapper reports
     state.reports.forEach(function (rep) {
       if (matchedReportTargets.has(String(rep.target_host).toLowerCase())) {
         return;
       }
+      if (q && String(rep.target_host || "").toLowerCase().indexOf(q) === -1 && String(rep.agent_id || "").toLowerCase().indexOf(q) === -1) {
+        return;
+      }
       let rows = "";
       (rep.port_results || []).forEach(function (pr) {
+        const kind = pr.reachable ? "exposure" : "filtered";
+        if (state.portFilter !== "all" && state.portFilter !== kind) {
+          return;
+        }
         rows +=
           "<tr>" +
           '<td class="mono"><strong>' +
           esc(pr.port) +
           "</strong></td>" +
-          '<td><span class="muted">No starfort agent mapped</span></td>' +
-          '<td><span class="pill pill-neutral">unmapped</span></td>' +
+          '<td><span class="muted">No starfort inventory mapped</span></td>' +
+          '<td><span class="badge badge-neutral">unmapped</span></td>' +
           "<td>" +
           (pr.reachable
-            ? '<span class="pill pill-warn">REACHABLE (' + esc(pr.latency_ms || 0) + " ms)</span>"
-            : '<span class="pill pill-neutral">Closed / Filtered</span>') +
+            ? '<span class="badge badge-warn">Reachable · ' + esc(pr.latency_ms || 0) + " ms</span>"
+            : '<span class="badge badge-neutral">Closed / Filtered</span>') +
           "</td>" +
           "<td>" +
-          (pr.reachable ? '<span class="pill pill-warn">External Only</span>' : '<span class="pill pill-ok">Closed</span>') +
+          (pr.reachable
+            ? '<span class="verdict-indicator verdict-exposure"><span class="status-dot dot-warn"></span>External Only</span>'
+            : '<span class="verdict-indicator verdict-public"><span class="status-dot dot-ok"></span>Closed</span>') +
+          "</td>" +
+          '<td class="col-right">' +
+          '<button type="button" class="btn btn-subtle btn-xs open-policy-for-target-btn" data-target="' +
+          esc(rep.target_host) +
+          '" data-port="' +
+          esc(pr.port) +
+          '">Map Host</button>' +
           "</td></tr>";
       });
+
+      const auditedPorts = (rep.port_results || [])
+        .map(function (pr) {
+          return pr.port;
+        })
+        .join(",");
+
       cardsHTML.push(
-        '<div class="card">' +
-          '<div class="host-card-header">' +
-          '<div class="host-title"><span class="pill pill-warn">sapper target</span><h3>' +
+        '<article class="surface host-card">' +
+          '<div class="host-card-head">' +
+          '<div class="host-identity">' +
+          '<span class="badge badge-warn">sapper target</span>' +
+          "<h3>" +
           esc(rep.target_host) +
-          '</h3></div><div class="host-meta">Audited by <code>' +
+          "</h3>" +
+          '<span class="host-meta-sep">&middot;</span>' +
+          '<span class="host-meta-item">Audited by <code>' +
           esc(rep.agent_id) +
-          "</code></div></div>" +
-          '<div class="table-wrap"><table class="data-table">' +
-          "<thead><tr><th>Port</th><th>Internal Bind</th><th>Policy</th><th>External Probe (sapper)</th><th>Verdict</th></tr></thead>" +
+          "</code></span>" +
+          "</div>" +
+          '<div class="host-controls">' +
+          '<button type="button" class="btn btn-subtle btn-xs open-policy-for-target-btn" data-target="' +
+          esc(rep.target_host) +
+          '" data-port="">Map Policy</button>' +
+          '<button type="button" class="btn btn-primary btn-xs quick-audit-host-btn" data-target="' +
+          esc(rep.target_host) +
+          '" data-ports="' +
+          esc(auditedPorts || "80,443") +
+          '">Re-Audit</button>' +
+          "</div>" +
+          "</div>" +
+          '<div class="table-container"><table class="data-table">' +
+          "<thead><tr><th>Port</th><th>Internal Socket</th><th>Policy</th><th>External Probe (sapper)</th><th>Verdict</th><th class=\"col-right\">Action</th></tr></thead>" +
           "<tbody>" +
-          (rows || '<tr><td colspan="5" class="empty-cell">No port probes recorded.</td></tr>') +
-          "</tbody></table></div></div>"
+          (rows || '<tr><td colspan="6" class="empty-cell">No port probes match filter.</td></tr>') +
+          "</tbody></table></div></article>"
       );
     });
 
     root.innerHTML =
       cardsHTML.length > 0
         ? cardsHTML.join("")
-        : '<div class="card"><p class="empty-cell">' +
+        : '<div class="surface empty-state"><strong>' +
+          (state.authenticated ? "No Matching Host Topologies" : "Console Locked") +
+          "</strong>" +
           (state.authenticated
-            ? "No host inventories or perimeter audit reports received yet. Waiting for starfort / sapper mTLS check-in."
-            : "Console locked — authenticate with your Admin Bearer Token to view topology telemetry.") +
-          "</p></div>";
-
-    // Connected mTLS fleet table
-    const agentsTbody = $("agents-tbody");
-    if (state.agents.length === 0) {
-      agentsTbody.innerHTML =
-        '<tr><td colspan="6" class="empty-cell">' +
-        (state.authenticated ? "No mTLS agents have checked in yet." : "Authenticate to inspect connected mTLS agents.") +
-        "</td></tr>";
-    } else {
-      agentsTbody.innerHTML = state.agents
-        .map(function (a) {
-          const roleClass = a.role === "role:starfort" ? "pill-info" : "pill-warn";
-          const lastTs = new Date(a.last_seen_at || 0).getTime();
-          const ageSec = Number.isNaN(lastTs) ? 9999 : Math.floor((Date.now() - lastTs) / 1000);
-          const liveBadge =
-            ageSec <= 45
-              ? '<span class="pill pill-ok">Online · ' + esc(fmtRelativeAge(a.last_seen_at)) + "</span>"
-              : '<span class="pill pill-neutral">' + esc(fmtRelativeAge(a.last_seen_at)) + "</span>";
-          return (
-            "<tr>" +
-            '<td class="mono"><strong>' +
-            esc(a.agent_id) +
-            "</strong></td>" +
-            '<td><span class="pill ' +
-            roleClass +
-            '">' +
-            esc(a.role) +
-            "</span></td>" +
-            '<td class="mono">' +
-            esc(a.hostname || "-") +
-            "</td>" +
-            '<td class="mono">' +
-            esc(a.version || "-") +
-            "</td>" +
-            '<td class="mono">' +
-            esc(fmtTime(a.registered_at)) +
-            "</td>" +
-            "<td>" +
-            liveBadge +
-            ' <span class="mono muted">' +
-            esc(fmtTime(a.last_seen_at)) +
-            "</span></td></tr>"
-          );
-        })
-        .join("");
-    }
+            ? "Waiting for starfort socket inventories or sapper perimeter reports."
+            : "Authenticate with your Admin Bearer Token to inspect per-host port diffs.") +
+          "</div>";
   }
 
-  function headerBadge(hc, label) {
+  /* =========================================================================
+     VIEW 2: TLS & Header Posture
+     ========================================================================= */
+  function headerMatrixIcon(hc, headerName, optional) {
+    const checkSVG =
+      '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" /></svg>';
+    const crossSVG =
+      '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>';
+    const minusSVG =
+      '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 8h7" /></svg>';
+
     if (hc && hc.present) {
-      return '<span class="pill pill-ok" title="' + esc(hc.value || "") + '">OK</span>';
+      const tip = headerName + ": " + (hc.value || "present");
+      return '<span class="hdr-icon hdr-present" title="' + esc(tip) + '" aria-label="' + esc(tip) + '">' + checkSVG + "</span>";
     }
-    return '<span class="pill pill-danger">MISSING ' + esc(label) + "</span>";
+    if (optional) {
+      const tipOpt = headerName + ": not set (optional)";
+      return '<span class="hdr-icon hdr-optional" title="' + esc(tipOpt) + '" aria-label="' + esc(tipOpt) + '">' + minusSVG + "</span>";
+    }
+    const tipMiss = headerName + ": MISSING";
+    return '<span class="hdr-icon hdr-missing" title="' + esc(tipMiss) + '" aria-label="' + esc(tipMiss) + '">' + crossSVG + "</span>";
   }
 
   function renderPostureView() {
+    const q = (state.queries.posture || "").toLowerCase();
     const tlsRows = [];
     const hdrRows = [];
     let tlsTotal = 0;
@@ -663,24 +1156,13 @@
     let bannerLeaks = 0;
 
     state.reports.forEach(function (rep) {
-      const txtBadge = rep.ownership_verified
-        ? '<span class="pill pill-ok">_vauban-verify OK</span>'
-        : '<span class="pill pill-neutral">Allowed Lab IP</span>';
+      const guardBadge = rep.ownership_verified
+        ? '<span class="badge badge-ok" title="Verified _vauban-verify DNS TXT record">DNS TXT</span>'
+        : '<span class="badge badge-neutral" title="Matched explicit sapper CIDR/IP allowlist">Allowed IP</span>';
 
       (rep.tls_findings || []).forEach(function (tf) {
         tlsTotal++;
         const strongProto = tf.protocol_version === "TLS 1.3" || tf.protocol_version === "TLS 1.2";
-        const protoBadge =
-          '<span class="pill ' +
-          (tf.protocol_version === "TLS 1.3" ? "pill-ok" : strongProto ? "pill-info" : "pill-danger") +
-          '">' +
-          esc(tf.protocol_version) +
-          "</span>";
-
-        const chainBadge = tf.verified_chain
-          ? '<span class="pill pill-ok">Verified Chain</span>'
-          : '<span class="pill pill-danger">Unverified Chain</span>';
-
         const expDate = tf.expires_at ? new Date(tf.expires_at) : null;
         const days =
           typeof tf.days_until_expiry === "number" && tf.days_until_expiry !== 0
@@ -693,95 +1175,133 @@
           certIssues++;
         }
 
-        let expBadge = "";
-        if (tf.expired || days <= 0) {
-          expBadge = '<span class="pill pill-danger">EXPIRED (' + esc(days) + "d)</span>";
-        } else if (days <= 14) {
-          expBadge = '<span class="pill pill-danger">' + esc(days) + " days left (&le;14d!)</span>";
-        } else {
-          expBadge = '<span class="pill pill-ok">' + esc(days) + " days remaining</span>";
+        const endpointStr = rep.target_host + ":" + tf.port;
+        const sansStr = (tf.sans || []).join(", ");
+        if (q) {
+          const hay = [endpointStr, tf.protocol_version, tf.cipher_suite, tf.subject, sansStr, tf.issuer].join(" ").toLowerCase();
+          if (hay.indexOf(q) === -1) {
+            return;
+          }
         }
 
-        const sans = (tf.sans || []).length ? " · SANs: " + tf.sans.join(", ") : "";
+        const protoBadge =
+          '<span class="badge ' +
+          (tf.protocol_version === "TLS 1.3" ? "badge-ok" : strongProto ? "badge-info" : "badge-danger") +
+          '">' +
+          esc(tf.protocol_version) +
+          "</span>";
+
+        const chainBadge = tf.verified_chain
+          ? '<span class="badge badge-ok">Trusted</span>'
+          : '<span class="badge badge-danger">Untrusted</span>';
+
+        const barVal = Math.max(0, Math.min(90, days));
+        let barClass = "exp-ok";
+        let expText = days + "d remaining";
+        let expTextClass = "text-ok";
+        if (tf.expired || days <= 0) {
+          barClass = "exp-danger";
+          expText = "EXPIRED (" + days + "d)";
+          expTextClass = "text-danger";
+        } else if (days <= 14) {
+          barClass = "exp-danger";
+          expText = days + "d left (<=14d)";
+          expTextClass = "text-danger";
+        } else if (days <= 30) {
+          barClass = "exp-warn";
+          expText = days + "d remaining";
+          expTextClass = "text-warn";
+        }
 
         tlsRows.push(
           "<tr>" +
             '<td class="mono"><strong>' +
-            esc(rep.target_host) +
-            ":" +
-            esc(tf.port) +
+            esc(endpointStr) +
             "</strong></td>" +
             "<td>" +
-            txtBadge +
+            guardBadge +
             "</td>" +
             "<td>" +
             protoBadge +
-            ' <span class="mono muted">' +
-            esc(tf.cipher_suite || "") +
-            "</span></td>" +
+            (tf.cipher_suite ? '<div class="muted mono">' + esc(tf.cipher_suite) + "</div>" : "") +
+            "</td>" +
             '<td class="mono">' +
-            esc(tf.subject || "-") +
-            '<span class="muted">' +
-            esc(sans) +
-            "</span></td>" +
+            esc(tf.subject || "—") +
+            (sansStr ? '<div class="muted">SANs: ' + esc(sansStr) + "</div>" : "") +
+            "</td>" +
+            '<td class="mono">' +
+            esc(tf.issuer || "—") +
+            "</td>" +
             "<td>" +
             chainBadge +
             "</td>" +
-            '<td class="mono">' +
-            esc(tf.issuer) +
-            "</td>" +
             "<td>" +
-            expBadge +
+            '<div class="exp-cell">' +
+            '<span class="mono ' +
+            expTextClass +
+            '">' +
+            esc(expText) +
+            "</span>" +
+            '<progress class="exp-progress ' +
+            barClass +
+            '" max="90" value="' +
+            esc(barVal) +
+            '"></progress>' +
+            "</div>" +
             "</td></tr>"
         );
       });
 
       (rep.http_findings || []).forEach(function (hf) {
-        const missingAny =
+        const missingCore =
           !(hf.hsts && hf.hsts.present) ||
           !(hf.csp && hf.csp.present) ||
           !(hf.x_frame_options && hf.x_frame_options.present) ||
           !(hf.x_content_type_options && hf.x_content_type_options.present);
-        if (missingAny) {
+        if (missingCore) {
           hdrIssues++;
         }
         if (hf.server_banner_exposed) {
           bannerLeaks++;
         }
 
-        const bannerBadge = hf.server_banner_exposed
-          ? '<span class="pill pill-warn">Exposed: ' + esc(hf.server_banner) + "</span>"
-          : '<span class="pill pill-ok">Hidden</span>';
+        const endpointStr = rep.target_host + ":" + hf.port;
+        if (q) {
+          const hay = [endpointStr, hf.status_code, hf.server_banner].join(" ").toLowerCase();
+          if (hay.indexOf(q) === -1) {
+            return;
+          }
+        }
+
+        const bannerHTML = hf.server_banner_exposed
+          ? '<span class="badge badge-warn" title="Server version banner exposed">' + esc(hf.server_banner) + "</span>"
+          : '<span class="badge badge-ok">Redacted</span>';
 
         hdrRows.push(
           "<tr>" +
             '<td class="mono"><strong>' +
-            esc(rep.target_host) +
-            ":" +
-            esc(hf.port) +
+            esc(endpointStr) +
             "</strong></td>" +
-            '<td class="mono"><span class="pill pill-info">' +
+            '<td><span class="badge badge-info">' +
             esc(hf.status_code) +
             "</span></td>" +
-            "<td>" +
-            headerBadge(hf.hsts, "HSTS") +
+            '<td class="col-center">' +
+            headerMatrixIcon(hf.hsts, "Strict-Transport-Security", false) +
+            "</td>" +
+            '<td class="col-center">' +
+            headerMatrixIcon(hf.csp, "Content-Security-Policy", false) +
+            "</td>" +
+            '<td class="col-center">' +
+            headerMatrixIcon(hf.x_frame_options, "X-Frame-Options", false) +
+            "</td>" +
+            '<td class="col-center">' +
+            headerMatrixIcon(hf.x_content_type_options, "X-Content-Type-Options", false) +
+            "</td>" +
+            '<td class="col-center">' +
+            headerMatrixIcon(hf.referrer_policy, "Referrer-Policy", true) +
             "</td>" +
             "<td>" +
-            headerBadge(hf.csp, "CSP") +
-            "</td>" +
-            "<td>" +
-            headerBadge(hf.x_frame_options, "XFO") +
-            "</td>" +
-            "<td>" +
-            headerBadge(hf.x_content_type_options, "XCTO") +
-            "</td>" +
-            "<td>" +
-            (hf.referrer_policy && hf.referrer_policy.present
-              ? '<span class="pill pill-ok">OK</span>'
-              : '<span class="pill pill-neutral">Optional</span>') +
-            "</td>" +
-            "<td>" +
-            bannerBadge +
+            bannerHTML +
             "</td></tr>"
         );
       });
@@ -795,29 +1315,39 @@
     $("tls-tbody").innerHTML =
       tlsRows.length > 0
         ? tlsRows.join("")
-        : '<tr><td colspan="7" class="empty-cell">No TLS endpoint telemetry reported yet.</td></tr>';
+        : '<tr><td colspan="7" class="empty-cell">No TLS endpoint telemetry recorded' + (q ? " matching filter." : " yet.") + "</td></tr>";
 
     $("headers-tbody").innerHTML =
       hdrRows.length > 0
         ? hdrRows.join("")
-        : '<tr><td colspan="8" class="empty-cell">No HTTP security header telemetry reported yet.</td></tr>';
+        : '<tr><td colspan="8" class="empty-cell">No HTTP security header telemetry recorded' + (q ? " matching filter." : " yet.") + "</td></tr>";
 
-    // Render sapper Perimeter Audit Job Queue
+    // Perimeter Audit Job Queue Table
+    const filteredJobs = state.jobs.filter(function (rec) {
+      if (!q) {
+        return true;
+      }
+      const jb = rec.job || {};
+      const hay = [jb.job_id, jb.target_host, rec.status, rec.leased_by, rec.triggered_by_task_id].join(" ").toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+
     const jobsTbody = $("jobs-tbody");
-    if (state.jobs.length === 0) {
-      jobsTbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No perimeter audit jobs queued yet.</td></tr>';
+    if (filteredJobs.length === 0) {
+      jobsTbody.innerHTML =
+        '<tr><td colspan="7" class="empty-cell">No perimeter audit jobs' + (q ? " match filter." : " queued yet.") + "</td></tr>";
     } else {
-      jobsTbody.innerHTML = state.jobs
+      jobsTbody.innerHTML = filteredJobs
         .map(function (rec) {
           const jb = rec.job || {};
           const stClass =
-            rec.status === "completed" ? "pill-ok" : rec.status === "leased" ? "pill-info" : "pill-warn";
-          const checks = [jb.check_tls ? "TLS" : null, jb.check_http_headers ? "HTTP" : null, "TCP"]
+            rec.status === "completed" ? "badge-ok" : rec.status === "leased" ? "badge-info" : "badge-warn";
+          const checks = ["TCP", jb.check_tls ? "TLS" : null, jb.check_http_headers ? "HTTP" : null]
             .filter(Boolean)
-            .join(" + ");
+            .join(" · ");
           const triggerBadge = rec.triggered_by_task_id
-            ? '<span class="pill pill-accent">Auto Re-Check (' + esc(rec.triggered_by_task_id) + ")</span>"
-            : '<span class="pill pill-neutral">Operator / API</span>';
+            ? '<span class="badge badge-accent">Auto Verify (' + esc(rec.triggered_by_task_id) + ")</span>"
+            : '<span class="badge badge-neutral">Operator</span>';
           return (
             "<tr>" +
             '<td class="mono"><strong>' +
@@ -829,10 +1359,10 @@
             '<td class="mono">' +
             esc((jb.ports || []).join(", ")) +
             "</td>" +
-            '<td><span class="pill pill-neutral">' +
+            '<td><span class="badge badge-neutral">' +
             esc(checks) +
             "</span></td>" +
-            '<td><span class="pill ' +
+            '<td><span class="badge ' +
             stClass +
             '">' +
             esc(rec.status) +
@@ -849,64 +1379,95 @@
     }
   }
 
-  function buildSignCommand(f) {
-    if (!f || !SAFE_IDENT_RE.test(String(f.agent_id || ""))) {
-      return "";
-    }
-    const portNum = Number(f.port);
-    if (f.category === "UNEXPECTED_EXPOSURE") {
-      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-        return "";
-      }
+  /* =========================================================================
+     VIEW 3: Remediation Queue, Interactive Command Builder & Audit Trail
+     ========================================================================= */
+  function formatActionParamsSummary(action, params) {
+    const p = params || {};
+    if (action === "ACTION_APPLY_FIREWALL_RULE" && p.apply_firewall_rule) {
+      const fw = p.apply_firewall_rule;
       return (
-        "vauban-ctl sign -key admin_ed25519.key -agent " +
-        f.agent_id +
-        " -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port " +
-        portNum +
-        " -submit"
+        String(fw.decision || "deny") +
+        " " +
+        String(fw.direction || "inbound") +
+        " " +
+        String(fw.protocol || "tcp") +
+        " " +
+        String(fw.source_cidr || "") +
+        " -> :" +
+        String(fw.port || "")
       );
     }
-    return "vauban-ctl sign -key admin_ed25519.key -agent " + f.agent_id + " -action ACTION_RELOAD_SERVICE -unit nginx.service -submit";
+    if (action === "ACTION_RELOAD_SERVICE" && p.reload_service) {
+      return "unit " + String(p.reload_service.unit_name || "");
+    }
+    if (action === "ACTION_UPDATE_PACKAGE" && p.update_package) {
+      return String(p.update_package.package_name || "") + " -> " + String(p.update_package.target_version || "");
+    }
+    return JSON.stringify(p);
   }
 
   function renderRemediationView() {
-    const filteredFindings = state.findings.filter(function (f) {
-      if (state.findingFilter === "all") {
-        return true;
-      }
-      return f.status === state.findingFilter;
-    });
+    const q = (state.queries.remediation || "").toLowerCase();
+
+    const filteredFindings = state.findings
+      .filter(function (f) {
+        if (state.findingFilter !== "all" && f.status !== state.findingFilter) {
+          return false;
+        }
+        if (!q) {
+          return true;
+        }
+        const hay = [f.severity, f.category, f.rule, f.target_host, f.port, f.agent_id, f.hostname, f.description]
+          .join(" ")
+          .toLowerCase();
+        return hay.indexOf(q) !== -1;
+      })
+      .sort(function (a, b) {
+        if (a.status !== b.status) {
+          return a.status === "open" ? -1 : 1;
+        }
+        const ra = SEVERITY_RANK[a.severity] !== undefined ? SEVERITY_RANK[a.severity] : 9;
+        const rb = SEVERITY_RANK[b.severity] !== undefined ? SEVERITY_RANK[b.severity] : 9;
+        return ra - rb;
+      });
 
     const findingsTbody = $("findings-tbody");
     if (filteredFindings.length === 0) {
       findingsTbody.innerHTML =
         '<tr><td colspan="6" class="empty-cell">No ' +
         esc(state.findingFilter === "all" ? "" : state.findingFilter + " ") +
-        "correlated findings recorded.</td></tr>";
+        "correlated findings" +
+        (q ? " match search." : " recorded.") +
+        "</td></tr>";
     } else {
       findingsTbody.innerHTML = filteredFindings
         .map(function (f) {
-          const sevClass =
-            f.severity === "CRITICAL" || f.severity === "HIGH"
-              ? "pill-danger"
-              : f.severity === "MEDIUM"
-              ? "pill-warn"
-              : "pill-neutral";
-          const stClass = f.status === "open" ? "pill-danger" : "pill-ok";
-          const cmd = buildSignCommand(f);
-          let actionCell = '<span class="pill pill-ok">Verified Resolved</span>';
-          let cmdPreview = "";
+          const stClass = f.status === "open" ? "badge-danger" : "badge-ok";
+          const cmd = buildSignCommandForFinding(f);
+          let actionHTML = '<span class="badge badge-ok">Verified Resolved</span>';
 
           if (f.status === "open") {
             if (cmd) {
-              cmdPreview = '<div class="cmd-snippet">' + esc(cmd) + "</div>";
-              actionCell =
-                '<button type="button" class="btn btn-secondary btn-mini copy-cmd-btn" data-cmd="' +
+              actionHTML =
+                '<button type="button" class="btn btn-subtle btn-xs copy-cmd-btn" data-cmd="' +
                 esc(cmd) +
-                '">Copy CLI Cmd</button>';
+                '">Copy Cmd</button> ' +
+                '<button type="button" class="btn btn-primary btn-xs load-builder-btn" ' +
+                'data-agent="' +
+                esc(f.agent_id) +
+                '" data-category="' +
+                esc(f.category) +
+                '" data-port="' +
+                esc(f.port) +
+                '">Builder</button>';
             } else {
-              actionCell =
-                '<span class="pill pill-neutral" title="Configure HostExposurePolicy mapping this target to a starfort agent_id">Map Host Policy First</span>';
+              actionHTML =
+                '<button type="button" class="btn btn-subtle btn-xs open-policy-for-target-btn" data-target="' +
+                esc(f.target_host) +
+                '" data-port="' +
+                esc(f.port) +
+                '">Map Policy</button>';
             }
           }
 
@@ -914,12 +1475,10 @@
             '<tr class="' +
             (f.status === "open" && f.category === "UNEXPECTED_EXPOSURE" ? "row-exposure" : "") +
             '">' +
-            '<td><span class="pill ' +
-            sevClass +
-            '">' +
-            esc(f.severity) +
-            "</span></td>" +
-            '<td><span class="pill ' +
+            "<td>" +
+            severityBadge(f.severity) +
+            "</td>" +
+            '<td><span class="badge ' +
             stClass +
             '">' +
             esc(f.status) +
@@ -934,21 +1493,20 @@
             ":" +
             esc(f.port) +
             '</strong><div class="muted">' +
-            esc(f.agent_id ? f.agent_id + (f.hostname ? " · " + f.hostname : "") : "unmapped") +
+            esc(f.agent_id ? f.agent_id + (f.hostname ? " · " + f.hostname : "") : "unmapped host") +
             "</div></td>" +
-            "<td><div>" +
-            esc(f.description) +
-            "</div>" +
-            cmdPreview +
-            "</td>" +
             "<td>" +
-            actionCell +
+            esc(f.description) +
+            "</td>" +
+            '<td class="col-right">' +
+            actionHTML +
             "</td></tr>"
           );
         })
         .join("");
     }
 
+    // Signed Remediation Tasks & Auto Verification Audit Trail
     const jobsByTask = {};
     state.jobs.forEach(function (j) {
       if (j.triggered_by_task_id) {
@@ -956,31 +1514,46 @@
       }
     });
 
+    const filteredTasks = state.tasks.filter(function (rec) {
+      if (!q) {
+        return true;
+      }
+      const tk = rec.task || {};
+      const hay = [tk.task_id, tk.target_agent_id, tk.action, JSON.stringify(tk.parameters || {}), rec.status, rec.result_detail]
+        .join(" ")
+        .toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+
     const tasksTbody = $("tasks-tbody");
-    if (state.tasks.length === 0) {
-      tasksTbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No signed remediation tasks submitted yet.</td></tr>';
+    if (filteredTasks.length === 0) {
+      tasksTbody.innerHTML =
+        '<tr><td colspan="7" class="empty-cell">No signed remediation tasks' +
+        (q ? " match search." : " submitted yet.") +
+        "</td></tr>";
     } else {
-      tasksTbody.innerHTML = state.tasks
+      tasksTbody.innerHTML = filteredTasks
         .map(function (rec) {
           const tk = rec.task || {};
-          const sigShort = tk.signature ? tk.signature.slice(0, 16) + "…" : "-";
-          const paramsStr = JSON.stringify(tk.parameters || {});
+          const sigShort = tk.signature ? tk.signature.slice(0, 14) + "…" : "—";
+          const rawParams = JSON.stringify(tk.parameters || {});
+          const cleanParams = formatActionParamsSummary(tk.action, tk.parameters);
 
-          let stClass = "pill-info";
+          let stClass = "badge-info";
           if (rec.status === "succeeded") {
-            stClass = "pill-ok";
+            stClass = "badge-ok";
           } else if (rec.status === "failed") {
-            stClass = "pill-danger";
+            stClass = "badge-danger";
           } else if (rec.status === "queued") {
-            stClass = "pill-warn";
+            stClass = "badge-warn";
           }
 
           const linkedJob = jobsByTask[tk.task_id];
           let recheckHTML = '<span class="muted">—</span>';
-          if (linkedJob) {
-            const jClass = linkedJob.status === "completed" ? "pill-ok" : "pill-info";
+          if (linkedJob && linkedJob.job) {
+            const jClass = linkedJob.status === "completed" ? "badge-ok" : "badge-info";
             recheckHTML =
-              '<span class="pill ' +
+              '<span class="badge ' +
               jClass +
               '">' +
               esc(linkedJob.job.job_id) +
@@ -997,20 +1570,22 @@
             '<td class="mono">' +
             esc(tk.target_agent_id) +
             "</td>" +
-            '<td><span class="pill pill-info">' +
+            '<td><span class="badge badge-accent">' +
             esc(tk.action) +
             "</span></td>" +
-            '<td class="mono">' +
-            esc(paramsStr) +
+            '<td class="mono" title="' +
+            esc(rawParams) +
+            '">' +
+            esc(cleanParams) +
             "</td>" +
             '<td class="mono" title="Nonce: ' +
             esc(tk.nonce || "") +
-            " · Sig: " +
+            " · Signature: " +
             esc(tk.signature || "") +
             '">' +
             esc(sigShort) +
             "</td>" +
-            '<td><span class="pill ' +
+            '<td><span class="badge ' +
             stClass +
             '">' +
             esc(rec.status) +
@@ -1026,17 +1601,165 @@
     }
   }
 
+  /* =========================================================================
+     Interactive Offline vauban-ctl sign Command Builder (Invariant 3 Safe)
+     ========================================================================= */
+  function renderCommandBuilder() {
+    const action = $("bld-action").value;
+    $("bld-params-fw").classList.toggle("hidden", action !== "ACTION_APPLY_FIREWALL_RULE");
+    $("bld-params-svc").classList.toggle("hidden", action !== "ACTION_RELOAD_SERVICE");
+    $("bld-params-pkg").classList.toggle("hidden", action !== "ACTION_UPDATE_PACKAGE");
+
+    const agent = ($("bld-agent").value || "").trim();
+    const keyPath = ($("bld-key-path").value || "").trim();
+    const ttl = $("bld-ttl").value || "15m";
+    const delivery = $("bld-delivery").value || "submit";
+
+    const errors = [];
+
+    if (!SAFE_IDENT_RE.test(agent) || hasShellMeta(agent)) {
+      errors.push("Agent ID must match [a-zA-Z0-9][a-zA-Z0-9._-]{1,127} with zero shell metacharacters.");
+    }
+    if (!SAFE_KEYPATH_RE.test(keyPath) || hasShellMeta(keyPath) || keyPath.indexOf("BEGIN") !== -1) {
+      errors.push("Key file must be a clean filename/path on your workstation (never paste key material).");
+    }
+
+    const args = ["vauban-ctl", "sign", "-key", keyPath, "-agent", agent, "-action", action];
+
+    if (action === "ACTION_APPLY_FIREWALL_RULE") {
+      const dir = $("bld-fw-dir").value;
+      const dec = $("bld-fw-dec").value;
+      const proto = $("bld-fw-proto").value;
+      const cidr = ($("bld-fw-cidr").value || "").trim();
+      const portRaw = ($("bld-fw-port").value || "").trim();
+      const portNum = /^\d+$/.test(portRaw) ? parseInt(portRaw, 10) : 0;
+
+      if (dir !== "inbound" && dir !== "outbound") {
+        errors.push("Invalid firewall direction.");
+      }
+      if (dec !== "deny" && dec !== "allow") {
+        errors.push("Invalid firewall decision.");
+      }
+      if (proto !== "tcp" && proto !== "udp") {
+        errors.push("Invalid transport protocol.");
+      }
+      if (!isValidCIDR(cidr)) {
+        errors.push("Source CIDR must be a canonical IPv4 or IPv6 network prefix (e.g. 0.0.0.0/0).");
+      }
+      if (portNum < 1 || portNum > 65535) {
+        errors.push("Port must be an integer between 1 and 65535.");
+      }
+      args.push("-direction", dir, "-decision", dec, "-proto", proto, "-cidr", cidr, "-port", String(portNum));
+    } else if (action === "ACTION_RELOAD_SERVICE") {
+      const unit = ($("bld-svc-unit").value || "").trim();
+      if (!SYSTEMD_UNIT_RE.test(unit) || hasShellMeta(unit)) {
+        errors.push("Unit name must end in .service/.socket/.timer/.target/.mount/.path without shell characters.");
+      }
+      args.push("-unit", unit);
+    } else if (action === "ACTION_UPDATE_PACKAGE") {
+      const pkg = ($("bld-pkg-name").value || "").trim();
+      const ver = ($("bld-pkg-ver").value || "").trim();
+      if (!PKG_NAME_RE.test(pkg) || hasShellMeta(pkg)) {
+        errors.push("Package name must start and end with alphanumeric characters.");
+      }
+      if (!PKG_VERSION_RE.test(ver) || hasShellMeta(ver)) {
+        errors.push("Target version must start with a digit 0-9 and end with an alphanumeric character.");
+      }
+      args.push("-package", pkg, "-version", ver);
+    }
+
+    if (ttl && ttl !== "15m" && /^[0-9]+[mh]$/.test(ttl)) {
+      args.push("-ttl", ttl);
+    }
+
+    if (delivery === "file") {
+      args.push("-out", "signed-task.json");
+    } else {
+      args.push("-submit");
+    }
+
+    const validBadge = $("bld-valid-badge");
+    const previewEl = $("bld-cmd-preview");
+    const msgEl = $("bld-validation-msg");
+    const copyBtn = $("bld-copy-btn");
+
+    if (errors.length > 0) {
+      state.builderCommand = "";
+      validBadge.className = "badge badge-danger";
+      validBadge.textContent = "Invalid Input";
+      previewEl.textContent = "# Fix validation error to generate shell-safe command:\n# " + errors[0];
+      msgEl.textContent = errors[0];
+      copyBtn.disabled = true;
+    } else {
+      state.builderCommand = args.join(" ");
+      validBadge.className = "badge badge-ok";
+      validBadge.textContent = "Shell-Safe";
+      previewEl.textContent = state.builderCommand;
+      msgEl.textContent =
+        delivery === "file"
+          ? "Run offline on your signing workstation, then upload signed-task.json via 'Upload Signed JSON...'."
+          : "Run on your signing workstation where your 0600 Ed25519 private key resides.";
+      copyBtn.disabled = false;
+    }
+  }
+
+  function loadFindingIntoBuilder(agentId, category, port) {
+    switchTab("remediation");
+    if (agentId && SAFE_IDENT_RE.test(agentId)) {
+      $("bld-agent").value = agentId;
+    }
+    if (category === "UNEXPECTED_EXPOSURE") {
+      $("bld-action").value = "ACTION_APPLY_FIREWALL_RULE";
+      $("bld-fw-dir").value = "inbound";
+      $("bld-fw-dec").value = "deny";
+      $("bld-fw-proto").value = "tcp";
+      $("bld-fw-cidr").value = "0.0.0.0/0";
+      if (port && Number(port) >= 1 && Number(port) <= 65535) {
+        $("bld-fw-port").value = String(port);
+      }
+    } else {
+      $("bld-action").value = "ACTION_RELOAD_SERVICE";
+      $("bld-svc-unit").value = "nginx.service";
+    }
+    renderCommandBuilder();
+    const card = $("sign-builder-card");
+    if (card && card.scrollIntoView) {
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    showToast("Loaded remediation parameters into offline command builder.", "info");
+  }
+
+  /* =========================================================================
+     VIEW 4: Host Deep Inventory (Segmented Tabs + Live Search)
+     ========================================================================= */
+  function switchInventorySubTab(subTab) {
+    state.inventorySubTab = subTab;
+    document.querySelectorAll("[data-inv-tab]").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-inv-tab") === subTab);
+    });
+    $("inv-panel-sockets").classList.toggle("hidden", subTab !== "sockets");
+    $("inv-panel-services").classList.toggle("hidden", subTab !== "services");
+    $("inv-panel-packages").classList.toggle("hidden", subTab !== "packages");
+  }
+
   function renderInventoryView() {
     const sel = $("inventory-host-select");
     const summaryEl = $("inventory-host-summary");
     const sockTbody = $("inv-sockets-tbody");
+    const svcTbody = $("inv-services-tbody");
     const pkgTbody = $("inv-packages-tbody");
 
     if (state.inventories.length === 0) {
-      sel.innerHTML = '<option value="">No starfort inventory yet</option>';
-      summaryEl.innerHTML = "";
+      sel.innerHTML = '<option value="">No starfort hosts reporting</option>';
+      summaryEl.innerHTML =
+        '<div class="surface stat-cell"><span class="stat-label">Status</span><strong class="stat-val">Awaiting Snapshot</strong></div>';
+      $("inv-count-sockets").textContent = "0";
+      $("inv-count-services").textContent = "0";
+      $("inv-count-packages").textContent = "0";
+      $("inv-packages-showing").textContent = "Showing 0 packages";
       sockTbody.innerHTML = '<tr><td colspan="5" class="empty-cell">No host inventory snapshots received yet.</td></tr>';
-      pkgTbody.innerHTML = '<tr><td colspan="4" class="empty-cell">No package or service telemetry available.</td></tr>';
+      svcTbody.innerHTML = '<tr><td colspan="4" class="empty-cell">No systemd units or containers reported yet.</td></tr>';
+      pkgTbody.innerHTML = '<tr><td colspan="4" class="empty-cell">No installed OS package snapshots available.</td></tr>';
       return;
     }
 
@@ -1050,7 +1773,7 @@
     sel.innerHTML = state.inventories
       .map(function (i) {
         const selected = i.agent_id === state.selectedInventoryAgent ? " selected" : "";
-        return '<option value="' + esc(i.agent_id) + '"' + selected + ">" + esc(i.agent_id + " (" + i.hostname + ")") + "</option>";
+        return '<option value="' + esc(i.agent_id) + '"' + selected + ">" + esc(i.agent_id + " · " + i.hostname) + "</option>";
       })
       .join("");
 
@@ -1066,43 +1789,52 @@
     const packages = inv.packages || [];
 
     summaryEl.innerHTML =
-      '<div class="mini-stat"><span class="mini-stat-label">Hostname &amp; Agent</span><strong>' +
+      '<div class="surface stat-cell">' +
+      '<span class="stat-label">Hostname &amp; Agent CN</span>' +
+      '<strong class="stat-val">' +
       esc(inv.hostname) +
-      '</strong><span class="muted">' +
+      "</strong>" +
+      '<span class="stat-sub mono">' +
       esc(inv.agent_id) +
       "</span></div>" +
-      '<div class="mini-stat"><span class="mini-stat-label">OS Distribution</span><strong>' +
-      esc((os.distribution || os.family || "linux") + " " + (os.version || "")) +
-      '</strong><span class="muted">Arch: ' +
-      esc(os.architecture || "-") +
+      '<div class="surface stat-cell">' +
+      '<span class="stat-label">OS Distribution</span>' +
+      '<strong class="stat-val">' +
+      esc(((os.distribution || os.family || "linux") + " " + (os.version || "")).trim()) +
+      "</strong>" +
+      '<span class="stat-sub">Arch: ' +
+      esc(os.architecture || "—") +
       "</span></div>" +
-      '<div class="mini-stat"><span class="mini-stat-label">Kernel Release</span><strong>' +
-      esc(os.kernel_version || "-") +
-      '</strong><span class="muted">Collected ' +
+      '<div class="surface stat-cell">' +
+      '<span class="stat-label">Kernel Release</span>' +
+      '<strong class="stat-val">' +
+      esc(os.kernel_version || "—") +
+      "</strong>" +
+      '<span class="stat-sub">Collected ' +
       esc(fmtRelativeAge(inv.collected_at)) +
       "</span></div>" +
-      '<div class="mini-stat"><span class="mini-stat-label">Software &amp; Units</span><strong>' +
+      '<div class="surface stat-cell">' +
+      '<span class="stat-label">Snapshot Footprint</span>' +
+      '<strong class="stat-val tabular">' +
+      esc(sockets.length) +
+      " sockets</strong>" +
+      '<span class="stat-sub">' +
+      esc(units.length + containers.length) +
+      " services · " +
       esc(packages.length) +
-      ' pkgs</strong><span class="muted">' +
-      esc(units.length) +
-      " systemd · " +
-      esc(containers.length) +
-      " containers</span></div>";
+      " packages</span></div>";
 
-    const q = state.inventoryQuery.toLowerCase();
+    const q = (state.queries.inventory || "").toLowerCase();
 
+    // 1. Listening Sockets
     const filteredSockets = sockets.filter(function (s) {
       if (!q) {
         return true;
       }
-      return (
-        String(s.port).indexOf(q) !== -1 ||
-        String(s.local_address || "").toLowerCase().indexOf(q) !== -1 ||
-        String(s.process_name || "").toLowerCase().indexOf(q) !== -1 ||
-        String(s.protocol || "").toLowerCase().indexOf(q) !== -1
-      );
+      return [s.protocol, s.local_address, s.port, s.process_name, s.pid].join(" ").toLowerCase().indexOf(q) !== -1;
     });
 
+    $("inv-count-sockets").textContent = String(filteredSockets.length);
     sockTbody.innerHTML =
       filteredSockets.length === 0
         ? '<tr><td colspan="5" class="empty-cell">No listening sockets match filter.</td></tr>'
@@ -1111,13 +1843,13 @@
               const loop = isLoopbackAddr(s.local_address);
               const wild = s.local_address === "0.0.0.0" || s.local_address === "::";
               const scopeBadge = loop
-                ? '<span class="pill pill-neutral">Loopback</span>'
+                ? '<span class="badge badge-neutral">Loopback</span>'
                 : wild
-                ? '<span class="pill pill-warn">Wildcard (All IFs)</span>'
-                : '<span class="pill pill-info">Interface Bound</span>';
+                ? '<span class="badge badge-warn">Wildcard (All IFs)</span>'
+                : '<span class="badge badge-info">Interface Bound</span>';
               return (
                 "<tr>" +
-                '<td><span class="pill pill-info">' +
+                '<td><span class="badge badge-info">' +
                 esc(s.protocol) +
                 "</span></td>" +
                 '<td class="mono">' +
@@ -1136,93 +1868,331 @@
             })
             .join("");
 
-    const combinedItems = [];
+    // 2. Services & Containers
+    const serviceRows = [];
     units.forEach(function (u) {
-      combinedItems.push({
+      serviceRows.push({
         name: u.name,
-        version: u.active_state,
-        arch: u.sub_state || u.load_state || "-",
-        source: "systemd",
+        state: u.active_state || "—",
+        sub: u.sub_state || u.load_state || "—",
+        runtime: "systemd",
       });
     });
     containers.forEach(function (c) {
-      combinedItems.push({
-        name: c.name + " (" + c.image + ")",
-        version: c.state,
-        arch: c.id.slice(0, 12),
-        source: c.runtime || "container",
-      });
-    });
-    packages.forEach(function (p) {
-      combinedItems.push({
-        name: p.name,
-        version: p.version,
-        arch: p.architecture || "-",
-        source: p.manager || "pkg",
+      serviceRows.push({
+        name: c.name + (c.image ? " (" + c.image + ")" : ""),
+        state: c.state || "—",
+        sub: (c.id || "").slice(0, 12) || "—",
+        runtime: c.runtime || "container",
       });
     });
 
-    const filteredItems = combinedItems
-      .filter(function (it) {
-        if (!q) {
-          return true;
-        }
-        return (
-          String(it.name || "").toLowerCase().indexOf(q) !== -1 ||
-          String(it.version || "").toLowerCase().indexOf(q) !== -1 ||
-          String(it.source || "").toLowerCase().indexOf(q) !== -1
-        );
-      })
-      .slice(0, 250);
+    const filteredServices = serviceRows.filter(function (it) {
+      if (!q) {
+        return true;
+      }
+      return [it.name, it.state, it.sub, it.runtime].join(" ").toLowerCase().indexOf(q) !== -1;
+    });
 
-    pkgTbody.innerHTML =
-      filteredItems.length === 0
-        ? '<tr><td colspan="4" class="empty-cell">No packages, services, or containers recorded (or matching filter).</td></tr>'
-        : filteredItems
+    $("inv-count-services").textContent = String(filteredServices.length);
+    svcTbody.innerHTML =
+      filteredServices.length === 0
+        ? '<tr><td colspan="4" class="empty-cell">No systemd units or containers reported (or matching filter).</td></tr>'
+        : filteredServices
             .map(function (it) {
+              const activeOk = it.state === "active" || it.state === "running";
               return (
                 "<tr>" +
                 '<td class="mono"><strong>' +
                 esc(it.name) +
                 "</strong></td>" +
+                '<td><span class="badge ' +
+                (activeOk ? "badge-ok" : "badge-neutral") +
+                '">' +
+                esc(it.state) +
+                "</span></td>" +
                 '<td class="mono">' +
-                esc(it.version) +
+                esc(it.sub) +
+                "</td>" +
+                '<td><span class="badge badge-neutral">' +
+                esc(it.runtime) +
+                "</span></td></tr>"
+              );
+            })
+            .join("");
+
+    // 3. Installed OS Packages (capped to 300 rendered rows for crisp DOM responsiveness)
+    const filteredPkgs = packages.filter(function (p) {
+      if (!q) {
+        return true;
+      }
+      return [p.name, p.version, p.architecture, p.manager].join(" ").toLowerCase().indexOf(q) !== -1;
+    });
+
+    $("inv-count-packages").textContent = String(filteredPkgs.length);
+    const cappedPkgs = filteredPkgs.slice(0, 300);
+    $("inv-packages-showing").textContent =
+      filteredPkgs.length > cappedPkgs.length
+        ? "Showing first " + cappedPkgs.length + " of " + filteredPkgs.length + " matching packages (refine search to narrow)"
+        : "Showing " + filteredPkgs.length + " package" + (filteredPkgs.length === 1 ? "" : "s");
+
+    pkgTbody.innerHTML =
+      cappedPkgs.length === 0
+        ? '<tr><td colspan="4" class="empty-cell">No installed packages match filter.</td></tr>'
+        : cappedPkgs
+            .map(function (p) {
+              return (
+                "<tr>" +
+                '<td class="mono"><strong>' +
+                esc(p.name) +
+                "</strong></td>" +
+                '<td class="mono">' +
+                esc(p.version) +
                 "</td>" +
                 '<td class="mono">' +
-                esc(it.arch) +
+                esc(p.architecture || "—") +
                 "</td>" +
-                '<td><span class="pill pill-neutral">' +
-                esc(it.source) +
+                '<td><span class="badge badge-neutral">' +
+                esc(p.manager || "pkg") +
                 "</span></td></tr>"
               );
             })
             .join("");
   }
 
+  /* =========================================================================
+     VIEW 5: PKI & Revocations
+     ========================================================================= */
   function renderPKIView() {
-    const tbody = $("revocations-tbody");
-    if (state.revocations.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="3" class="empty-cell">Zero revoked X.509 certificate serials on record.</td></tr>';
-      return;
+    const q = (state.queries.pki || "").toLowerCase();
+    $("pki-stat-agents").textContent = String(state.agents.length);
+    $("pki-stat-revoked").textContent = String(state.revocations.length);
+
+    const filteredAgents = state.agents.filter(function (a) {
+      if (!q) {
+        return true;
+      }
+      return [a.agent_id, a.role, a.hostname, a.version].join(" ").toLowerCase().indexOf(q) !== -1;
+    });
+
+    const agentsTbody = $("pki-agents-tbody");
+    if (filteredAgents.length === 0) {
+      agentsTbody.innerHTML =
+        '<tr><td colspan="6" class="empty-cell">' +
+        (q ? "No mTLS agent identities match search." : "No mTLS agent certificates have connected yet.") +
+        "</td></tr>";
+    } else {
+      agentsTbody.innerHTML = filteredAgents
+        .map(function (a) {
+          const roleBadge =
+            a.role === "role:starfort"
+              ? '<span class="badge badge-info">OU=role:starfort</span>'
+              : '<span class="badge badge-warn">OU=role:sapper</span>';
+          const lastTs = new Date(a.last_seen_at || 0).getTime();
+          const ageSec = Number.isNaN(lastTs) ? 9999 : Math.floor((Date.now() - lastTs) / 1000);
+          const dotClass = ageSec <= 45 ? "dot-ok" : "dot-neutral";
+          return (
+            "<tr>" +
+            '<td class="mono"><strong>' +
+            esc(a.agent_id) +
+            "</strong></td>" +
+            "<td>" +
+            roleBadge +
+            "</td>" +
+            '<td class="mono">' +
+            esc(a.hostname || "—") +
+            "</td>" +
+            '<td class="mono">' +
+            esc(a.version || "—") +
+            "</td>" +
+            '<td class="mono">' +
+            esc(fmtTime(a.registered_at)) +
+            "</td>" +
+            "<td>" +
+            '<span class="status-indicator">' +
+            '<span class="status-dot ' +
+            dotClass +
+            '"></span>' +
+            '<span class="mono">' +
+            esc(fmtRelativeAge(a.last_seen_at)) +
+            ' <span class="muted">(' +
+            esc(fmtTime(a.last_seen_at)) +
+            ")</span></span>" +
+            "</span></td></tr>"
+          );
+        })
+        .join("");
     }
-    tbody.innerHTML = state.revocations
-      .map(function (r) {
-        return (
-          "<tr>" +
-          '<td class="mono"><strong>' +
-          esc(r.serial_hex) +
-          "</strong></td>" +
-          "<td>" +
-          esc(r.reason || "—") +
-          "</td>" +
-          '<td class="mono">' +
-          esc(fmtTime(r.revoked_at)) +
-          "</td></tr>"
-        );
-      })
-      .join("");
+
+    const filteredRevs = state.revocations.filter(function (r) {
+      if (!q) {
+        return true;
+      }
+      return [r.serial_hex, r.reason, r.revoked_at].join(" ").toLowerCase().indexOf(q) !== -1;
+    });
+
+    const revTbody = $("revocations-tbody");
+    if (filteredRevs.length === 0) {
+      revTbody.innerHTML =
+        '<tr><td colspan="3" class="empty-cell">' +
+        (q ? "No revoked serials match search." : "Zero revoked X.509 certificate serials on record.") +
+        "</td></tr>";
+    } else {
+      revTbody.innerHTML = filteredRevs
+        .map(function (r) {
+          return (
+            "<tr>" +
+            '<td class="mono text-danger"><strong>' +
+            esc(r.serial_hex) +
+            "</strong></td>" +
+            "<td>" +
+            esc(r.reason || "—") +
+            "</td>" +
+            '<td class="mono">' +
+            esc(fmtTime(r.revoked_at)) +
+            "</td></tr>"
+          );
+        })
+        .join("");
+    }
   }
 
+  /* =========================================================================
+     Navigation, Mobile Sidebar & Slide-Over Sheets
+     ========================================================================= */
+  function openMobileSidebar() {
+    $("app-sidebar").classList.add("is-open");
+    $("sidebar-backdrop").classList.remove("hidden");
+  }
+
+  function closeMobileSidebar() {
+    $("app-sidebar").classList.remove("is-open");
+    $("sidebar-backdrop").classList.add("hidden");
+  }
+
+  function switchTab(target) {
+    if (!VIEW_TITLES[target]) {
+      return;
+    }
+    state.activeTab = target;
+    document.querySelectorAll(".nav-item[data-tab]").forEach(function (btn) {
+      const active = btn.getAttribute("data-tab") === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    Object.keys(VIEW_TITLES).forEach(function (v) {
+      const el = $("view-" + v);
+      if (el) {
+        el.classList.toggle("hidden", v !== target);
+      }
+    });
+    $("mobile-view-label").textContent = VIEW_TITLES[target];
+    closeMobileSidebar();
+  }
+
+  function openSheet(kind) {
+    const map = {
+      job: "sheet-job",
+      policy: "sheet-policy",
+      task: "sheet-task",
+    };
+    const sheetId = map[kind];
+    if (!sheetId) {
+      return;
+    }
+    closeMobileSidebar();
+    Object.keys(map).forEach(function (k) {
+      $(map[k]).classList.toggle("hidden", k !== kind);
+    });
+    $("sheet-backdrop").classList.remove("hidden");
+    state.activeSheet = kind;
+
+    window.setTimeout(function () {
+      if (kind === "job") {
+        $("job-target").focus();
+      } else if (kind === "policy") {
+        $("pol-agent").focus();
+      } else if (kind === "task") {
+        $("signed-task-json").focus();
+      }
+    }, 30);
+  }
+
+  function closeAllSheets() {
+    ["sheet-job", "sheet-policy", "sheet-task"].forEach(function (id) {
+      $(id).classList.add("hidden");
+    });
+    $("sheet-backdrop").classList.add("hidden");
+    state.activeSheet = "";
+  }
+
+  /* =========================================================================
+     Signed Task Client-Side JSON Structure Preview
+     ========================================================================= */
+  function checkBase64Ed25519Sig(b64) {
+    if (!b64 || typeof b64 !== "string") {
+      return false;
+    }
+    try {
+      const bin = window.atob(b64.trim());
+      return bin.length === 64;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function updateSignedTaskPreview() {
+    const box = $("signed-task-preview");
+    const raw = ($("signed-task-json").value || "").trim();
+    if (!raw) {
+      box.innerHTML =
+        '<div class="task-preview-empty muted">Paste or load a signed JSON task to preview its structure before dispatch.</div>';
+      return;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      box.innerHTML = '<div class="text-danger">Invalid JSON syntax: ' + esc(err.message) + "</div>";
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      box.innerHTML = '<div class="text-danger">Expected a JSON object representing SignedRemediationTask.</div>';
+      return;
+    }
+
+    const sigOk = checkBase64Ed25519Sig(parsed.signature);
+    const sigLabel = sigOk
+      ? '<span class="badge badge-ok">64-byte Ed25519 Base64 OK</span>'
+      : '<span class="badge badge-danger">Missing or malformed signature</span>';
+    const paramSummary = formatActionParamsSummary(parsed.action, parsed.parameters);
+
+    box.innerHTML =
+      '<div class="task-preview-grid">' +
+      '<span class="task-preview-key">Task ID</span><span class="task-preview-val">' +
+      esc(parsed.task_id || "—") +
+      "</span>" +
+      '<span class="task-preview-key">Target Agent</span><span class="task-preview-val">' +
+      esc(parsed.target_agent_id || "—") +
+      "</span>" +
+      '<span class="task-preview-key">Action Enum</span><span class="task-preview-val">' +
+      esc(parsed.action || "—") +
+      "</span>" +
+      '<span class="task-preview-key">Parameters</span><span class="task-preview-val">' +
+      esc(paramSummary) +
+      "</span>" +
+      '<span class="task-preview-key">Expires (UTC)</span><span class="task-preview-val">' +
+      esc(fmtTime(parsed.expires_at)) +
+      "</span>" +
+      '<span class="task-preview-key">Signature</span><span class="task-preview-val">' +
+      sigLabel +
+      "</span>" +
+      "</div>";
+  }
+
+  /* =========================================================================
+     CSV Parsers & Clipboard Helper
+     ========================================================================= */
   function parsePortsCSV(raw) {
     return String(raw || "")
       .split(",")
@@ -1243,27 +2213,6 @@
       .filter(Boolean);
   }
 
-  function switchTab(target) {
-    document.querySelectorAll(".tab").forEach(function (b) {
-      const active = b.getAttribute("data-tab") === target;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", active ? "true" : "false");
-    });
-    ["topology", "posture", "remediation", "inventory", "pki"].forEach(function (v) {
-      $("view-" + v).classList.toggle("hidden", v !== target);
-    });
-  }
-
-  function openOnlyDrawer(panelId) {
-    ["job-form-panel", "policy-form-panel", "task-form-panel"].forEach(function (id) {
-      if (id === panelId) {
-        $(id).classList.toggle("hidden");
-      } else {
-        $(id).classList.add("hidden");
-      }
-    });
-  }
-
   function copyCommandToClipboard(cmd) {
     if (!cmd) {
       return;
@@ -1271,7 +2220,7 @@
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(cmd).then(
         function () {
-          showNotice("Copied offline vauban-ctl command to clipboard.");
+          showToast("Copied offline vauban-ctl command to clipboard.", "ok");
         },
         function () {
           window.prompt("Copy offline vauban-ctl command:", cmd);
@@ -1282,10 +2231,37 @@
     }
   }
 
+  /* =========================================================================
+     Event Wiring & Keyboard Shortcuts
+     ========================================================================= */
+  function isTypingTarget(el) {
+    if (!el) {
+      return false;
+    }
+    const tag = (el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+  }
+
+  function focusActiveViewSearch() {
+    let view = state.activeTab;
+    if (view === "overview") {
+      const hasOpenFindings = state.findings.some(function (f) {
+        return f.status === "open";
+      });
+      view = hasOpenFindings ? "remediation" : "topology";
+      switchTab(view);
+    }
+    const searchInput = document.querySelector('[data-view-search="' + view + '"]');
+    if (searchInput) {
+      searchInput.focus();
+      searchInput.select();
+    }
+  }
+
   function setupEvents() {
     state.token = (window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || "").trim();
 
-    // Login modal events
+    // Authentication Gate
     $("auth-toggle-vis").addEventListener("click", function () {
       const inp = $("auth-token-field");
       const isPwd = inp.type === "password";
@@ -1297,21 +2273,21 @@
       ev.preventDefault();
       const candidate = ($("auth-token-field").value || "").trim();
       if (!candidate) {
-        showAuthModal("Please enter a non-empty Admin Bearer Token.");
+        showAuthModal("Enter a non-empty Admin Bearer Token.");
         return;
       }
       const btn = $("auth-submit-btn");
       btn.disabled = true;
-      btn.textContent = "Verifying Token…";
+      btn.textContent = "Authenticating…";
       try {
-        const ok = await refreshAll(candidate);
+        const ok = await refreshAll(candidate, false);
         if (ok) {
           $("auth-token-field").value = "";
-          showNotice("Authenticated with Vauban Admin Control Plane.");
+          showToast("Authenticated with Vauban Admin Control Plane.", "ok");
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = "Authenticate & Unlock Console";
+        btn.textContent = "Unlock Control Plane";
       }
     });
 
@@ -1327,14 +2303,23 @@
       state.findings = [];
       state.tasks = [];
       state.revocations = [];
-      $("conn-badge").className = "pill pill-neutral";
-      $("conn-badge").textContent = "Locked";
+      setSyncError("");
       renderAllViews();
       showAuthModal("");
     });
 
+    // Sync Controls & Error Bar
     $("refresh-btn").addEventListener("click", function () {
-      refreshAll();
+      refreshAll(undefined, true);
+    });
+    $("mobile-sync-btn").addEventListener("click", function () {
+      refreshAll(undefined, true);
+    });
+    $("sync-retry-btn").addEventListener("click", function () {
+      refreshAll(undefined, true);
+    });
+    $("sync-error-dismiss").addEventListener("click", function () {
+      setSyncError("");
     });
 
     $("autorefresh-toggle").addEventListener("change", function (ev) {
@@ -1345,35 +2330,63 @@
       if (ev.target.checked) {
         state.timerId = window.setInterval(function () {
           if (state.authenticated) {
-            refreshAll();
+            refreshAll(undefined, false);
           }
         }, 8000);
+        showToast("Enabled 8s automatic background sync.", "info");
+      } else {
+        showToast("Paused automatic background sync.", "info");
       }
     });
 
-    document.querySelectorAll(".tab").forEach(function (btn) {
+    // Mobile Sidebar Toggle
+    $("sidebar-open-btn").addEventListener("click", openMobileSidebar);
+    $("sidebar-close-btn").addEventListener("click", closeMobileSidebar);
+    $("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
+
+    // Primary Sidebar Tabs
+    document.querySelectorAll(".nav-item[data-tab]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         switchTab(btn.getAttribute("data-tab"));
       });
     });
 
-    // Drawers
-    $("toggle-job-form-btn").addEventListener("click", function () {
-      openOnlyDrawer("job-form-panel");
+    // Sidebar Quick Action Sheet Openers
+    $("open-job-sheet-btn").addEventListener("click", function () {
+      openSheet("job");
     });
-    $("toggle-policy-form-btn").addEventListener("click", function () {
-      openOnlyDrawer("policy-form-panel");
+    $("open-policy-sheet-btn").addEventListener("click", function () {
+      openSheet("policy");
     });
-    $("toggle-task-form-btn").addEventListener("click", function () {
-      openOnlyDrawer("task-form-panel");
+    $("open-task-sheet-btn").addEventListener("click", function () {
+      openSheet("task");
     });
-    document.querySelectorAll("[data-close-drawer]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        $(btn.getAttribute("data-close-drawer")).classList.add("hidden");
+
+    $("sheet-backdrop").addEventListener("click", closeAllSheets);
+    document.querySelectorAll("[data-close-sheet]").forEach(function (btn) {
+      btn.addEventListener("click", closeAllSheets);
+    });
+
+    // View Search Inputs
+    document.querySelectorAll("[data-view-search]").forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        const view = inp.getAttribute("data-view-search");
+        state.queries[view] = inp.value || "";
+        if (view === "topology") {
+          renderTopologyView();
+        } else if (view === "posture") {
+          renderPostureView();
+        } else if (view === "remediation") {
+          renderRemediationView();
+        } else if (view === "inventory") {
+          renderInventoryView();
+        } else if (view === "pki") {
+          renderPKIView();
+        }
       });
     });
 
-    // Topology port filter chips
+    // Topology Port Filter Chips
     $("topology-filter-group").addEventListener("click", function (ev) {
       const chip = ev.target.closest("[data-port-filter]");
       if (!chip) {
@@ -1386,7 +2399,7 @@
       renderTopologyView();
     });
 
-    // Findings filter chips
+    // Remediation Finding Filter Chips
     $("finding-filter-group").addEventListener("click", function (ev) {
       const chip = ev.target.closest("[data-finding-filter]");
       if (!chip) {
@@ -1399,21 +2412,138 @@
       renderRemediationView();
     });
 
-    // Inventory host selector & search filter
+    // Interactive Offline Command Builder Inputs
+    [
+      "bld-agent",
+      "bld-action",
+      "bld-fw-dir",
+      "bld-fw-dec",
+      "bld-fw-proto",
+      "bld-fw-cidr",
+      "bld-fw-port",
+      "bld-svc-unit",
+      "bld-pkg-name",
+      "bld-pkg-ver",
+      "bld-key-path",
+      "bld-ttl",
+      "bld-delivery",
+    ].forEach(function (id) {
+      const el = $(id);
+      if (el) {
+        el.addEventListener("input", renderCommandBuilder);
+        el.addEventListener("change", renderCommandBuilder);
+      }
+    });
+
+    $("bld-copy-btn").addEventListener("click", function () {
+      if (state.builderCommand) {
+        copyCommandToClipboard(state.builderCommand);
+      }
+    });
+
+    // Inventory Host Picker & Segmented Sub-Tabs
     $("inventory-host-select").addEventListener("change", function (ev) {
       state.selectedInventoryAgent = ev.target.value;
       renderInventoryView();
     });
-    $("inventory-pkg-filter").addEventListener("input", function (ev) {
-      state.inventoryQuery = ev.target.value || "";
-      renderInventoryView();
+
+    $("inventory-subtabs").addEventListener("click", function (ev) {
+      const btn = ev.target.closest("[data-inv-tab]");
+      if (btn) {
+        switchInventorySubTab(btn.getAttribute("data-inv-tab"));
+      }
     });
 
-    // Delegated actions inside topology matrix & findings
+    // Policy Sheet Agent Picker Auto-Fill
+    $("pol-agent-select").addEventListener("change", function (ev) {
+      const chosen = ev.target.value;
+      if (!chosen) {
+        return;
+      }
+      $("pol-agent").value = chosen;
+      const existing = state.policies.find(function (p) {
+        return p.agent_id === chosen;
+      });
+      if (existing) {
+        $("pol-targets").value = (existing.external_targets || []).join(", ");
+        $("pol-ports").value = (existing.intended_public_ports || []).join(", ");
+      } else {
+        const inv = state.inventories.find(function (i) {
+          return i.agent_id === chosen;
+        });
+        $("pol-targets").value = inv && inv.hostname ? inv.hostname : "";
+        $("pol-ports").value = "";
+      }
+    });
+
+    // Signed Task File Loader & Live Preview
+    $("signed-task-json").addEventListener("input", updateSignedTaskPreview);
+
+    $("signed-task-file").addEventListener("change", function (ev) {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) {
+        return;
+      }
+      if (file.size > 512 * 1024) {
+        showToast("JSON file exceeds 512 KiB limit.", "danger");
+        ev.target.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.addEventListener("load", function () {
+        $("signed-task-json").value = String(reader.result || "");
+        $("signed-task-filename").textContent = "Loaded: " + file.name;
+        updateSignedTaskPreview();
+      });
+      reader.addEventListener("error", function () {
+        showToast("Failed to read local JSON file.", "danger");
+      });
+      reader.readAsText(file);
+    });
+
+    // Delegated Click Actions across Cards, Tables & Sheets
     document.body.addEventListener("click", async function (ev) {
+      const openSheetTrigger = ev.target.closest("[data-open-sheet]");
+      if (openSheetTrigger) {
+        openSheet(openSheetTrigger.getAttribute("data-open-sheet"));
+        return;
+      }
+
+      const jumpTabTrigger = ev.target.closest("[data-jump-tab]");
+      if (jumpTabTrigger) {
+        switchTab(jumpTabTrigger.getAttribute("data-jump-tab"));
+        return;
+      }
+
+      const portPresetBtn = ev.target.closest("[data-set-ports]");
+      if (portPresetBtn) {
+        $("job-ports").value = portPresetBtn.getAttribute("data-set-ports") || "";
+        return;
+      }
+
+      const jobPresetChip = ev.target.closest(".job-preset-chip");
+      if (jobPresetChip) {
+        $("job-target").value = jobPresetChip.getAttribute("data-preset-target") || "";
+        const presetPorts = jobPresetChip.getAttribute("data-preset-ports");
+        if (presetPorts) {
+          $("job-ports").value = presetPorts;
+        }
+        return;
+      }
+
       const copyBtn = ev.target.closest(".copy-cmd-btn");
       if (copyBtn) {
         copyCommandToClipboard(copyBtn.getAttribute("data-cmd") || "");
+        return;
+      }
+
+      const loadBuilderBtn = ev.target.closest(".load-builder-btn");
+      if (loadBuilderBtn) {
+        loadFindingIntoBuilder(
+          loadBuilderBtn.getAttribute("data-agent") || "",
+          loadBuilderBtn.getAttribute("data-category") || "",
+          loadBuilderBtn.getAttribute("data-port") || ""
+        );
         return;
       }
 
@@ -1422,10 +2552,17 @@
         $("pol-agent").value = editPolBtn.getAttribute("data-agent") || "";
         $("pol-targets").value = editPolBtn.getAttribute("data-targets") || "";
         $("pol-ports").value = editPolBtn.getAttribute("data-ports") || "";
-        $("policy-form-panel").classList.remove("hidden");
-        $("job-form-panel").classList.add("hidden");
-        $("task-form-panel").classList.add("hidden");
-        $("pol-ports").focus();
+        openSheet("policy");
+        return;
+      }
+
+      const mapTargetBtn = ev.target.closest(".open-policy-for-target-btn");
+      if (mapTargetBtn) {
+        const starforts = knownStarfortIDs();
+        $("pol-agent").value = starforts.length > 0 ? starforts[0] : "";
+        $("pol-targets").value = mapTargetBtn.getAttribute("data-target") || "";
+        $("pol-ports").value = "";
+        openSheet("policy");
         return;
       }
 
@@ -1436,6 +2573,7 @@
         if (!target || ports.length === 0) {
           return;
         }
+        quickAuditBtn.disabled = true;
         try {
           const jobId = "job-ui-" + Date.now();
           await apiFetch("/api/v1/admin/jobs", {
@@ -1448,43 +2586,54 @@
               check_http_headers: true,
             },
           });
-          showNotice("Dispatched perimeter audit " + jobId + " for " + target + ".");
-          await refreshAll();
+          showToast("Dispatched perimeter audit " + jobId + " for " + target + ".", "ok");
+          await refreshAll(undefined, false);
         } catch (err) {
-          showError("Failed to dispatch audit: " + err.message);
+          showToast("Failed to dispatch audit: " + err.message, "danger");
+        } finally {
+          quickAuditBtn.disabled = false;
         }
       }
     });
 
-    // Form: Enqueue Perimeter Job
+    // Form 1: Enqueue Perimeter Job
     $("enqueue-job-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
+      const ports = parsePortsCSV($("job-ports").value);
+      const target = ($("job-target").value || "").trim();
+      if (!target || ports.length === 0) {
+        showToast("Provide a valid target host and at least one TCP port.", "warn");
+        return;
+      }
       try {
-        const ports = parsePortsCSV($("job-ports").value);
         const jobId = "job-ui-" + Date.now();
         await apiFetch("/api/v1/admin/jobs", {
           method: "POST",
           body: {
             job_id: jobId,
-            target_host: $("job-target").value.trim(),
+            target_host: target,
             ports: ports,
             check_tls: $("job-tls").checked,
             check_http_headers: $("job-http").checked,
           },
         });
-        $("job-form-panel").classList.add("hidden");
-        showNotice("Enqueued perimeter audit job " + jobId + " for sapper.");
-        await refreshAll();
+        closeAllSheets();
+        showToast("Enqueued perimeter audit job " + jobId + " for " + target + ".", "ok");
+        await refreshAll(undefined, false);
       } catch (err) {
-        showError("Failed to enqueue perimeter job: " + err.message);
+        showToast("Failed to enqueue job: " + err.message, "danger");
       }
     });
 
-    // Form: Upsert Host Exposure Policy
+    // Form 2: Upsert Host Exposure Policy
     $("upsert-policy-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
+      const agentId = ($("pol-agent").value || "").trim();
+      if (!agentId) {
+        showToast("Starfort Agent ID is required.", "warn");
+        return;
+      }
       try {
-        const agentId = $("pol-agent").value.trim();
         await apiFetch("/api/v1/admin/policies", {
           method: "PUT",
           body: {
@@ -1493,40 +2642,57 @@
             intended_public_ports: parsePortsCSV($("pol-ports").value),
           },
         });
-        $("policy-form-panel").classList.add("hidden");
-        showNotice("Updated exposure policy for " + agentId + ".");
-        await refreshAll();
+        closeAllSheets();
+        showToast("Saved exposure policy for " + agentId + ".", "ok");
+        await refreshAll(undefined, false);
       } catch (err) {
-        showError("Failed to update policy: " + err.message);
+        showToast("Policy update failed: " + err.message, "danger");
       }
     });
 
-    // Form: Submit Pre-Signed Task JSON
+    // Form 3: Submit Pre-Signed Remediation Task JSON
     $("submit-signed-task-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
+      const raw = ($("signed-task-json").value || "").trim();
+      let parsed = null;
       try {
-        const raw = ($("signed-task-json").value || "").trim();
-        const parsed = JSON.parse(raw);
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        showToast("Invalid JSON payload: " + err.message, "danger");
+        return;
+      }
+      try {
         await apiFetch("/api/v1/admin/tasks", {
           method: "POST",
           body: parsed,
         });
         $("signed-task-json").value = "";
-        $("task-form-panel").classList.add("hidden");
+        $("signed-task-file").value = "";
+        $("signed-task-filename").textContent = "Or paste signed JSON below";
+        updateSignedTaskPreview();
+        closeAllSheets();
         switchTab("remediation");
-        showNotice("Verified Ed25519 signature and queued task " + (parsed.task_id || "") + ".");
-        await refreshAll();
+        showToast("Verified Ed25519 signature and queued task " + (parsed.task_id || "") + ".", "ok");
+        await refreshAll(undefined, false);
       } catch (err) {
-        showError("Signed task submission failed: " + err.message);
+        showToast("Signed task rejected: " + err.message, "danger");
       }
     });
 
-    // Form: Revoke Certificate Serial
+    // Form 4: Revoke Certificate Serial
     $("revoke-cert-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
+      const serial = ($("revoke-serial-input").value || "").trim();
+      const reason = ($("revoke-reason-input").value || "").trim();
+      if (!HEX_SERIAL_RE.test(serial)) {
+        showToast("Enter a valid hexadecimal certificate serial number.", "warn");
+        return;
+      }
+      if (!$("revoke-confirm-check").checked) {
+        showToast("Confirm permanent revocation before submitting.", "warn");
+        return;
+      }
       try {
-        const serial = $("revoke-serial-input").value.trim();
-        const reason = $("revoke-reason-input").value.trim();
         await apiFetch("/api/v1/admin/revocations", {
           method: "POST",
           body: {
@@ -1536,10 +2702,47 @@
         });
         $("revoke-serial-input").value = "";
         $("revoke-reason-input").value = "";
-        showNotice("Revoked certificate serial " + serial + ".");
-        await refreshAll();
+        $("revoke-confirm-check").checked = false;
+        showToast("Revoked certificate serial " + serial + ".", "ok");
+        await refreshAll(undefined, false);
       } catch (err) {
-        showError("Certificate revocation failed: " + err.message);
+        showToast("Certificate revocation failed: " + err.message, "danger");
+      }
+    });
+
+    // Global Keyboard Shortcuts: /, Escape, r
+    document.addEventListener("keydown", function (ev) {
+      const authOpen = !$("auth-modal").classList.contains("hidden");
+
+      if (ev.key === "Escape") {
+        if (state.activeSheet) {
+          ev.preventDefault();
+          closeAllSheets();
+          return;
+        }
+        if ($("app-sidebar").classList.contains("is-open")) {
+          ev.preventDefault();
+          closeMobileSidebar();
+          return;
+        }
+        if (document.activeElement && isTypingTarget(document.activeElement) && !authOpen) {
+          document.activeElement.blur();
+        }
+        return;
+      }
+
+      if (authOpen || ev.ctrlKey || ev.metaKey || ev.altKey || isTypingTarget(ev.target)) {
+        return;
+      }
+
+      if (ev.key === "/") {
+        ev.preventDefault();
+        focusActiveViewSearch();
+      } else if (ev.key === "r" || ev.key === "R") {
+        if (ev.key === "r" && state.authenticated) {
+          ev.preventDefault();
+          refreshAll(undefined, true);
+        }
       }
     });
   }
@@ -1547,10 +2750,10 @@
   document.addEventListener("DOMContentLoaded", function () {
     setupEvents();
     renderAllViews();
-    refreshAll();
+    refreshAll(undefined, false);
     state.timerId = window.setInterval(function () {
       if (state.authenticated) {
-        refreshAll();
+        refreshAll(undefined, false);
       }
     }, 8000);
   });

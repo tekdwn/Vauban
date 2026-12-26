@@ -32,22 +32,43 @@ func TestEmbeddedDashboardAssetsAndZeroCDNInvariant(t *testing.T) {
 	}
 
 	html := contents["static/index.html"]
-	// Verify all three required operational dashboard views are present.
+	// Verify all required operational dashboard views and redesigned shell components are present.
 	for _, section := range []string{
 		"Topology &amp; Diff Matrix",
 		"TLS &amp; Header Posture",
 		"Remediation Queue &amp; Audit Trail",
+		"view-overview",
 		"view-topology",
 		"view-posture",
 		"view-remediation",
+		"view-inventory",
+		"view-pki",
+		"sign-builder-card",
+		"sheet-job",
+		"sheet-policy",
+		"sheet-task",
+		"toast-stack",
 	} {
 		if !strings.Contains(html, section) {
 			t.Fatalf("index.html missing expected view section %q", section)
 		}
 	}
 
-	// Verify strict CSP compatibility (no inline event handlers).
-	if strings.Contains(strings.ToLower(html), "onclick=") {
-		t.Fatalf("index.html must not use inline onclick handlers (strict CSP script-src 'self')")
+	// Verify strict CSP compatibility (no inline event handlers, inline style attributes, or <style> tags)
+	// and ensure no hardcoded lab token hints are shipped in the Sign-In modal.
+	lowerHTML := strings.ToLower(html)
+	for _, forbidden := range []string{
+		"onclick=",
+		"onchange=",
+		"onsubmit=",
+		"oninput=",
+		"onkeydown=",
+		"<style",
+		"style=",
+		"vauban-lab-admin-token",
+	} {
+		if strings.Contains(lowerHTML, forbidden) {
+			t.Fatalf("index.html contains forbidden pattern %q (must obey strict CSP and clean sign-in invariant)", forbidden)
+		}
 	}
 }
