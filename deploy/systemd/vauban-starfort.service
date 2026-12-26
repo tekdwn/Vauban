@@ -41,7 +41,9 @@ AmbientCapabilities=
 UMask=0077
 
 ConfigurationDirectory=vauban
+ConfigurationDirectoryMode=0750
 StateDirectory=vauban-starfort
+StateDirectoryMode=0750
 ReadOnlyPaths=/etc/vauban
 ReadWritePaths=/var/lib/vauban-starfort
 

@@ -428,3 +428,70 @@ func TestIPTablesBackendIPv4AndIPv6Selection(t *testing.T) {
 		t.Fatalf("got %+v, want /usr/sbin/ip6tables %v", runner.calls, wantArgs)
 	}
 }
+
+type failingRunner struct {
+	out []byte
+	err error
+}
+
+func (f failingRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	return f.out, f.err
+}
+
+func TestExecuteIncludesSanitizedStderrOnCommandFailure(t *testing.T) {
+	adminPub, adminPriv, _ := crypto.GenerateEd25519KeyPair()
+	now := time.Date(2026, 12, 22, 14, 35, 0, 0, time.UTC)
+
+	execFail, err := New(
+		"starfort-01",
+		adminPub,
+		false,
+		config.RemediationAllowlist{
+			AllowedFirewallPorts: []uint16{9090},
+			FirewallBackend:      "iptables",
+		},
+		WithRunner(failingRunner{
+			out: []byte("iptables: Failed to initialize nft: Address family not supported by protocol\n"),
+			err: errors.New("exit status 1"),
+		}),
+		WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("executor.New: %v", err)
+	}
+
+	task := protocol.SignedRemediationTask{
+		TaskID:        "task-fail-nft-01",
+		TargetAgentID: "starfort-01",
+		Action:        protocol.ActionApplyFirewallRule,
+		Parameters: protocol.ActionParameters{
+			ApplyFirewallRule: &protocol.ApplyFirewallRuleParams{
+				Direction:  protocol.FirewallDirectionInbound,
+				Decision:   protocol.FirewallDecisionDeny,
+				Protocol:   protocol.ProtocolTCP,
+				SourceCIDR: "0.0.0.0/0",
+				Port:       9090,
+			},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &task)
+
+	res := execFail.Execute(context.Background(), task)
+	if res.Status != protocol.TaskStatusFailed {
+		t.Fatalf("status = %q, want %q", res.Status, protocol.TaskStatusFailed)
+	}
+	if want := "Address family not supported by protocol"; !reflect.DeepEqual(true, len(res.Detail) > 0 && containsSubstr(res.Detail, want)) {
+		t.Fatalf("detail = %q, expected substring %q", res.Detail, want)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

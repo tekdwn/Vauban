@@ -176,6 +176,17 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				return err
 			}
 		}
+
+		// When a port is confirmed externally unreachable (e.g., blocked by firewall remediation),
+		// sapper cannot and does not emit TLSFindings/HTTPFindings for it; resolve any prior
+		// external posture drift findings recorded while that port was exposed.
+		if !pr.Reachable {
+			for _, rule := range []string{"tls_protocol", "tls_cert_expiry", "http_security_headers"} {
+				if err := e.store.ResolveFinding(ctx, postureDriftID(rep.TargetHost, pr.Port, rule), refTime, rep.JobID); err != nil {
+					return err
+				}
+			}
+		}
 	}
 
 	// 2. Posture Drift: TLS protocol version / chain & certificate 14-day expiration window.

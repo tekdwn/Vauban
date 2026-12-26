@@ -117,6 +117,16 @@ func TestInsideOutCorrelationAutoVerificationAndAntiSpoofing(t *testing.T) {
 				ServerBannerExposed: true,
 				ServerBanner:        "nginx/1.24.0",
 			},
+			{
+				Port:                9090,
+				StatusCode:          200,
+				HSTS:                protocol.HeaderCheck{Present: false},
+				CSP:                 protocol.HeaderCheck{Present: false},
+				XFrameOptions:       protocol.HeaderCheck{Present: false},
+				XContentTypeOptions: protocol.HeaderCheck{Present: false},
+				ServerBannerExposed: true,
+				ServerBanner:        "internal-metrics/0.9",
+			},
 		},
 	}
 	submitAuthorizedReport(t, ctx, st, "sapper-vps-01", initialReport, now)

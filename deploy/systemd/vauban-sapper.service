@@ -37,6 +37,7 @@ AmbientCapabilities=
 UMask=0077
 
 ConfigurationDirectory=vauban
+ConfigurationDirectoryMode=0750
 ReadOnlyPaths=/etc/vauban
 
 [Install]

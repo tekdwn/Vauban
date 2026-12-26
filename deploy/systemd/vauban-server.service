@@ -8,8 +8,8 @@ Wants=network-online.target
 Type=simple
 User=vauban
 Group=vauban
-# Mandatory environment/token configuration (service refuses to start unauthenticated)
-EnvironmentFile=/etc/vauban/vauban-server.env
+# Optional environment overrides (service refuses to start unauthenticated; token loaded from -admin-token-file)
+EnvironmentFile=-/etc/vauban/vauban-server.env
 ExecStart=/usr/local/bin/vauban-server serve \
   -db /var/lib/vauban-server/vauban.db \
   -agent-listen 0.0.0.0:8443 \
@@ -18,6 +18,8 @@ ExecStart=/usr/local/bin/vauban-server serve \
   -ca-cert /etc/vauban/pki/ca.crt \
   -server-cert /etc/vauban/pki/server.crt \
   -server-key /etc/vauban/pki/server.key \
+  -issuing-ca-cert /etc/vauban/pki/issuing_ca.crt \
+  -issuing-ca-key /etc/vauban/pki/issuing_ca.key \
   -admin-ed25519-pub /etc/vauban/pki/admin_ed25519.pub
 Restart=on-failure
 RestartSec=5s
@@ -46,7 +48,9 @@ AmbientCapabilities=
 UMask=0077
 
 ConfigurationDirectory=vauban
+ConfigurationDirectoryMode=0750
 StateDirectory=vauban-server
+StateDirectoryMode=0750
 ReadOnlyPaths=/etc/vauban
 ReadWritePaths=/var/lib/vauban-server
 

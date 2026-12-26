@@ -299,7 +299,10 @@ func (e *Executor) ExecuteTask(ctx context.Context, task protocol.SignedRemediat
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if _, err := e.runner.Run(runCtx, binary, args...); err != nil {
+	if out, err := e.runner.Run(runCtx, binary, args...); err != nil {
+		if msg := sanitizeCommandOutput(out); msg != "" {
+			return "", fmt.Errorf("starfort/executor: %s failed: %w (%s)", summary, err, msg)
+		}
 		return "", fmt.Errorf("starfort/executor: %s failed: %w", summary, err)
 	}
 	return summary, nil
@@ -496,6 +499,30 @@ func (e *Executor) recordPersistentNonce(nonce, taskID string, expiresAt time.Ti
 		return fmt.Errorf("starfort/executor: commit nonce state: %w", err)
 	}
 	return nil
+}
+
+func sanitizeCommandOutput(out []byte) string {
+	if len(out) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range strings.TrimSpace(string(out)) {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t' || r == ' ':
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case r >= 0x20 && r != 0x7f:
+			b.WriteRune(r)
+			prevSpace = false
+		}
+		if b.Len() >= 256 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func truncateDetail(s string) string {
