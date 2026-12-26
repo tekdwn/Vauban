@@ -852,7 +852,7 @@ kbd {
 
 .pipeline-pills {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 5px;
   margin-top: 4px;
@@ -860,12 +860,13 @@ kbd {
 
 .micro-tag {
   font-family: var(--mono);
-  font-size: 10.8px;
-  padding: 2px 7px;
+  font-size: 10.5px;
+  padding: 2px 6px;
   border-radius: 5px;
   background: var(--bg-elevated);
   border: 1px solid var(--hairline);
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .micro-sep {
@@ -906,11 +907,12 @@ kbd {
 }
 
 .kpi-label {
-  font-size: 11px;
+  font-size: 10.3px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .kpi-icon {
@@ -1187,9 +1189,10 @@ kbd {
   pointer-events: none;
 }
 
-.search-box input {
+.search-box input[type="search"] {
   width: 100%;
-  padding-left: 30px;
+  padding-left: 34px;
+  padding-right: 10px;
   height: 32px;
   font-family: var(--sans);
   font-size: 12.2px;
@@ -1577,7 +1580,8 @@ kbd {
   line-height: 1.55;
   color: #bae6fd;
   white-space: pre-wrap;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: break-word;
   min-height: 76px;
 }
 
@@ -2036,6 +2040,19 @@ textarea {
   }
 }
 
+.icon-btn.mobile-only {
+  display: none;
+}
+
+.data-table td.mono,
+.data-table td:has(.mono-strong) {
+  white-space: nowrap;
+}
+
+.mono-strong {
+  white-space: nowrap;
+}
+
 @media (max-width: 920px) {
   .sidebar {
     position: fixed;
@@ -2052,7 +2069,8 @@ textarea {
   .mobile-topbar {
     display: flex;
   }
-  .mobile-only {
+  .mobile-only,
+  .icon-btn.mobile-only {
     display: inline-flex;
   }
   .main-canvas {
