@@ -39,14 +39,6 @@
           <span class="crumb-here">fleet</span>
         </div>
 
-        <nav class="tabs" aria-label="Console sections">
-          <button type="button" class="tab" data-act="view" data-view="topology">Architecture</button>
-          <button type="button" class="tab" data-act="view" data-view="findings">Findings <span id="tab-findings-count" class="count" hidden></span></button>
-          <button type="button" class="tab" data-act="view" data-view="posture">Endpoints</button>
-          <button type="button" class="tab" data-act="view" data-view="remediation">Orders <span id="tab-orders-count" class="count count-violet" hidden></span></button>
-          <button type="button" class="tab" data-act="view" data-view="access">Access</button>
-        </nav>
-
         <div class="topbar-end">
           <button type="button" class="search-btn" data-act="search-open" aria-label="Search the fleet" aria-keyshortcuts="/">
             <span data-icon="search"></span><span class="search-btn-text">Search</span><kbd>/</kbd>
@@ -64,7 +56,18 @@
         </div>
       </header>
 
-      <main class="main">
+      <div class="workspace">
+        <aside class="sidebar" aria-label="Primary navigation">
+          <nav class="tabs" aria-label="Console sections">
+            <button type="button" class="tab" data-act="view" data-view="topology"><span data-icon="canvas"></span><span class="tab-label">Architecture</span></button>
+            <button type="button" class="tab" data-act="view" data-view="findings"><span data-icon="alert"></span><span class="tab-label">Findings</span><span id="tab-findings-count" class="count" hidden></span></button>
+            <button type="button" class="tab" data-act="view" data-view="posture"><span data-icon="globe"></span><span class="tab-label">Endpoints</span></button>
+            <button type="button" class="tab" data-act="view" data-view="remediation"><span data-icon="activity"></span><span class="tab-label">Orders</span><span id="tab-orders-count" class="count count-violet" hidden></span></button>
+            <button type="button" class="tab" data-act="view" data-view="access"><span data-icon="shield"></span><span class="tab-label">Access</span></button>
+          </nav>
+        </aside>
+
+        <main class="main">
         <!-- Architecture -->
         <section id="view-topology" class="view view-stage" aria-labelledby="topology-h">
           <h1 id="topology-h" class="sr-only">Topology &amp; Diff Matrix</h1>
@@ -233,6 +236,7 @@
           </div>
         </section>
       </main>
+      </div>
     </div>
 
     <!-- Fleet search -->
