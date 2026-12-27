@@ -121,6 +121,7 @@ func (cp *ControlPlane) handleAdminEvents(w http.ResponseWriter, r *http.Request
 				return
 			}
 			flusher.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
 		case ev := <-ch:
 			raw, err := json.Marshal(ev)
 			if err != nil {
@@ -131,6 +132,7 @@ func (cp *ControlPlane) handleAdminEvents(w http.ResponseWriter, r *http.Request
 				return
 			}
 			flusher.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
 		}
 	}
 }

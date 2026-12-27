@@ -223,20 +223,43 @@ func (cp *ControlPlane) handleAdminUpdateSchedule(w http.ResponseWriter, r *http
 		lastRunAt = req.LastRunAt
 	}
 	nextRunAt := req.NextRunAt
-	if (nextRunAt == nil || nextRunAt.IsZero()) && req.IntervalSeconds > 0 {
-		t := now.Add(time.Duration(req.IntervalSeconds) * time.Second)
+	targetHost := strings.TrimSpace(req.TargetHost)
+	ports := req.Ports
+	intervalSeconds := req.IntervalSeconds
+	isPartialToggle := targetHost == "" && len(ports) == 0 && intervalSeconds == 0
+	if targetHost == "" {
+		targetHost = existing.TargetHost
+	}
+	if len(ports) == 0 {
+		ports = existing.Ports
+	}
+	if intervalSeconds == 0 {
+		intervalSeconds = existing.IntervalSeconds
+	}
+	checkTLS := req.CheckTLS
+	checkHTTPHeaders := req.CheckHTTPHeaders
+	checkHTTPPaths := req.CheckHTTPPaths
+	checkSSH := req.CheckSSH
+	if isPartialToggle {
+		checkTLS = existing.CheckTLS
+		checkHTTPHeaders = existing.CheckHTTPHeaders
+		checkHTTPPaths = existing.CheckHTTPPaths
+		checkSSH = existing.CheckSSH
+	}
+	if (nextRunAt == nil || nextRunAt.IsZero()) && intervalSeconds > 0 {
+		t := now.Add(time.Duration(intervalSeconds) * time.Second)
 		nextRunAt = &t
 	}
 
 	sched := protocol.AuditSchedule{
 		ScheduleID:       id,
-		TargetHost:       strings.TrimSpace(req.TargetHost),
-		Ports:            req.Ports,
-		IntervalSeconds:  req.IntervalSeconds,
-		CheckTLS:         req.CheckTLS,
-		CheckHTTPHeaders: req.CheckHTTPHeaders,
-		CheckHTTPPaths:   req.CheckHTTPPaths,
-		CheckSSH:         req.CheckSSH,
+		TargetHost:       targetHost,
+		Ports:            ports,
+		IntervalSeconds:  intervalSeconds,
+		CheckTLS:         checkTLS,
+		CheckHTTPHeaders: checkHTTPHeaders,
+		CheckHTTPPaths:   checkHTTPPaths,
+		CheckSSH:         checkSSH,
 		Enabled:          enabled,
 		LastRunAt:        lastRunAt,
 		NextRunAt:        nextRunAt,
