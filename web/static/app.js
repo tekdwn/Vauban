@@ -11,10 +11,13 @@
   const API = "/api/v1/admin";
   const API_STATUS = "/api/v1/admin/status";
   const API_DISPATCH = "/api/v1/admin/remediations/dispatch";
+  const API_EVENTS = "/api/v1/admin/events";
 
   const FIREWALL = "ACTION_APPLY_FIREWALL_RULE";
   const RELOAD = "ACTION_RELOAD_SERVICE";
   const UPDATE = "ACTION_UPDATE_PACKAGE";
+  const REVOKE = "ACTION_REVOKE_FIREWALL_RULE";
+  const MANAGE = "ACTION_MANAGE_SERVICE";
 
   // Mirrors pkg/protocol/validation.go so a copied command is always shell-safe.
   const RE_IDENT = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,127}$/;
@@ -23,13 +26,14 @@
   const RE_VER = /^[0-9]([a-zA-Z0-9.+:~_-]{0,61}[a-zA-Z0-9])?$/;
   const RE_CIDR = /^[0-9a-fA-F:.]+\/[0-9]{1,3}$/;
   const RE_KEYPATH = /^[a-zA-Z0-9._/][a-zA-Z0-9._/-]{0,127}$/;
+  const RE_SSH_UNIT = /^sshd?(@[^.]*)?\.(service|socket)$/;
   const RE_TARGET = /^[a-zA-Z0-9:]([a-zA-Z0-9.:-]{0,251}[a-zA-Z0-9:])?$/;
 
   const MAX_PORTS = 64;
   const ONLINE_WINDOW_MS = 90000; // agents poll every 30s with 20% jitter
   const STALE_PULL_MS = 15 * 60000;
   const DAY = 86400000;
-  const VIEWS = ["topology", "findings", "posture", "remediation", "access"];
+  const VIEWS = ["topology", "findings", "campaigns", "posture", "remediation", "automation", "access"];
 
   const ICON_PATHS = {
     logo: '<path d="M2.5 4.5h5.2L12 14.6l4.3-10.1h5.2L14.5 20.5h-5z"/>',
@@ -67,6 +71,17 @@
     table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/>',
     activity: '<path d="M2.5 12H7l3-8 4.5 16 2.5-8h4.5"/>',
     chevron: '<path d="m6 15 6-6 6 6"/>',
+    target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/><path d="M12 1.5V6M12 18v4.5M1.5 12H6M18 12h4.5"/>',
+    repeat: '<path d="M4 11.5V10a4 4 0 0 1 4-4h12M16.5 2.5 20 6l-3.5 3.5"/><path d="M20 12.5V14a4 4 0 0 1-4 4H4M7.5 21.5 4 18l3.5-3.5"/>',
+    undo: '<path d="M8.5 14.5 3.5 9.5l5-5"/><path d="M3.5 9.5h11a5.5 5.5 0 0 1 0 11H11"/>',
+    power: '<path d="M12 3v8.5"/><path d="M17.5 6.5a8 8 0 1 1-11 0"/>',
+    play: '<path d="M7 4.5v15l12-7.5z"/>',
+    terminal: '<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="m6.5 9 3 3-3 3M12.5 15.5h5"/>',
+    file: '<path d="M14 2.5H6.5A1.5 1.5 0 0 0 5 4v16a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 20V7.5z"/><path d="M14 2.5v5h5"/>',
+    cookie: '<path d="M21 12.5A9 9 0 1 1 11.5 3a4 4 0 0 0 4.5 5 4 4 0 0 0 5 4.5z"/><path d="M8.5 10h.01M9 15.5h.01M14.5 15h.01"/>',
+    download: '<path d="M12 4v11.5M7.5 11l4.5 4.5 4.5-4.5M4 19.5h16"/>',
+    bell: '<path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7.5-2.5 7.5h17S18 15 18 9z"/><path d="M10 20.5a2.3 2.3 0 0 0 4 0"/>',
+    trash: '<path d="M4 6.5h16M9.5 6V3.5h5V6M6 6.5l1 14h10l1-14M10 10.5v6M14 10.5v6"/>',
     clock: '<circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.5 2"/>',
     map: '<path d="M10 13.5a4.5 4.5 0 0 0 6.5.5l3-3A4.5 4.5 0 0 0 13 4.5L11.5 6"/><path d="M14 10.5a4.5 4.5 0 0 0-6.5-.5l-3 3A4.5 4.5 0 0 0 11 19.5l1.5-1.5"/>',
   };
@@ -86,8 +101,11 @@
    * ---------------------------------------------------------------- */
 
   function emptyData() {
-    return { agents: [], inventories: [], policies: [], jobs: [], reports: [], findings: [], tasks: [], revocations: [] };
+    return { agents: [], inventories: [], policies: [], jobs: [], reports: [], findings: [], tasks: [], revocations: [], campaigns: [], schedules: [], webhooks: [] };
   }
+
+  // Newer collections: a server without them answers 404, which must not break the sync.
+  const OPTIONAL = ["campaigns", "schedules", "webhooks"];
 
   const state = {
     token: "",
@@ -97,7 +115,9 @@
     canDispatch: false,
     syncError: "",
     lastSync: 0,
+    lastTry: 0,
     data: emptyData(),
+    unsupported: new Set(),
     model: null,
     view: "topology",
     archMode: "canvas",
@@ -114,6 +134,14 @@
     pendingGuard: null,
     busy: new Set(),
     bldAction: FIREWALL,
+    bldOp: "restart",
+    playbook: "perimeter_exposure_drill",
+    openCampaigns: new Set(),
+    history: new Map(), // target -> { loading, error, reports }
+    events: [],
+    note: null,
+    pendingConfirm: null,
+    editSchedule: "",
     searchIndex: 0,
     searchHits: [],
   };
@@ -121,6 +149,7 @@
   const canvas = {
     positions: loadPositions(),
     nodes: new Map(),
+    edges: new Map(),
     transform: { x: 0, y: 0, k: 1 },
     touched: false,
     signature: "",
@@ -184,11 +213,39 @@
 
   // Re-renders only when markup changed, keeping keyboard focus and caret in place.
   const rendered = new WeakMap();
+  const quiet = { on: false, skipped: false };
+
+  function holdsSelection(el) {
+    const s = window.getSelection();
+    return Boolean(s && s.rangeCount && !s.isCollapsed && s.getRangeAt(0).intersectsNode(el));
+  }
+
+  // For updates nobody asked for: text the operator has selected stays put until they let go.
+  function quietly(fn) {
+    quiet.on = true;
+    try {
+      fn();
+    } finally {
+      quiet.on = false;
+    }
+  }
+
+  function renderQuietly() {
+    quietly(render);
+  }
+
   function setHTML(el, raw) {
     const html = toHTML(raw);
     if (!el || rendered.get(el) === html) {
       return;
     }
+    if (quiet.on && holdsSelection(el)) {
+      quiet.skipped = true;
+      return;
+    }
+    const scrolled = Array.from(el.querySelectorAll(".table-wrap"), function (w) {
+      return w.scrollLeft;
+    });
     const active = document.activeElement;
     let key = "";
     let caret = null;
@@ -200,6 +257,11 @@
     }
     el.innerHTML = html;
     rendered.set(el, html);
+    if (scrolled.some(Boolean)) {
+      el.querySelectorAll(".table-wrap").forEach(function (w, i) {
+        w.scrollLeft = scrolled[i] || 0;
+      });
+    }
     if (key) {
       const next = key.charAt(0) === "#" ? $(key.slice(1)) : findByKey(el, key);
       if (next) {
@@ -260,7 +322,24 @@
     return h`<time class="ago" data-ago="${ts}" title="${new Date(ts).toLocaleString()}"></time>`;
   }
 
+  function untilText(ts) {
+    const sec = Math.floor((ts - Date.now()) / 1000);
+    if (sec <= 0) return "due now";
+    if (sec < 60) return "in " + sec + "s";
+    if (sec < 3600) return "in " + Math.ceil(sec / 60) + "m";
+    if (sec < 86400) return "in " + Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m";
+    return "in " + Math.floor(sec / 86400) + "d";
+  }
+
+  function until(iso) {
+    const ts = timeOf(iso);
+    return ts ? h`<time class="ago" data-until="${ts}" title="${new Date(ts).toLocaleString()}"></time>` : h`<span class="ago">not planned</span>`;
+  }
+
   function tickAges() {
+    document.querySelectorAll("[data-until]").forEach(function (el) {
+      setText(el, untilText(Number(el.getAttribute("data-until"))));
+    });
     document.querySelectorAll("[data-ago]").forEach(function (el) {
       setText(el, ageText(Number(el.getAttribute("data-ago"))));
     });
@@ -351,18 +430,27 @@
       return false;
     }
     $("sync-btn").classList.add("is-busy");
+    state.lastTry = Date.now();
     try {
       const names = Object.keys(emptyData());
+      const missing = new Set();
       const all = await Promise.all(
         [api(API_STATUS, { token: token })].concat(
           names.map(function (n) {
-            return api(API + "/" + n, { token: token });
+            return api(API + "/" + n, { token: token }).catch(function (err) {
+              if (err.status === 404 && OPTIONAL.indexOf(n) !== -1) {
+                missing.add(n);
+                return {};
+              }
+              throw err;
+            });
           })
         )
       );
       if (epoch !== state.epoch) {
         return false; // signed out while the request was in flight
       }
+      state.unsupported = missing;
       state.canDispatch = all[0].can_dispatch_remediations === true;
       names.forEach(function (n, i) {
         state.data[n] = Array.isArray(all[i + 1][n]) ? all[i + 1][n] : [];
@@ -380,7 +468,10 @@
       if (!$("auth-gate").hidden) {
         showGate(false);
       }
-      render();
+      renderQuietly();
+      if (stream.status === "off") {
+        openStream();
+      }
       return true;
     } catch (err) {
       if (epoch !== state.epoch) {
@@ -399,7 +490,7 @@
         toast("Sync failed: " + err.message, "error");
       }
       state.syncError = err.message || "Sync failed";
-      render();
+      renderQuietly();
       return false;
     } finally {
       $("sync-btn").classList.remove("is-busy");
@@ -419,6 +510,14 @@
 
   function signOut(message) {
     state.epoch++;
+    closeStream("off");
+    state.unsupported = new Set();
+    state.openCampaigns.clear();
+    state.history.clear();
+    state.events = [];
+    state.note = null;
+    state.pendingConfirm = null;
+    $("campaign-form").reset();
     state.token = "";
     state.authed = false;
     state.loaded = false;
@@ -440,6 +539,234 @@
     state.model = buildModel();
     render();
     showGate(true, message);
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Live events: an authenticated fetch() stream, because EventSource
+   * cannot send the Authorization header. Polling covers every gap.
+   * ---------------------------------------------------------------- */
+
+  const STREAM_SILENCE_MS = 75000; // no event and no keepalive for this long means a dead link
+  const STREAM_MAX_BUFFER = 1 << 20;
+
+  // off -> connecting -> live, then retry (just dropped) or polling (stream unavailable).
+  const stream = { status: "off", ctrl: null, timer: 0, watchdog: 0, failures: 0 };
+
+  function closeStream(status) {
+    window.clearTimeout(stream.timer);
+    window.clearTimeout(stream.watchdog);
+    const ctrl = stream.ctrl;
+    stream.ctrl = null;
+    stream.status = status;
+    if (ctrl) {
+      ctrl.abort();
+    }
+  }
+
+  function openStream() {
+    closeStream(stream.failures ? stream.status : "connecting");
+    const ctrl = new AbortController();
+    stream.ctrl = ctrl;
+    const started = Date.now();
+    readStream(ctrl)
+      .catch(function (err) {
+        return err;
+      })
+      .then(function (err) {
+        if (stream.ctrl !== ctrl) {
+          return; // replaced or signed out
+        }
+        const status = err && err.status;
+        if (status === 401 || status === 403) {
+          closeStream("polling");
+          sync({ fresh: true }); // signs out with the server's own reason if the token is bad
+          return;
+        }
+        stream.failures = Date.now() - started > 10000 ? 1 : stream.failures + 1;
+        closeStream(status || stream.failures > 3 ? "polling" : "retry");
+        const wait = status === 404 ? 60000 : Math.min(30000, 1000 * Math.pow(2, stream.failures - 1));
+        stream.timer = window.setTimeout(openStream, wait * (0.75 + Math.random() * 0.5));
+        renderShell();
+      });
+  }
+
+  async function readStream(ctrl) {
+    const alive = function () {
+      window.clearTimeout(stream.watchdog);
+      stream.watchdog = window.setTimeout(function () {
+        ctrl.abort();
+      }, STREAM_SILENCE_MS);
+    };
+    alive();
+    const resp = await fetch(API_EVENTS, {
+      headers: { Accept: "text/event-stream", Authorization: "Bearer " + state.token },
+      cache: "no-store",
+      signal: ctrl.signal,
+    });
+    if (!resp.ok || !resp.body || (resp.headers.get("Content-Type") || "").indexOf("text/event-stream") !== 0) {
+      const err = new Error("Event stream unavailable");
+      err.status = resp.ok ? 404 : resp.status;
+      ctrl.abort();
+      throw err;
+    }
+    if (stream.ctrl !== ctrl) {
+      return;
+    }
+    stream.status = "live";
+    renderShell();
+    syncSoon(); // whatever happened while disconnected
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let data = [];
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done || stream.ctrl !== ctrl) {
+        return;
+      }
+      alive();
+      buf += decoder.decode(chunk.value, { stream: true });
+      if (buf.length > STREAM_MAX_BUFFER) {
+        ctrl.abort();
+        throw new Error("Event too large");
+      }
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop();
+      lines.forEach(function (line) {
+        if (line.indexOf("data:") === 0) {
+          data.push(line.slice(5).replace(/^ /, ""));
+        } else if (!line && data.length) {
+          const text = data.join("\n");
+          data = [];
+          receive(text);
+        }
+      });
+    }
+  }
+
+  function receive(text) {
+    let ev;
+    try {
+      ev = JSON.parse(text);
+    } catch (_) {
+      return;
+    }
+    if (!ev || typeof ev.type !== "string") {
+      return;
+    }
+    if (ev.type === "heartbeat") {
+      const agent = state.data.agents.find(function (a) {
+        return a.agent_id === ev.agent_id;
+      });
+      if (agent) {
+        agent.last_seen_at = ev.timestamp || new Date().toISOString();
+        state.model = buildModel();
+        renderQuietly();
+        return;
+      }
+    }
+    logEvent(ev);
+    animateEvent(ev);
+    if (ev.type === "report_received") {
+      refreshHistory(ev.target_host);
+    }
+    syncSoon();
+  }
+
+  const soon = { waiting: false, again: false };
+
+  // Folds a burst of events into one refresh, and never stacks refreshes up.
+  function syncSoon() {
+    if (soon.waiting) {
+      soon.again = true;
+      return;
+    }
+    soon.waiting = true;
+    window.setTimeout(async function () {
+      soon.again = false;
+      if (state.authed && !document.hidden) {
+        await sync({ fresh: true });
+      }
+      soon.waiting = false;
+      if (soon.again) {
+        syncSoon();
+      }
+    }, 250);
+  }
+
+  function nodeForAgent(agentId) {
+    const m = state.model;
+    return m.byId.get("host:" + agentId) || m.byId.get("sapper:" + agentId) || null;
+  }
+
+  function nodeForTarget(target) {
+    const m = state.model;
+    const name = lower(target);
+    return (
+      m.hostByAgent.get(m.owners.get(name)) ||
+      m.targets.find(function (t) {
+        return lower(t.name) === name;
+      }) ||
+      null
+    );
+  }
+
+  function eventFailed(ev) {
+    return /fail|error|refus|reject/i.test(ev.detail || "");
+  }
+
+  // Heartbeats and inventories arrive all day and mean nothing on their own, so they stay out.
+  function describeEvent(ev) {
+    const agent = ev.agent_id ? nodeForAgent(ev.agent_id) : null;
+    const who = agent && agent.type === "host" ? agent.name : ev.agent_id || "";
+    const where = ev.target_host || who || "the fleet";
+    const node = nodeForTarget(ev.target_host) || agent;
+    const row = function (ico, tone, title) {
+      return { icon: ico, tone: tone, title: title, node: node ? node.id : "" };
+    };
+    switch (ev.type) {
+      case "job_enqueued":
+        return row("radar", "violet", "Audit queued for " + where);
+      case "schedule_triggered":
+        return row("repeat", "violet", "Scheduled audit started for " + where);
+      case "report_received":
+        return row("radar", "sky", "Report received for " + where);
+      case "finding_opened":
+        return row("alert", "rose", "Finding opened on " + where);
+      case "finding_resolved":
+        return row("check", "emerald", "Finding resolved on " + where);
+      case "task_dispatched":
+        return row("send", "violet", "Order sent to " + (who || where));
+      case "task_completed":
+        return eventFailed(ev) ? row("close", "rose", "Order failed on " + (who || where)) : row("check", "emerald", "Order finished on " + (who || where));
+      case "campaign_started":
+        return row("target", "violet", "Campaign started on " + where);
+      case "campaign_completed":
+        return row("target", "emerald", "Campaign finished on " + where);
+      default:
+        return null;
+    }
+  }
+
+  function logEvent(ev) {
+    const d = describeEvent(ev);
+    if (!d) {
+      return;
+    }
+    d.at = ev.timestamp && timeOf(ev.timestamp) ? ev.timestamp : new Date().toISOString();
+    d.detail = String(ev.detail || "").slice(0, 200);
+    state.events.unshift(d);
+    state.events.length = Math.min(state.events.length, 40);
+    state.note = d;
+    window.setTimeout(function () {
+      if (state.note === d) {
+        state.note = null;
+        quietly(renderTray);
+      }
+    }, 6000);
+    quietly(renderTray);
+    tickAges();
   }
 
   /* ---------------------------------------------------------------- *
@@ -716,6 +1043,14 @@
         subject: f.source_cidr === "0.0.0.0/0" || f.source_cidr === "::/0" ? "" : "from " + f.source_cidr,
       };
     }
+    if (action === REVOKE && p.revoke_firewall_rule) {
+      const rule = describeOrder(FIREWALL, { apply_firewall_rule: p.revoke_firewall_rule });
+      return { icon: "undo", title: "Roll back “" + rule.title + "”", subject: rule.subject };
+    }
+    if (action === MANAGE && p.manage_service) {
+      const verb = { reload: "Reload ", restart: "Restart ", stop: "Stop " }[p.manage_service.operation] || "Manage ";
+      return { icon: "power", title: verb + p.manage_service.unit_name, subject: "" };
+    }
     if (action === RELOAD && p.reload_service) {
       return { icon: "reload", title: "Reload " + p.reload_service.unit_name, subject: "" };
     }
@@ -769,6 +1104,7 @@
       params: t.parameters || {},
       status: status,
       tone: tone,
+      applied: applied,
       inFlight: (rec.status === "queued" && !expired) || (rec.status === "dispatched" && !stale),
       detail: rec.result_detail || "",
       created: rec.created_at,
@@ -814,6 +1150,14 @@
     const units = ((host.caps && host.caps.services) || []).filter(function (u) {
       return RE_UNIT.test(u);
     });
+    if (isSSH(host, port)) {
+      // Debian calls it ssh, others sshd. Never fall back to some unrelated service.
+      return (
+        units.find(function (u) {
+          return RE_SSH_UNIT.test(u);
+        }) || ""
+      );
+    }
     const p = tcpPort(host, port);
     const match =
       p &&
@@ -831,15 +1175,70 @@
   function describeFinding(f) {
     switch (f.rule) {
       case "unintended_public_port":
-        return { title: "Exposed Port", icon: "alert", tone: "rose", source: f.owner ? "both" : "outside", direct: true };
+        return { title: "Exposed Port", kind: "Network", icon: "alert", tone: "rose", source: f.owner ? "both" : "outside", direct: true };
       case "tls_cert_expiry":
-        return { title: "Expiring Certificate", icon: "cert", tone: f.severity === "CRITICAL" ? "rose" : "amber", source: "outside", direct: false };
+        return { title: "Expiring Certificate", kind: "TLS", icon: "cert", tone: f.severity === "CRITICAL" ? "rose" : "amber", source: "outside", direct: false, fix: "Renew the certificate on the host" };
       case "tls_protocol":
-        return { title: "Untrusted / Weak TLS", icon: "unlock", tone: "amber", source: "outside", direct: false };
+        return { title: "Untrusted / Weak TLS", kind: "TLS", icon: "unlock", tone: "amber", source: "outside", direct: false };
       case "http_security_headers":
-        return { title: "Missing HTTP Headers", icon: "headers", tone: "amber", source: "outside", direct: false };
+        return { title: "Missing HTTP Headers", kind: "Web", icon: "headers", tone: "amber", source: "outside", direct: false };
+      case "exposed_sensitive_path":
+        return {
+          title: "Private File Is Public",
+          kind: "Web",
+          icon: "file",
+          tone: "rose",
+          source: "outside",
+          direct: false,
+          hint: "Anyone can download it. Treat every password or key in it as leaked and replace them.",
+          fix: "Move the file out of the web root, or deny the path in the server config",
+        };
+      case "cors_misconfig":
+        return {
+          title: "Any Site Can Read Signed-in Data",
+          kind: "Web",
+          icon: "globe",
+          tone: "rose",
+          source: "outside",
+          direct: false,
+          hint: "CORS accepts every origin and also allows credentials, so a hostile page can act as a signed-in visitor.",
+          fix: "List the exact origins you trust, or stop sending Access-Control-Allow-Credentials",
+        };
+      case "insecure_cookie":
+        return {
+          title: "Unprotected Cookie",
+          kind: "Web",
+          icon: "cookie",
+          tone: "amber",
+          source: "outside",
+          direct: false,
+          hint: "Without Secure and HttpOnly, a session cookie can be read on the network or by a script.",
+          fix: "Set Secure, HttpOnly and SameSite on the cookie",
+        };
+      case "ssh_root_login_exposed":
+        return {
+          title: "Root Can Sign In Over SSH",
+          kind: "SSH",
+          icon: "terminal",
+          tone: "rose",
+          source: "both",
+          direct: false,
+          hint: "SSH answers from outside and sshd accepts root. Check that another admin account can sign in before you change this.",
+          fix: "Set PermitRootLogin no in sshd_config",
+        };
+      case "ssh_password_auth_exposed":
+        return {
+          title: "SSH Accepts Passwords",
+          kind: "SSH",
+          icon: "terminal",
+          tone: "amber",
+          source: "both",
+          direct: false,
+          hint: "SSH answers from outside and passwords can be guessed. Check that your key works before you turn them off.",
+          fix: "Set PasswordAuthentication no in sshd_config",
+        };
       default:
-        return { title: f.title || "Configuration drift", icon: "drift", tone: "amber", source: "outside", direct: false };
+        return { title: f.title || "Configuration drift", kind: "Config", icon: "drift", tone: "amber", source: "outside", direct: false };
     }
   }
 
@@ -877,6 +1276,19 @@
     return { target_agent_id: agentId, action: RELOAD, parameters: { reload_service: { unit_name: unit } }, ttl_seconds: 300 };
   }
 
+  // Undoes exactly the rule an earlier order applied.
+  function rollbackPayload(o) {
+    const f = o.params.apply_firewall_rule;
+    return {
+      target_agent_id: o.agentId,
+      action: REVOKE,
+      parameters: {
+        revoke_firewall_rule: { direction: f.direction, decision: f.decision, protocol: f.protocol, source_cidr: f.source_cidr, port: Number(f.port) },
+      },
+      ttl_seconds: 300,
+    };
+  }
+
   function validPort(n) {
     return Number.isInteger(n) && n >= 1 && n <= 65535;
   }
@@ -889,8 +1301,8 @@
       return "";
     }
     let args = "";
-    if (payload.action === FIREWALL) {
-      const f = p.apply_firewall_rule;
+    if (payload.action === FIREWALL || payload.action === REVOKE) {
+      const f = p.apply_firewall_rule || p.revoke_firewall_rule;
       if (!RE_CIDR.test(f.source_cidr) || !validPort(f.port)) {
         return "";
       }
@@ -905,6 +1317,12 @@
         return "";
       }
       args = " -unit " + p.reload_service.unit_name;
+    } else if (payload.action === MANAGE) {
+      const m = p.manage_service;
+      if (!RE_UNIT.test(m.unit_name) || ["reload", "restart", "stop"].indexOf(m.operation) === -1) {
+        return "";
+      }
+      args = " -unit " + m.unit_name + " -op " + m.operation;
     } else {
       if (!RE_PKG.test(p.update_package.package_name) || !RE_VER.test(p.update_package.target_version)) {
         return "";
@@ -972,6 +1390,47 @@
     return h`<button type="button" class="btn btn-sm" data-act="${live ? "reload" : "copy-reload"}" data-agent="${host.agentId}" data-unit="${unit}" data-fk="${where}-reload-${host.agentId}-${port}" title="${unit}" ${busy ? "disabled" : ""}>${icon(live ? "reload" : "copy")}${live ? "Reload " + unit : "Copy reload command"}</button>`;
   }
 
+  // Offered on a firewall rule that was applied, until something has undone it.
+  function rollbackControl(o) {
+    if (o.action !== FIREWALL || !o.applied || !o.params.apply_firewall_rule) {
+      return "";
+    }
+    const same = JSON.stringify(rollbackPayload(o).parameters.revoke_firewall_rule);
+    const undone = state.model.orders.filter(function (x) {
+      const r = x.params.revoke_firewall_rule;
+      return (
+        r &&
+        x.agentId === o.agentId &&
+        x.createdAt >= o.createdAt &&
+        JSON.stringify(rollbackPayload({ agentId: x.agentId, params: { apply_firewall_rule: r } }).parameters.revoke_firewall_rule) === same
+      );
+    });
+    if (
+      undone.some(function (x) {
+        return x.inFlight;
+      })
+    ) {
+      return h`<span class="badge tone-violet"><span class="spinner"></span>Rollback queued</span>`;
+    }
+    if (
+      undone.some(function (x) {
+        return x.applied;
+      })
+    ) {
+      return badge("muted", "Rolled back", "", "undo");
+    }
+    const host = state.model.hostByAgent.get(o.agentId);
+    if (host && host.caps && host.caps.readOnly) {
+      return readOnlyBadge();
+    }
+    const port = Number(o.params.apply_firewall_rule.port);
+    if (host && host.caps && host.caps.ports.indexOf(port) === -1) {
+      return badge("amber", "Not in host allowlist", "Add " + port + " to allowed_firewall_ports in this machine's starfort config to roll this back", "drift");
+    }
+    const live = state.canDispatch;
+    return h`<button type="button" class="btn btn-sm" data-act="rollback" data-id="${o.id}" data-fk="rollback-${o.id}" title="${live ? "Sends an order that removes this rule" : "Fills in the command for you to sign"}" ${state.busy.has("rollback:" + o.id) ? "disabled" : ""}>${icon("undo")}Rollback</button>`;
+  }
+
   async function dispatch(payload, busyKey) {
     if (state.busy.has(busyKey)) {
       return;
@@ -998,16 +1457,32 @@
     toast(err.message || "Request failed", "error");
   }
 
-  // Blocking SSH can cut off the only way in, so it always asks first.
-  function guardedDispatch(payload, busyKey) {
-    const f = payload.parameters.apply_firewall_rule;
+  // Why an order could cut off SSH, or "" when it cannot.
+  function sshRisk(payload) {
+    const p = payload.parameters;
     const host = state.model.hostByAgent.get(payload.target_agent_id);
-    if (f && f.decision === "deny" && f.protocol === "tcp" && isSSH(host, f.port)) {
+    const name = host ? host.name : payload.target_agent_id;
+    const block = p.apply_firewall_rule;
+    const undo = p.revoke_firewall_rule;
+    const svc = p.manage_service;
+    if (block && block.decision === "deny" && block.protocol === "tcp" && isSSH(host, block.port)) {
+      return "Port " + block.port + " carries SSH on " + name + ". Blocking it " + (block.direction === "outbound" ? "to " : "from ") + block.source_cidr + " can lock you out.";
+    }
+    if (undo && undo.decision === "allow" && undo.protocol === "tcp" && isSSH(host, undo.port)) {
+      return "The rule you are removing lets SSH through port " + undo.port + " on " + name + ". Without it you can be locked out.";
+    }
+    if (svc && svc.operation === "stop" && RE_SSH_UNIT.test(svc.unit_name)) {
+      return "Stopping " + svc.unit_name + " ends SSH access to " + name + " until something starts it again.";
+    }
+    return "";
+  }
+
+  // Losing SSH can mean losing the only way in, so it always asks first.
+  function guardedDispatch(payload, busyKey) {
+    const risk = sshRisk(payload);
+    if (risk) {
       state.pendingGuard = { payload: payload, busyKey: busyKey };
-      $("ssh-guard-desc").textContent =
-        "Port " + f.port + " carries SSH on " + (host ? host.name : payload.target_agent_id) +
-        ". Blocking it " + (f.direction === "outbound" ? "to " : "from ") + f.source_cidr +
-        " can lock you out. Go on only if you have console access or another way in.";
+      $("ssh-guard-desc").textContent = risk + " Go on only if you have console access or another way in.";
       $("ssh-guard-modal").showModal();
       return;
     }
@@ -1073,11 +1548,33 @@
     );
   }
 
-  function postAudit(target, ports, tls, http) {
-    return api(API + "/jobs", {
-      method: "POST",
-      body: { job_id: newJobId(), target_host: target, ports: ports, check_tls: tls, check_http_headers: http },
-    });
+  function postAudit(target, ports, checks) {
+    return api(API + "/jobs", { method: "POST", body: Object.assign({ job_id: newJobId(), target_host: target, ports: ports }, checks) });
+  }
+
+  const PATH_RULES = ["exposed_sensitive_path"];
+  const SSH_RULES = ["ssh_root_login_exposed", "ssh_password_auth_exposed"];
+
+  // A repeat audit keeps the deeper checks this target already had, so its findings can clear.
+  function checksFor(target) {
+    const same = function (t) {
+      return lower(t) === lower(target);
+    };
+    const had = function (flag, rules) {
+      return (
+        state.data.jobs.some(function (j) {
+          return j.job && j.job[flag] && same(j.job.target_host);
+        }) ||
+        state.model.open.some(function (f) {
+          return rules.indexOf(f.rule) !== -1 && same(f.target_host);
+        })
+      );
+    };
+    return { check_tls: true, check_http_headers: true, check_http_paths: had("check_http_paths", PATH_RULES), check_ssh: had("check_ssh", SSH_RULES) };
+  }
+
+  function checkNames(x) {
+    return [x.check_tls && "TLS", x.check_http_headers && "HTTP", x.check_http_paths && "Paths", x.check_ssh && "SSH"].filter(Boolean);
   }
 
   // Everything worth probing again: last probe, policy, and what the machine listens on.
@@ -1130,7 +1627,7 @@
     }
     try {
       for (const t of ready) {
-        await postAudit(t, portsToAudit(t), true, true);
+        await postAudit(t, portsToAudit(t), checksFor(t));
       }
       toast("Audit queued for " + ready.join(", "));
       await sync({ fresh: true });
@@ -1146,7 +1643,7 @@
   function portChip(p, nodeId) {
     const k = PORT_KINDS[p.kind];
     const label = ":" + p.port + (p.proto === "udp" ? " udp" : "") + (p.kind === "loopback" ? " local" : "");
-    const tip = [k.label, p.process, p.drift && p.kind === "exposure" ? "also has TLS or header drift" : ""].filter(Boolean).join(", ");
+    const tip = [k.label, p.process, p.drift && p.kind === "exposure" ? "also has other open issues" : ""].filter(Boolean).join(", ");
     return h`<button type="button" class="chip tone-${k.tone}" data-act="open-port" data-id="${nodeId}" data-port="${p.key}" data-fk="chip-${nodeId}-${p.key}" title="${tip}" aria-label="Port ${p.port} ${p.proto}, ${tip}">${icon(k.icon)}<span>${label}</span></button>`;
   }
 
@@ -1182,7 +1679,7 @@
         <div class="order-meta">${hostLink(o.agentId)}<span class="tone-text-${o.tone}">${o.status}</span></div>
         ${stepsHTML(o.steps)}
         ${!compact && o.detail ? h`<p class="order-detail mono">${o.detail}</p>` : ""}
-        ${compact ? "" : h`<p class="order-id mono">${o.id}</p>`}
+        ${compact ? "" : h`<div class="order-foot"><span class="order-id mono">${o.id}</span>${rollbackControl(o)}</div>`}
       </div>
     </li>`;
   }
@@ -1195,7 +1692,7 @@
       <span class="order-icon tone-${done ? "sky" : "violet"}">${icon("radar")}</span>
       <div class="order-main">
         <div class="order-top"><b>${rec.triggered_by_task_id ? "Re-check" : "Audit"} <span class="mono">${j.target_host}</span></b><span class="push">${ago(rec.created_at)}</span></div>
-        <div class="order-meta"><span>${plural((j.ports || []).length, "port")}</span><span>${rec.leased_by || (done ? "" : "Waiting for a sapper")}</span></div>
+        <div class="order-meta"><span>${plural((j.ports || []).length, "port")}</span><span>${checkNames(j).join(", ")}</span><span>${rec.leased_by || (done ? "" : "Waiting for a sapper")}</span></div>
         ${stepsHTML([
           { label: "Queued", state: "done" },
           { label: "Probing", state: done ? "done" : leased ? "active" : "todo" },
@@ -1243,7 +1740,7 @@
       controls = host ? [blockControl(host, p, where), allowControl(host, p, where)] : "";
     } else if (open) {
       path = "Host fix + starfort reload";
-      steps = [f.rule === "tls_cert_expiry" ? "Renew the certificate on the host" : "Fix the config on the host", "Reload the service", "Sapper re-checks"];
+      steps = [d.fix || "Fix the config on the host", "Reload the service", "Sapper re-checks"];
       controls = host ? reloadControl(host, f.port, where) : "";
     }
     return h`<article class="finding ${open ? "" : "is-resolved"}">
@@ -1251,7 +1748,8 @@
       <div class="finding-main">
         <div class="finding-top"><h3>${d.title}</h3><span class="mono endpoint">${endpointText(f.target_host, f.port)}</span><span class="push">${open ? h`seen ${ago(f.last_seen_at)}` : h`resolved ${ago(f.resolved_at || f.last_seen_at)}`}</span></div>
         <p class="finding-desc">${f.description}</p>
-        <div class="finding-foot">${sourceTag(d.source)}${path ? h`<span class="path-kind">${path}</span>` : ""}</div>
+        ${open && d.hint ? h`<p class="finding-desc finding-hint">${d.hint}</p>` : ""}
+        <div class="finding-foot">${badge("muted", d.kind)}${sourceTag(d.source)}${path ? h`<span class="path-kind">${path}</span>` : ""}</div>
         ${steps.length ? h`<ol class="path-steps">${steps.map(function (s) {
           return h`<li>${s}</li>`;
         })}</ol>` : ""}
@@ -1279,7 +1777,7 @@
       state.selected = "";
     }
     renderShell();
-    ({ topology: renderArchitecture, findings: renderFindings, posture: renderEndpoints, remediation: renderOrders, access: renderAccess })[state.view]();
+    ({ topology: renderArchitecture, findings: renderFindings, campaigns: renderCampaigns, posture: renderEndpoints, remediation: renderOrders, automation: renderAutomation, access: renderAccess })[state.view]();
     renderInspector();
     tickAges();
   }
@@ -1300,6 +1798,9 @@
     const flying = state.model.inFlight.length;
     $("tab-orders-count").hidden = !flying;
     setText($("tab-orders-count"), String(flying));
+    const running = state.data.campaigns.filter(isRunning).length;
+    $("tab-campaigns-count").hidden = !running;
+    setText($("tab-campaigns-count"), String(running));
 
     const pill = $("control-mode-badge");
     pill.classList.toggle("is-active", state.canDispatch);
@@ -1307,13 +1808,18 @@
     setHTML($("control-mode-icon"), icon(state.canDispatch ? "bolt" : "lock"));
     setText($("control-mode-text"), state.canDispatch ? "Active control" : "Offline signing");
 
-    $("sync-dot").className = "dot " + (state.syncError ? "dot-amber" : state.lastSync ? "dot-emerald is-pulsing" : "dot-muted");
-    $("sync-btn").title = state.syncError
-      ? "Not syncing: " + state.syncError
-      : state.lastSync
-        ? "Live. Last synced " + new Date(state.lastSync).toLocaleTimeString()
-        : "Not synced yet";
-    setText($("sync-text"), state.syncError ? "Retry" : "Sync");
+    const live = stream.status === "live" && !state.syncError;
+    const label = !state.lastSync || (!state.syncError && (stream.status === "off" || stream.status === "connecting")) ? "Connecting" : live ? "Live · SSE" : state.syncError || stream.status === "retry" ? "Reconnecting" : "Polling";
+    $("sync-dot").className = "dot " + (live ? "dot-emerald is-pulsing" : state.lastSync && label !== "Connecting" ? "dot-amber" : "dot-muted");
+    setText($("sync-text"), label);
+    const note = {
+      "Live · SSE": "Updates arrive as they happen.",
+      Reconnecting: state.syncError ? "Not syncing: " + state.syncError + "." : "The live feed dropped. Checking for changes every few seconds until it is back.",
+      Polling: "The live feed is unavailable. Checking for changes every few seconds.",
+      Connecting: "Opening the live feed.",
+    }[label];
+    $("sync-btn").title = note + (state.lastSync ? " Last synced " + new Date(state.lastSync).toLocaleTimeString() + "." : "") + " Click to sync now.";
+    setAttr($("sync-btn"), "aria-label", label + ". Sync now");
   }
 
   function setView(view, keepHash) {
@@ -1326,6 +1832,10 @@
     }
     hideTip();
     render();
+    const tab = document.querySelector(".tab.is-active");
+    if (tab) {
+      tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 
   /* ---------------------------------------------------------------- *
@@ -1748,6 +2258,17 @@
 
   function drawEdges() {
     const edges = buildEdges();
+    canvas.edges = new Map(
+      edges.map(function (e) {
+        return [e.id, e];
+      })
+    );
+    $("layer-pulses").querySelectorAll("[data-edge]").forEach(function (el) {
+      const e = canvas.edges.get(el.getAttribute("data-edge"));
+      if (e) {
+        setAttr(el, "d", e.d); // packets in flight follow a card being dragged
+      }
+    });
     const focus = canvas.hovered || state.selected;
     const tracing = canvas.nodes.has(focus) && focus !== "server";
     const focusClass = function (e) {
@@ -1833,6 +2354,110 @@
         fitView(!first);
       }
     }
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Architecture: event packets
+   * ---------------------------------------------------------------- */
+
+  const MAX_PACKETS = 14;
+
+  // One event becomes hops along real connections and a ring where each one lands.
+  function planEvent(ev) {
+    const m = state.model;
+    const agent = ev.agent_id ? nodeForAgent(ev.agent_id) : null;
+    const target = nodeForTarget(ev.target_host);
+    const host = target || (agent && agent.type === "host" ? agent : null);
+    const pull = function (n, opts) {
+      return Object.assign({ edge: "pull:" + n.id }, opts);
+    };
+    const probes = Array.from(canvas.edges.values()).filter(function (e) {
+      return host && e.id.indexOf("probe:") === 0 && e.nodes[1] === host.id && (!agent || agent.type !== "sapper" || e.nodes[0] === agent.id);
+    });
+    const probe = function (back) {
+      return probes.map(function (e) {
+        return { edge: e.id, back: back };
+      });
+    };
+    const sappers = m.sappers.filter(function (s) {
+      return isOnline(s.seen);
+    });
+
+    switch (ev.type) {
+      case "job_enqueued":
+      case "schedule_triggered":
+        return {
+          tone: "violet",
+          hops: sappers.map(function (s) {
+            return pull(s, { back: true });
+          }),
+          rings: ["server"],
+          late: sappers.map(function (s) {
+            return s.id;
+          }),
+        };
+      case "report_received": {
+        const from = agent && agent.type === "sapper" ? [pull(agent, { late: probes.length > 0 })] : [];
+        return { tone: "sky", hops: probe(true).concat(from), rings: host ? [host.id] : [], late: ["server"] };
+      }
+      case "task_dispatched":
+        return host && { tone: "violet", hops: [pull(host, { back: true })], rings: ["server"], late: [host.id] };
+      case "task_completed":
+        return host && { tone: eventFailed(ev) ? "rose" : "emerald", hops: [pull(host)], rings: [host.id], late: ["server"] };
+      case "finding_opened":
+        return host && { tone: "rose", hops: probe(false), rings: [], late: [host.id] };
+      case "finding_resolved":
+        return host && { tone: "emerald", hops: probe(false), rings: [], late: [host.id] };
+      case "campaign_started":
+        return { tone: "violet", hops: [], rings: ["server"].concat(host ? [host.id] : []), late: [] };
+      case "campaign_completed":
+        return {
+          tone: "emerald",
+          hops: (host && host.type === "host" ? [pull(host)] : []).concat(
+            sappers.map(function (s) {
+              return pull(s);
+            })
+          ),
+          rings: [],
+          late: ["server"],
+        };
+      default:
+        return null;
+    }
+  }
+
+  function animateEvent(ev) {
+    if (!canvasShown() || document.hidden || !state.loaded) {
+      return;
+    }
+    const plan = planEvent(ev);
+    const layer = $("layer-pulses");
+    if (!plan || layer.childElementCount >= MAX_PACKETS) {
+      return;
+    }
+    const still = reducedMotion.matches;
+    const ring = function (id, late) {
+      const n = canvas.nodes.get(id);
+      return n ? h`<rect class="ring ${late && !still ? "is-late" : ""}" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12"/>` : "";
+    };
+    const hops = still
+      ? []
+      : plan.hops.map(function (hop) {
+          const e = canvas.edges.get(hop.edge);
+          const cls = (hop.back ? "is-back" : "") + (hop.late ? " is-late" : "");
+          return e ? h`<g class="packet ${cls}"><path class="packet-glow" pathLength="1000" data-edge="${e.id}" d="${e.d}"/><path class="packet-core" pathLength="1000" data-edge="${e.id}" d="${e.d}"/></g>` : "";
+        });
+    const rings = plan.rings.map(function (id) {
+      return ring(id, false);
+    });
+    const late = plan.late.map(function (id) {
+      return ring(id, true);
+    });
+    layer.insertAdjacentHTML("beforeend", toHTML(h`<g class="tone-${plan.tone} ${still ? "is-still" : ""}">${rings}${late}${hops}</g>`));
+    const el = layer.lastElementChild;
+    window.setTimeout(function () {
+      el.remove();
+    }, 2600);
   }
 
   /* ---------------------------------------------------------------- *
@@ -2250,6 +2875,9 @@
         return j.status !== "completed";
       }).length;
     setHTML($("tray-count"), running ? h`<span class="spinner"></span>${running} running` : "");
+    const note = !state.trayOpen && state.note;
+    setHTML($("tray-note"), note ? h`<span class="dot dot-tone tone-${note.tone}"></span><span class="tray-note-text">${note.title}</span>` : "");
+    $("tray").classList.toggle("has-note", Boolean(note));
     $("tray").classList.toggle("is-open", state.trayOpen);
     $("tray-toggle").setAttribute("aria-expanded", String(state.trayOpen));
     $("tray-body").hidden = !state.trayOpen;
@@ -2257,11 +2885,20 @@
       const t = timeline(12, true);
       setHTML(
         $("tray-body"),
-        t.total
-          ? h`<ul class="orders-list">${t.html}</ul><button type="button" class="tray-more" data-act="view" data-view="remediation">Open full trail</button>`
+        t.total || state.events.length
+          ? h`${feedHTML()}<ul class="orders-list">${t.html}</ul><button type="button" class="tray-more" data-act="view" data-view="remediation">Open full trail</button>`
           : empty("activity", "Nothing has run yet", "Orders and audits show up here with each step they reach.")
       );
     }
+  }
+
+  function feedHTML() {
+    if (!state.events.length) {
+      return "";
+    }
+    return h`<ul class="feed" aria-label="Live events">${state.events.slice(0, 8).map(function (e, i) {
+      return h`<li class="feed-row"><span class="feed-icon tone-text-${e.tone}">${icon(e.icon)}</span><span class="feed-main">${e.node && state.model.byId.has(e.node) ? h`<button type="button" class="link host-name" data-act="select" data-id="${e.node}" data-fk="feed-${i}">${e.title}</button>` : h`<span>${e.title}</span>`}${e.detail ? h`<span class="feed-detail">${e.detail}</span>` : ""}</span>${ago(e.at)}</li>`;
+    })}</ul>`;
   }
 
   /* ---------------------------------------------------------------- *
@@ -2357,6 +2994,31 @@
     return h`Not allowed <button type="button" class="link" data-act="allow" data-agent="${n.agentId}" data-port="${p.port}" data-target="${(p.outside && p.outside.target) || ""}" data-fk="row-on-${p.key}" aria-label="Allow port ${p.port} in policy">Allow</button>`;
   }
 
+  function hardeningHTML(n) {
+    const x = n.inventory && n.inventory.hardening;
+    if (!x) {
+      return n.inventory ? h`<p class="hint">This agent does not report host hardening yet.</p>` : "";
+    }
+    const ssh = x.ssh_config || {};
+    const root = lower(ssh.permit_root_login);
+    const pass = lower(ssh.password_authentication);
+    const sshOpen = n.ports.some(function (p) {
+      return isSSH(n, p.port) && p.outside && p.outside.reachable;
+    });
+    const updates = Number(x.pending_security_updates) || 0;
+    const suid = Number(x.unexpected_suid_count) || 0;
+    const facts = [
+      ["PermitRootLogin", !root ? "muted" : root === "no" ? "emerald" : root === "yes" ? "rose" : "amber", ssh.permit_root_login || "Not reported", root === "yes" ? "Root can sign in directly" : ""],
+      ["PasswordAuthentication", !pass ? "muted" : pass === "no" ? "emerald" : sshOpen ? "rose" : "amber", ssh.password_authentication || "Not reported", pass === "yes" && sshOpen ? "SSH is reachable from outside" : ""],
+      ["Firewall", x.firewall_active ? "emerald" : "rose", x.firewall_active ? "Active" + (x.firewall_backend_detected ? ", " + x.firewall_backend_detected : "") : "Not active", ""],
+      ["Security updates", updates ? "amber" : "emerald", updates ? updates + " pending" : "None pending", ""],
+    ].concat(suid ? [["Unexpected SUID files", "amber", String(suid), "Programs that run as root for any user"]] : []);
+    const marks = { emerald: "check", amber: "drift", rose: "alert", muted: "minus" };
+    return h`<section class="hardening" aria-labelledby="hardening-h"><h3 id="hardening-h">Hardening</h3><dl>${facts.map(function (f) {
+      return h`<div ${f[3] ? h`title="${f[3]}"` : ""}><dt>${f[0]}</dt><dd class="tone-text-${f[1]}">${icon(marks[f[1]])}${f[2]}</dd></div>`;
+    })}</dl></section>`;
+  }
+
   function hostPorts(n) {
     const targets = hostTargets(n);
     const draft = state.policyDraft;
@@ -2385,10 +3047,10 @@
         <div class="port-top"><span class="port-num mono">${icon(k.icon)}${p.port}${p.proto === "udp" ? "/udp" : ""}</span><span class="port-proc mono">${p.process}</span>${kindBadge(p)}</div>
         <dl class="port-facts"><div><dt>Inside</dt><dd>${insideText(p)}</dd></div><div><dt>Outside</dt><dd>${outsideText(p, n)}</dd></div><div><dt>Policy</dt><dd>${policyCell(n, p)}</dd></div></dl>
         ${p.kind === "exposure" ? h`<div class="actions actions-sm">${blockControl(n, p, "insp")}${allowControl(n, p, "insp")}</div>` : ""}
-        ${p.drift ? h`<button type="button" class="link port-more" data-act="insp-tab" data-tab="issues">See TLS and header issues on this port</button>` : ""}
+        ${p.drift ? h`<button type="button" class="link port-more" data-act="insp-tab" data-tab="issues">See open issues on this port</button>` : ""}
       </li>`;
     });
-    return h`${tools}${editor}${rows.length ? h`<ul class="port-list">${rows}</ul>` : empty("server", "No ports to show", n.inventory ? "This machine reports nothing listening." : "Its first inventory has not arrived yet.")}
+    return h`${tools}${editor}${hardeningHTML(n)}${rows.length ? h`<ul class="port-list">${rows}</ul>` : empty("server", "No ports to show", n.inventory ? "This machine reports nothing listening." : "Its first inventory has not arrived yet.")}
       ${ghosts.length ? h`<p class="hint">Policy also allows ${ghosts.join(", ")}, which nothing reported yet.</p>` : ""}`;
   }
 
@@ -2570,7 +3232,7 @@
         return false;
       }
       const host = state.model.hostByAgent.get(f.owner);
-      return !q || lower([describeFinding(f).title, f.target_host, f.port, f.owner, host && host.name, f.description].join(" ")).indexOf(q) !== -1;
+      return !q || lower([describeFinding(f).title, describeFinding(f).kind, f.target_host, f.port, f.owner, host && host.name, f.description].join(" ")).indexOf(q) !== -1;
     });
     const groups = new Map();
     sortFindings(list).forEach(function (f) {
@@ -2648,33 +3310,596 @@
     );
   }
 
-  function renderEndpoints() {
-    const rows = [];
-    state.data.reports.forEach(function (r) {
-      const tls = byPort(r.tls_findings);
-      const http = byPort(r.http_findings);
-      const owner = state.model.owners.get(lower(r.target_host));
-      sortNums(new Set([...tls.keys(), ...http.keys()])).forEach(function (port) {
-        const x = http.get(port);
-        rows.push(h`<tr>
-          <td data-label="Endpoint"><span class="mono endpoint">${endpointText(r.target_host, port)}</span><span class="row-sub">${owner ? hostLink(owner) : "Unmapped"} ${ago(r.audited_at)}</span></td>
+  const MATRIX_COLS = 4 + HEADERS.length;
+
+  // Problems too specific for a column: they get a line of their own under the endpoint.
+  function webIssues(x) {
+    const out = [];
+    if (x.cors_wildcard_credentials) {
+      out.push(h`<li>${badge("rose", "CORS wildcard + credentials", "", "globe")}<span>Any site can read this endpoint as a signed-in visitor.</span></li>`);
+    }
+    if ((x.insecure_cookies || []).length) {
+      out.push(h`<li>${badge("amber", "Insecure cookies", "", "cookie")}<span class="tags">${x.insecure_cookies.map(function (name) {
+        return h`<span class="tag mono">${name}</span>`;
+      })}</span></li>`);
+    }
+    (x.exposed_paths || []).forEach(function (e) {
+      out.push(h`<li>${badge("rose", "Exposed path", "", "file")}<span class="mono endpoint">${e.path}</span><span class="tag mono">${e.status_code}</span>${e.evidence ? h`<span class="mono evidence">${e.evidence}</span>` : ""}</li>`);
+    });
+    return out;
+  }
+
+  function endpointRows(r) {
+    const tls = byPort(r.tls_findings);
+    const http = byPort(r.http_findings);
+    const rows = sortNums(new Set([...tls.keys(), ...http.keys()])).map(function (port) {
+      const x = http.get(port);
+      const issues = x ? webIssues(x) : [];
+      return h`<tr class="${issues.length ? "has-issues" : ""}">
+          <td data-label="Endpoint"><span class="mono endpoint" title="${endpointText(r.target_host, port)}">:${port}</span></td>
           <td data-label="TLS">${tlsCell(tls.get(port))}</td>
           <td data-label="Certificate">${certCell(tls.get(port))}</td>
           ${HEADERS.map(function (spec) {
             return headerCell(x, spec);
           })}
           <td data-label="Server banner">${x && x.server_banner_exposed ? h`<span class="mono tone-text-amber">${x.server_banner}</span>` : h`<span class="faint">${x ? "Hidden" : "No HTTP"}</span>`}</td>
-        </tr>`);
-      });
+        </tr>${issues.length ? h`<tr class="row-wide row-issues"><td colspan="${MATRIX_COLS}"><ul class="issues">${issues}</ul></td></tr>` : ""}`;
     });
+    (r.ssh_findings || []).forEach(function (x) {
+      rows.push(h`<tr class="row-wide row-ssh"><td colspan="${MATRIX_COLS}"><span class="ssh-line"><span class="mono endpoint">:${x.port}</span>${badge("sky", "SSH" + (x.protocol_version ? " " + x.protocol_version : ""), "", "terminal")}<span class="mono evidence">${x.banner}</span></span></td></tr>`);
+    });
+    return rows;
+  }
+
+  function reachablePorts(r) {
+    return (r.port_results || [])
+      .filter(function (p) {
+        return p.reachable;
+      })
+      .map(function (p) {
+        return Number(p.port);
+      });
+  }
+
+  // What changed since the scan before, counting only ports both scans probed.
+  function scanChanges(cur, prev) {
+    if (!prev) {
+      return "";
+    }
+    const before = byPort(prev.port_results);
+    const moves = (cur.port_results || []).filter(function (p) {
+      const old = before.get(Number(p.port));
+      return old && Boolean(old.reachable) !== Boolean(p.reachable);
+    });
+    return moves.length
+      ? moves.map(function (p) {
+          return p.reachable ? badge("rose", ":" + p.port + " opened") : badge("emerald", ":" + p.port + " closed");
+        })
+      : h`<span class="faint">No port changes</span>`;
+  }
+
+  function historyHTML(target) {
+    const st = state.history.get(lower(target));
+    if (!st) {
+      return "";
+    }
+    let body;
+    if (st.error) {
+      body = h`<p class="form-error" role="alert">${st.error}</p>`;
+    } else if (!st.reports) {
+      body = h`<p class="hint loading"><span class="spinner"></span>Loading scan history</p>`;
+    } else if (!st.reports.length) {
+      body = h`<p class="hint">No earlier scans are stored for this target.</p>`;
+    } else {
+      body = h`<ol class="scans">${st.reports.map(function (r, i) {
+        const open = sortNums(reachablePorts(r));
+        const paths = (r.http_findings || []).reduce(function (n, x) {
+          return n + (x.exposed_paths || []).length;
+        }, 0);
+        return h`<li class="scan"><span class="scan-when">${ago(r.audited_at)}</span><span class="scan-main"><span>${open.length} of ${plural((r.port_results || []).length, "port")} reachable${open.length ? h` <span class="mono faint">${open.slice(0, 12).join(", ")}${open.length > 12 ? ", …" : ""}</span>` : ""}</span>${paths ? h`<span class="tone-text-rose">${plural(paths, "exposed path")}</span>` : ""}</span><span class="scan-diff">${i < st.reports.length - 1 ? scanChanges(r, st.reports[i + 1]) : h`<span class="faint">Oldest shown</span>`}</span><span class="mono faint scan-by">${r.agent_id}</span></li>`;
+      })}</ol>`;
+    }
+    return h`<tr class="row-wide row-history"><td colspan="${MATRIX_COLS}">${body}</td></tr>`;
+  }
+
+  async function loadHistory(target) {
+    const key = lower(target);
+    const st = state.history.get(key);
+    if (!st || st.loading) {
+      return;
+    }
+    st.loading = true;
+    try {
+      const res = await api(API + "/reports/history?target_host=" + encodeURIComponent(target) + "&limit=20");
+      st.reports = Array.isArray(res.reports) ? res.reports : [];
+      st.error = "";
+    } catch (err) {
+      if (err.status === 401) {
+        handleWriteError(err);
+        return;
+      }
+      st.error = err.status === 404 ? "This server does not keep scan history yet." : "Could not load the history: " + err.message;
+    }
+    st.loading = false;
+    if (state.history.get(key) === st && state.view === "posture") {
+      renderQuietly();
+    }
+  }
+
+  function refreshHistory(target) {
+    if (state.history.has(lower(target))) {
+      loadHistory(target);
+    }
+  }
+
+  function renderEndpoints() {
+    const groups = state.data.reports
+      .slice()
+      .sort(function (a, b) {
+        return a.target_host.localeCompare(b.target_host);
+      })
+      .map(function (r) {
+        const target = r.target_host;
+        const owner = state.model.owners.get(lower(target));
+        const rows = endpointRows(r);
+        const open = state.history.has(lower(target));
+        return h`<tbody>
+          <tr class="row-wide row-target"><td colspan="${MATRIX_COLS}"><div class="target-head">
+            <span class="target-name"><b class="mono">${target}</b><span class="row-sub">${owner ? hostLink(owner) : h`<span>Unmapped</span>`}<span>audited ${ago(r.audited_at)}</span></span></span>
+            <span class="actions actions-sm">
+              <button type="button" class="btn btn-sm" data-act="history" data-target="${target}" data-fk="history-${target}" aria-expanded="${String(open)}">${icon("clock")}History</button>
+              ${auditButton("audit-target", h`data-target="${target}"`, auditQueued(target), "Re-audit", "posture-audit-" + target)}
+            </span>
+          </div></td></tr>
+          ${historyHTML(target)}
+          ${rows.length ? rows : h`<tr class="row-wide"><td colspan="${MATRIX_COLS}"><span class="faint">No web or SSH service answered in the last audit.</span></td></tr>`}
+        </tbody>`;
+      });
     setHTML(
       $("posture-body"),
-      rows.length
+      groups.length
         ? h`<div class="table-wrap"><table class="table table-matrix"><thead><tr><th>Endpoint</th><th>TLS</th><th>Certificate</th>${HEADERS.map(function (spec) {
             return h`<th><abbr title="${spec[1]}">${spec[0]}</abbr></th>`;
-          })}<th>Server banner</th></tr></thead><tbody>${rows}</tbody></table></div><p class="hint">Point at a mark, or tab to it, to read the exact value sapper received.</p>`
-        : empty("lock", "No web endpoints seen yet", "Audit a target with TLS and header checks on to fill this in.", newAuditButton())
+          })}<th>Server banner</th></tr></thead>${groups}</table></div><p class="hint">Point at a mark, or tab to it, to read the exact value sapper received. Evidence is shown redacted.</p>`
+        : empty("lock", "No endpoints seen yet", "Audit a target with TLS and header checks on to fill this in.", newAuditButton())
     );
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Campaigns
+   * ---------------------------------------------------------------- */
+
+  const PLAYBOOKS = {
+    perimeter_exposure_drill: "Perimeter Exposure Drill",
+    tls_http_hardening: "TLS & HTTP Hardening",
+    ssh_bastion_audit: "SSH Bastion Audit",
+    full_purple_baseline: "Full Purple Baseline",
+  };
+
+  function isRunning(c) {
+    return c.status === "running";
+  }
+
+  function scoreTone(n) {
+    return n >= 80 ? "emerald" : n >= 50 ? "amber" : "rose";
+  }
+
+  function scoreRing(c) {
+    if (isRunning(c)) {
+      return h`<span class="score is-running"><svg viewBox="0 0 48 48" aria-hidden="true"><circle class="score-track" cx="24" cy="24" r="21"/><circle class="score-arc" cx="24" cy="24" r="21" pathLength="100" stroke-dasharray="26 100"/></svg><span class="sr-only">Running, no score yet</span></span>`;
+    }
+    const n = Math.max(0, Math.min(100, Math.round(Number(c.score) || 0)));
+    return h`<span class="score tone-${scoreTone(n)}"><svg viewBox="0 0 48 48" aria-hidden="true"><circle class="score-track" cx="24" cy="24" r="21"/>${n ? h`<circle class="score-arc" cx="24" cy="24" r="21" pathLength="100" stroke-dasharray="${n} 100"/>` : ""}</svg><b>${n}</b><span class="sr-only"> out of 100</span></span>`;
+  }
+
+  function teamChecks(c, team) {
+    return (c.checks || []).filter(function (x) {
+      return x.team === team;
+    });
+  }
+
+  function tally(checks) {
+    return (
+      checks.filter(function (x) {
+        return x.passed;
+      }).length +
+      " of " +
+      checks.length
+    );
+  }
+
+  function severityTone(sev) {
+    return { CRITICAL: "rose", HIGH: "rose", MEDIUM: "amber" }[String(sev || "").toUpperCase()] || "muted";
+  }
+
+  function teamHTML(c, team, title, ico) {
+    const checks = teamChecks(c, team).sort(function (a, b) {
+      return Number(a.passed) - Number(b.passed);
+    });
+    return h`<section class="team team-${team}"><h3>${icon(ico)}${title}<span class="push">${checks.length ? tally(checks) + " passed" : ""}</span></h3>${checks.length
+      ? h`<ul>${checks.map(function (x) {
+          return h`<li class="check-row"><div class="check-top"><span>${x.name}</span>${!x.passed && x.severity ? badge(severityTone(x.severity), String(x.severity).charAt(0).toUpperCase() + String(x.severity).slice(1).toLowerCase()) : ""}${x.passed ? badge("emerald", "Passed", "", "check") : badge("rose", "Failed", "", "close")}</div>${x.detail ? h`<p>${x.detail}</p>` : ""}</li>`;
+        })}</ul>`
+      : h`<p class="hint">${isRunning(c) ? "Waiting for results." : "This playbook ran no checks on this side."}</p>`}</section>`;
+  }
+
+  function durationText(ms) {
+    const sec = Math.max(1, Math.round(ms / 1000));
+    return sec < 90 ? sec + "s" : sec < 5400 ? Math.round(sec / 60) + " min" : Math.round(sec / 3600) + " h";
+  }
+
+  function campaignHTML(c) {
+    const id = c.campaign_id;
+    const open = state.openCampaigns.has(id);
+    const running = isRunning(c);
+    const status = running ? h`<span class="badge tone-violet"><span class="spinner"></span>Running</span>` : c.status === "failed" ? badge("rose", "Did not finish", "", "alert") : badge("emerald", "Completed", "", "check");
+    const red = teamChecks(c, "red");
+    const blue = teamChecks(c, "blue");
+    const took = !running && timeOf(c.completed_at) && timeOf(c.started_at) ? timeOf(c.completed_at) - timeOf(c.started_at) : 0;
+    const exportButton = function (format, label) {
+      return h`<button type="button" class="btn btn-sm" data-act="campaign-export" data-id="${id}" data-format="${format}" data-fk="export-${format}-${id}" ${running || state.busy.has("export:" + id + format) ? "disabled" : ""} title="${running ? "Ready when the exercise finishes" : ""}">${icon("download")}${label}</button>`;
+    };
+    return h`<article class="panel campaign">
+      <div class="campaign-row">
+        ${scoreRing(c)}
+        <div class="campaign-main">
+          <div class="campaign-top"><h3>${c.name || PLAYBOOKS[c.template] || "Exercise"}</h3>${status}</div>
+          <p class="campaign-meta"><span>${PLAYBOOKS[c.template] || c.template}</span><span class="mono">${c.target_host}</span>${c.agent_id ? hostLink(c.agent_id) : ""}${(c.ports || []).length ? h`<span title="${c.ports.join(", ")}">${plural(c.ports.length, "port")}</span>` : ""}<span>${ago(c.started_at)}${took ? ", took " + durationText(took) : ""}</span></p>
+          ${red.length || blue.length ? h`<p class="tallies">${red.length ? h`<span class="tally tally-red">${icon("radar")}Red ${tally(red)}</span>` : ""}${blue.length ? h`<span class="tally tally-blue">${icon("server")}Blue ${tally(blue)}</span>` : ""}</p>` : ""}
+        </div>
+        <div class="actions actions-sm">
+          <button type="button" class="btn btn-sm" data-act="campaign-toggle" data-id="${id}" data-fk="checks-${id}" aria-expanded="${String(open)}" aria-controls="checks-${id}">${open ? "Hide checks" : "Show checks"}</button>
+          ${exportButton("markdown", "Export Markdown")}${exportButton("json", "Export JSON")}
+        </div>
+      </div>
+      ${open ? h`<div id="checks-${id}" class="teams">${teamHTML(c, "red", "Red team · sapper", "radar")}${teamHTML(c, "blue", "Blue team · starfort", "server")}</div>` : ""}
+    </article>`;
+  }
+
+  function unsupported(what) {
+    return empty("drift", "Not available on this server", "Update vauban-server to use " + what + ".");
+  }
+
+  function renderLauncher() {
+    fillTargetList();
+    const sel = $("cmp-agent");
+    const target = $("cmp-target").value.trim();
+    const owner = state.model.hostByAgent.get(state.model.owners.get(lower(target)));
+    keepValue(sel, h`<option value="">${owner ? "Match from policy (" + owner.name + ")" : "Match from policy"}</option>${state.model.hosts.length ? hostOptions() : ""}`);
+    document.querySelectorAll(".playbook").forEach(function (c) {
+      const on = c.getAttribute("data-template") === state.playbook;
+      c.setAttribute("aria-checked", String(on));
+      c.tabIndex = on ? 0 : -1;
+    });
+    setAttr($("cmp-name"), "placeholder", PLAYBOOKS[state.playbook] + (target ? " on " + target : ""));
+    const off = state.unsupported.has("campaigns");
+    $("cmp-launch").disabled = off || state.busy.has("campaign");
+    const online = state.model.sappers.some(function (n) {
+      return isOnline(n.seen);
+    });
+    setText($("cmp-note"), !off && state.loaded && !online ? "No auditor is online. The exercise starts when a sapper checks in." : "");
+  }
+
+  function renderCampaigns() {
+    renderLauncher();
+    const list = state.data.campaigns.slice().sort(function (a, b) {
+      return Number(isRunning(b)) - Number(isRunning(a)) || timeOf(b.started_at) - timeOf(a.started_at);
+    });
+    setHTML(
+      $("campaigns-body"),
+      state.unsupported.has("campaigns")
+        ? unsupported("campaigns")
+        : list.length
+          ? h`<div class="campaigns">${list.slice(0, 50).map(campaignHTML)}</div>${list.length > 50 ? h`<p class="hint">Showing the latest 50 of ${list.length}.</p>` : ""}`
+          : empty("target", "No exercises yet", "Pick a playbook and a target you own. You get a score and a list of what held and what did not.")
+    );
+  }
+
+  async function submitCampaign() {
+    const form = $("campaign-form");
+    const targets = parseTargets($("cmp-target").value);
+    if (targets.length !== 1) {
+      throw new Error("Enter one hostname or IP address.");
+    }
+    const ports = parsePorts($("cmp-ports").value);
+    if (ports.length > MAX_PORTS) {
+      throw new Error("One exercise probes up to " + MAX_PORTS + " ports.");
+    }
+    const body = { name: $("cmp-name").value.trim() || PLAYBOOKS[state.playbook] + " on " + targets[0], template: state.playbook, target_host: targets[0] };
+    if ($("cmp-agent").value) {
+      body.agent_id = $("cmp-agent").value;
+    }
+    if (ports.length) {
+      body.ports = ports;
+    }
+    const res = await api(API + "/campaigns", { method: "POST", body: body });
+    if (res.campaign_id) {
+      state.openCampaigns.add(res.campaign_id);
+    }
+    form.reset();
+    toast(body.name + " launched");
+    await sync({ fresh: true });
+  }
+
+  // The report needs the Authorization header, so a plain link cannot fetch it.
+  async function exportCampaign(id, format) {
+    const key = "export:" + id + format;
+    if (state.busy.has(key)) {
+      return;
+    }
+    state.busy.add(key);
+    render();
+    try {
+      const resp = await fetch(API + "/campaigns/" + encodeURIComponent(id) + "/report?format=" + format, {
+        headers: { Authorization: "Bearer " + state.token },
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        const err = new Error("Could not export the report (" + resp.status + ")");
+        err.status = resp.status;
+        throw err;
+      }
+      const url = URL.createObjectURL(await resp.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "vauban-" + id.replace(/[^a-zA-Z0-9._-]/g, "_") + (format === "json" ? ".json" : ".md");
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(function () {
+        URL.revokeObjectURL(url);
+      }, 30000);
+    } catch (err) {
+      handleWriteError(err);
+    } finally {
+      state.busy.delete(key);
+      render();
+    }
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Automation
+   * ---------------------------------------------------------------- */
+
+  const INTERVALS = [60, 300, 900, 1800, 3600, 21600, 43200, 86400];
+
+  function intervalText(sec) {
+    const s = Number(sec) || 0;
+    if (s === 86400) return "Every day";
+    if (s === 3600) return "Every hour";
+    if (s === 60) return "Every minute";
+    if (s % 3600 === 0) return "Every " + s / 3600 + " hours";
+    if (s % 60 === 0) return "Every " + s / 60 + " min";
+    return "Every " + s + " s";
+  }
+
+  const HOOK_EVENTS = {
+    finding_opened: "Finding opens",
+    finding_resolved: "Finding resolved",
+    remediation_completed: "Order finishes",
+    campaign_completed: "Campaign finishes",
+  };
+
+  function scheduleHTML(x) {
+    const id = x.schedule_id;
+    const ports = x.ports || [];
+    const busy = state.busy.has("schedule:" + id);
+    return h`<li class="rule ${x.enabled ? "" : "is-paused"}">
+      <button type="button" class="switch" role="switch" aria-checked="${String(Boolean(x.enabled))}" aria-label="Audit ${x.target_host} on a timer" data-act="schedule-toggle" data-id="${id}" data-fk="sw-${id}" ${busy ? "disabled" : ""}><span></span></button>
+      <div class="rule-main">
+        <div class="rule-top"><b class="mono">${x.target_host}</b><span>${intervalText(x.interval_seconds)}</span></div>
+        <div class="chips">${checkNames(x).map(function (c) {
+          return badge("violet", c);
+        })}${ports.slice(0, 12).map(function (p) {
+          return h`<span class="tag mono">${p}</span>`;
+        })}${ports.length > 12 ? h`<span class="tag" title="${ports.join(", ")}">+${ports.length - 12} more</span>` : ""}</div>
+      </div>
+      <dl class="rule-times"><div><dt>Next run</dt><dd>${x.enabled ? until(x.next_run_at) : "Paused"}</dd></div><div><dt>Last run</dt><dd>${ago(x.last_run_at)}</dd></div></dl>
+      <div class="actions actions-sm">
+        <button type="button" class="btn btn-sm" data-act="schedule-edit" data-id="${id}" data-fk="edit-${id}">${icon("edit")}Edit</button>
+        <button type="button" class="icon-btn" data-act="schedule-delete" data-id="${id}" data-fk="del-${id}" aria-label="Delete the schedule for ${x.target_host}" title="Delete">${icon("trash")}</button>
+      </div>
+    </li>`;
+  }
+
+  function hookTone(status) {
+    return /\b2\d\d\b|\bok\b|success|delivered/i.test(status) && !/fail|error/i.test(status) ? "emerald" : "rose";
+  }
+
+  function webhookHTML(x) {
+    const id = x.webhook_id;
+    const busy = state.busy.has("webhook:" + id);
+    return h`<li class="rule ${x.enabled ? "" : "is-paused"}">
+      <span class="order-icon tone-violet">${icon("bell")}</span>
+      <div class="rule-main">
+        <div class="rule-top"><b>${x.name}</b>${x.has_secret ? badge("emerald", "HMAC signed", "Each delivery carries a signature made with your secret", "lock") : badge("muted", "Not signed")}${x.enabled ? "" : badge("muted", "Paused")}</div>
+        <p class="mono rule-url">${x.url}</p>
+        <div class="chips">${(x.events || []).map(function (e) {
+          return h`<span class="tag">${HOOK_EVENTS[e] || e}</span>`;
+        })}</div>
+      </div>
+      <dl class="rule-times"><div><dt>Last delivery</dt><dd>${timeOf(x.last_sent_at) ? ago(x.last_sent_at) : "None yet"}</dd></div>${x.last_status ? h`<div><dt>Result</dt><dd class="tone-text-${hookTone(x.last_status)}">${x.last_status}</dd></div>` : ""}</dl>
+      <div class="actions actions-sm">
+        <button type="button" class="btn btn-sm" data-act="webhook-test" data-id="${id}" data-fk="test-${id}" ${busy ? "disabled" : ""}>${busy ? h`<span class="spinner"></span>` : icon("send")}Test</button>
+        <button type="button" class="icon-btn" data-act="webhook-delete" data-id="${id}" data-fk="delh-${id}" aria-label="Delete ${x.name}" title="Delete">${icon("trash")}</button>
+      </div>
+    </li>`;
+  }
+
+  function byCreated(a, b) {
+    return timeOf(a.created_at) - timeOf(b.created_at);
+  }
+
+  function renderAutomation() {
+    const d = state.data;
+    $("schedule-new").disabled = state.unsupported.has("schedules");
+    $("webhook-new").disabled = state.unsupported.has("webhooks");
+    setHTML(
+      $("schedules-body"),
+      state.unsupported.has("schedules")
+        ? unsupported("recurring audits")
+        : d.schedules.length
+          ? h`<ul class="rule-list">${d.schedules.slice().sort(byCreated).map(scheduleHTML)}</ul>`
+          : empty("repeat", "No recurring audits", "Add one and Vauban spots a port that opens, or a certificate about to expire, without you asking.")
+    );
+    setHTML(
+      $("webhooks-body"),
+      state.unsupported.has("webhooks")
+        ? unsupported("alert webhooks")
+        : d.webhooks.length
+          ? h`<ul class="rule-list">${d.webhooks.slice().sort(byCreated).map(webhookHTML)}</ul>`
+          : empty("bell", "No webhooks", "Send findings and results to a chat channel, a ticket queue or your own service.")
+    );
+  }
+
+  function findSchedule(id) {
+    return state.data.schedules.find(function (x) {
+      return x.schedule_id === id;
+    });
+  }
+
+  function findWebhook(id) {
+    return state.data.webhooks.find(function (x) {
+      return x.webhook_id === id;
+    });
+  }
+
+  function scheduleBody(x) {
+    return {
+      target_host: x.target_host,
+      ports: x.ports || [],
+      interval_seconds: x.interval_seconds,
+      check_tls: Boolean(x.check_tls),
+      check_http_headers: Boolean(x.check_http_headers),
+      check_http_paths: Boolean(x.check_http_paths),
+      check_ssh: Boolean(x.check_ssh),
+      enabled: Boolean(x.enabled),
+    };
+  }
+
+  // One write at a time per item, then a refresh. The work returns what to tell the operator.
+  async function change(key, work) {
+    if (state.busy.has(key)) {
+      return;
+    }
+    state.busy.add(key);
+    render();
+    try {
+      const message = await work();
+      await sync({ fresh: true });
+      if (message) {
+        toast(message);
+      }
+    } catch (err) {
+      handleWriteError(err);
+    } finally {
+      state.busy.delete(key);
+      render();
+    }
+  }
+
+  function askDelete(title, text, run) {
+    state.pendingConfirm = run;
+    setText($("confirm-h"), title);
+    setText($("confirm-desc"), text);
+    $("confirm-modal").showModal();
+  }
+
+  function setChecks(prefix, x) {
+    $(prefix + "-tls").checked = Boolean(x.check_tls);
+    $(prefix + "-http").checked = Boolean(x.check_http_headers);
+    $(prefix + "-paths").checked = Boolean(x.check_http_paths);
+    $(prefix + "-ssh").checked = Boolean(x.check_ssh);
+  }
+
+  function readChecks(prefix) {
+    return {
+      check_tls: $(prefix + "-tls").checked,
+      check_http_headers: $(prefix + "-http").checked,
+      check_http_paths: $(prefix + "-paths").checked,
+      check_ssh: $(prefix + "-ssh").checked,
+    };
+  }
+
+  function openScheduleSheet(x) {
+    const cur = x || { target_host: "", ports: [], interval_seconds: 3600, check_tls: true, check_http_headers: true, enabled: true };
+    state.editSchedule = x ? x.schedule_id : "";
+    fillTargetList();
+    setText($("sheet-schedule-h"), x ? "Edit schedule" : "New schedule");
+    setHTML(
+      $("sch-interval"),
+      sortNums(new Set(INTERVALS.concat(cur.interval_seconds))).map(function (n) {
+        return h`<option value="${n}">${intervalText(n)}</option>`;
+      })
+    );
+    $("sch-interval").value = String(cur.interval_seconds);
+    $("sch-target").value = cur.target_host;
+    $("sch-ports").value = (cur.ports || []).join(", ");
+    $("sch-enabled").checked = Boolean(cur.enabled);
+    setChecks("sch", cur);
+    formError($("schedule-form"), "");
+    $("sheet-schedule").showModal();
+  }
+
+  function readTargetAndPorts(prefix) {
+    const targets = parseTargets($(prefix + "-target").value);
+    const ports = parsePorts($(prefix + "-ports").value);
+    if (targets.length !== 1) {
+      throw new Error("Enter one hostname or IP address.");
+    }
+    if (!ports.length || ports.length > MAX_PORTS) {
+      throw new Error(ports.length ? "One audit probes up to " + MAX_PORTS + " ports. Split this into several." : "Enter at least one port.");
+    }
+    return { target: targets[0], ports: ports };
+  }
+
+  async function submitSchedule() {
+    const id = state.editSchedule;
+    const t = readTargetAndPorts("sch");
+    const body = Object.assign({ target_host: t.target, ports: t.ports, interval_seconds: Number($("sch-interval").value) }, readChecks("sch"), { enabled: $("sch-enabled").checked });
+    await api(API + "/schedules" + (id ? "/" + encodeURIComponent(id) : ""), { method: id ? "PUT" : "POST", body: body });
+    toast(id ? "Schedule saved" : t.target + " is audited " + intervalText(body.interval_seconds).toLowerCase());
+    await sync({ fresh: true });
+  }
+
+  function openWebhookSheet() {
+    $("webhook-form").reset();
+    formError($("webhook-form"), "");
+    $("sheet-webhook").showModal();
+  }
+
+  async function submitWebhook() {
+    const name = $("hook-name").value.trim();
+    let url = $("hook-url").value.trim();
+    const events = Array.from($("hook-events").querySelectorAll("input:checked"), function (x) {
+      return x.value;
+    });
+    if (!name) {
+      throw new Error("Give the webhook a name.");
+    }
+    if (url && !/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+      url = "https:" + "//" + url;
+    }
+    let ok = false;
+    try {
+      const u = new URL(url);
+      ok = /^https?:$/.test(u.protocol) && Boolean(u.hostname) && !/\s/.test(url);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok) {
+      throw new Error("Enter the full web address that receives the alerts.");
+    }
+    if (!events.length) {
+      throw new Error("Choose at least one event to send.");
+    }
+    const body = { name: name, url: url, events: events, enabled: true };
+    if ($("hook-secret").value) {
+      body.secret = $("hook-secret").value;
+    }
+    await api(API + "/webhooks", { method: "POST", body: body });
+    toast(name + " added. Send a test to check it.");
+    await sync({ fresh: true });
   }
 
   /* ---------------------------------------------------------------- *
@@ -2689,13 +3914,22 @@
       : h`<option value="">No machines yet</option>`;
   }
 
-  function renderOrders() {
-    const sel = $("bld-agent");
+  // Refreshes a select's options without losing what the operator picked.
+  function keepValue(sel, options) {
     const before = sel.value;
-    setHTML(sel, hostOptions());
-    if (state.model.hostByAgent.has(before)) {
+    setHTML(sel, options);
+    if (
+      Array.from(sel.options).some(function (o) {
+        return o.value === before;
+      })
+    ) {
       sel.value = before;
     }
+  }
+
+  function renderOrders() {
+    const sel = $("bld-agent");
+    keepValue(sel, hostOptions());
     renderBuilder();
     const t = timeline(100, false);
     setHTML(
@@ -2709,7 +3943,9 @@
   // Per action: allowlist field, the form field a chip fills, its name in a sentence.
   const BUILDER = {
     [FIREWALL]: { list: "ports", field: "port", noun: "firewall ports" },
+    [REVOKE]: { list: "ports", field: "port", noun: "firewall ports" },
     [RELOAD]: { list: "services", field: "unit", noun: "services" },
+    [MANAGE]: { list: "services", field: "unit", noun: "services" },
     [UPDATE]: { list: "packages", field: "pkg", noun: "packages" },
   };
 
@@ -2725,19 +3961,21 @@
     let warn = "";
     let subject = val(BUILDER[state.bldAction].field);
 
-    if (state.bldAction === FIREWALL) {
+    if (state.bldAction === FIREWALL || state.bldAction === REVOKE) {
       subject = Number(subject);
-      payload.parameters.apply_firewall_rule = { direction: val("dir"), decision: val("decision"), protocol: val("proto"), source_cidr: val("cidr"), port: subject };
+      payload.parameters[state.bldAction === REVOKE ? "revoke_firewall_rule" : "apply_firewall_rule"] = { direction: val("dir"), decision: val("decision"), protocol: val("proto"), source_cidr: val("cidr"), port: subject };
       if (!validPort(subject)) {
         problem = "Enter a port from 1 to 65535.";
       } else if (!RE_CIDR.test(val("cidr"))) {
         problem = "Enter a source range such as 0.0.0.0/0 or 203.0.113.0/24.";
-      } else if (val("decision") === "deny" && val("proto") === "tcp" && isSSH(host, subject)) {
-        warn = "This port carries SSH. Blocking it can lock you out of the machine.";
       }
     } else if (state.bldAction === RELOAD) {
       payload.parameters.reload_service = { unit_name: subject };
       problem = RE_UNIT.test(subject) ? "" : "Enter a full unit name such as nginx.service.";
+    } else if (state.bldAction === MANAGE) {
+      payload.parameters.manage_service = { unit_name: subject, operation: state.bldOp };
+      problem = RE_UNIT.test(subject) ? "" : "Enter a full unit name such as nginx.service.";
+      warn = state.bldOp === "stop" ? subject + " stays down until something starts it again. A restart order does." : "";
     } else {
       payload.parameters.update_package = { package_name: subject, target_version: val("ver") };
       problem = !RE_PKG.test(subject) ? "Enter a package name." : !RE_VER.test(val("ver")) ? "Enter the exact version to move to. It starts with a digit." : "";
@@ -2745,6 +3983,7 @@
     if (!agent) {
       problem = "Enroll a starfort machine first.";
     }
+    warn = (problem ? "" : sshRisk(payload)) || warn;
     let refused = "";
     if (caps && caps.readOnly) {
       refused = "Host is read-only. It will refuse this order.";
@@ -2774,18 +4013,37 @@
     })}`;
   }
 
+  function prefillRollback(o) {
+    const f = rollbackPayload(o).parameters.revoke_firewall_rule;
+    state.bldAction = REVOKE;
+    setView("remediation");
+    $("bld-agent").value = o.agentId;
+    $("bld-decision").value = f.decision;
+    $("bld-port").value = String(f.port);
+    $("bld-proto").value = f.protocol;
+    $("bld-dir").value = f.direction;
+    $("bld-cidr").value = f.source_cidr;
+    renderBuilder();
+    $("sign-builder-card").scrollIntoView({ block: "nearest" });
+    $("bld-copy-btn").focus({ preventScroll: true });
+    toast("Rollback filled in. Copy the command and sign it on your workstation.");
+  }
+
   function renderBuilder() {
     const active = state.canDispatch;
     setText($("bld-title"), active ? "Action dispatcher" : "Offline sign builder");
     $("bld-mode").className = "badge tone-" + (active ? "violet" : "muted");
     setText($("bld-mode"), active ? "Server signs" : "You sign offline");
-    document.querySelectorAll(".action-card").forEach(function (c) {
+    document.querySelectorAll("#starfort-actions-key .action-card").forEach(function (c) {
       const on = c.getAttribute("data-action") === state.bldAction;
       c.setAttribute("aria-checked", String(on));
       c.tabIndex = on ? 0 : -1;
     });
-    $("bld-firewall").hidden = state.bldAction !== FIREWALL;
-    $("bld-service").hidden = state.bldAction !== RELOAD;
+    $("bld-firewall").hidden = state.bldAction !== FIREWALL && state.bldAction !== REVOKE;
+    setText($("bld-decision-label"), state.bldAction === REVOKE ? "The rule was set to" : "Verdict");
+    $("bld-service").hidden = state.bldAction !== RELOAD && state.bldAction !== MANAGE;
+    $("bld-op-field").hidden = state.bldAction !== MANAGE;
+    pressed("bld-op", "data-op", state.bldOp);
     $("bld-package").hidden = state.bldAction !== UPDATE;
     $("bld-key-field").hidden = active;
     $("bld-dispatch-btn").hidden = !active;
@@ -2890,7 +4148,7 @@
     return out;
   }
 
-  function openAuditSheet(target) {
+  function fillTargetList() {
     const known = state.data.reports.map(function (r) {
       return r.target_host;
     });
@@ -2907,9 +4165,16 @@
         return h`<option value="${t}"></option>`;
       })
     );
+  }
+
+  function openAuditSheet(target) {
+    fillTargetList();
     $("audit-form").reset();
     $("audit-target").value = target;
     $("audit-ports").value = target ? portsToAudit(target).join(", ") : "";
+    if (target) {
+      setChecks("audit", checksFor(target));
+    }
     formError($("audit-form"), "");
     $("sheet-audit").showModal();
   }
@@ -2952,7 +4217,10 @@
     btn.disabled = true;
     try {
       await work();
-      form.closest("dialog").close();
+      const dialog = form.closest("dialog");
+      if (dialog) {
+        dialog.close();
+      }
     } catch (err) {
       if (err.status === 401) {
         handleWriteError(err);
@@ -2965,16 +4233,9 @@
   }
 
   async function submitAudit() {
-    const targets = parseTargets($("audit-target").value);
-    const ports = parsePorts($("audit-ports").value);
-    if (targets.length !== 1) {
-      throw new Error("Enter one hostname or IP address.");
-    }
-    if (!ports.length || ports.length > MAX_PORTS) {
-      throw new Error(ports.length ? "One audit probes up to " + MAX_PORTS + " ports. Split this into several." : "Enter at least one port.");
-    }
-    await postAudit(targets[0], ports, $("audit-tls").checked, $("audit-http").checked);
-    toast("Audit queued for " + targets[0]);
+    const t = readTargetAndPorts("audit");
+    await postAudit(t.target, t.ports, readChecks("audit"));
+    toast("Audit queued for " + t.target);
     await sync({ fresh: true });
   }
 
@@ -3169,6 +4430,9 @@
       if (await sync({ fresh: true })) {
         toast("Fleet synced");
       }
+      if (state.authed && (stream.status === "retry" || stream.status === "polling")) {
+        openStream();
+      }
     },
     "sign-out": () => signOut(""),
     "search-open": openSearch,
@@ -3264,6 +4528,90 @@
     "bld-fill": function (el) {
       $("bld-" + attr(el, "field")).value = attr(el, "value");
       renderBuilder();
+    },
+    "bld-op": function (el) {
+      state.bldOp = attr(el, "op");
+      renderBuilder();
+    },
+    rollback: function (el) {
+      const o = state.model.orders.find(function (x) {
+        return x.id === attr(el, "id");
+      });
+      if (!o) {
+        return;
+      }
+      if (state.canDispatch) {
+        guardedDispatch(rollbackPayload(o), "rollback:" + o.id);
+      } else {
+        prefillRollback(o);
+      }
+    },
+    history: function (el) {
+      const target = attr(el, "target");
+      if (!state.history.delete(lower(target))) {
+        state.history.set(lower(target), { loading: false, error: "", reports: null });
+        loadHistory(target);
+      }
+      render();
+    },
+    playbook: function (el) {
+      state.playbook = attr(el, "template");
+      renderLauncher();
+    },
+    "campaign-toggle": function (el) {
+      const id = attr(el, "id");
+      if (!state.openCampaigns.delete(id)) {
+        state.openCampaigns.add(id);
+      }
+      render();
+    },
+    "campaign-export": (el) => exportCampaign(attr(el, "id"), attr(el, "format")),
+    "schedule-open": () => openScheduleSheet(null),
+    "schedule-edit": (el) => openScheduleSheet(findSchedule(attr(el, "id"))),
+    "schedule-toggle": function (el) {
+      const x = findSchedule(attr(el, "id"));
+      const on = !x.enabled;
+      change("schedule:" + x.schedule_id, async function () {
+        await api(API + "/schedules/" + encodeURIComponent(x.schedule_id), { method: "PUT", body: Object.assign(scheduleBody(x), { enabled: on }) });
+        return on ? x.target_host + " is audited " + intervalText(x.interval_seconds).toLowerCase() : "Schedule for " + x.target_host + " paused";
+      });
+    },
+    "schedule-delete": function (el) {
+      const x = findSchedule(attr(el, "id"));
+      askDelete("Delete this schedule?", x.target_host + " will no longer be audited " + intervalText(x.interval_seconds).toLowerCase() + ". Past reports are kept.", function () {
+        change("schedule:" + x.schedule_id, async function () {
+          await api(API + "/schedules/" + encodeURIComponent(x.schedule_id), { method: "DELETE" });
+          return "Schedule deleted";
+        });
+      });
+    },
+    "webhook-open": openWebhookSheet,
+    "webhook-test": function (el) {
+      const x = findWebhook(attr(el, "id"));
+      change("webhook:" + x.webhook_id, async function () {
+        const res = await api(API + "/webhooks/" + encodeURIComponent(x.webhook_id) + "/test", { method: "POST" });
+        if (res.ok === false) {
+          toast(x.name + " did not accept the test" + (res.status ? ": " + res.status : ""), "error");
+          return "";
+        }
+        return "Test delivered to " + x.name;
+      });
+    },
+    "webhook-delete": function (el) {
+      const x = findWebhook(attr(el, "id"));
+      askDelete("Delete this webhook?", x.name + " stops receiving alerts.", function () {
+        change("webhook:" + x.webhook_id, async function () {
+          await api(API + "/webhooks/" + encodeURIComponent(x.webhook_id), { method: "DELETE" });
+          return "Webhook deleted";
+        });
+      });
+    },
+    "confirm-go": function () {
+      const run = state.pendingConfirm;
+      $("confirm-modal").close();
+      if (run) {
+        run();
+      }
     },
     "bld-copy": () => copyText($("bld-preview").textContent, "Command copied"),
     "ssh-confirm": function () {
@@ -3439,6 +4787,43 @@
       submitForm(this, submitAudit);
     });
 
+    $("campaign-form").addEventListener("input", renderLauncher);
+    $("cmp-agent").addEventListener("change", function () {
+      const host = state.model.hostByAgent.get(this.value);
+      if (host && !$("cmp-target").value.trim()) {
+        $("cmp-target").value = hostTargets(host)[0] || "";
+        renderLauncher();
+      }
+    });
+    $("campaign-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      if (state.busy.has("campaign")) {
+        return;
+      }
+      state.busy.add("campaign");
+      await submitForm(this, submitCampaign);
+      state.busy.delete("campaign");
+      if (state.view === "campaigns") {
+        render();
+      }
+    });
+    $("schedule-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      submitForm(this, submitSchedule);
+    });
+    $("sch-target").addEventListener("change", function () {
+      if (!$("sch-ports").value.trim()) {
+        $("sch-ports").value = portsToAudit(this.value.trim()).join(", ");
+      }
+    });
+    $("webhook-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      submitForm(this, submitWebhook);
+    });
+    $("sheet-webhook").addEventListener("close", function () {
+      $("webhook-form").reset(); // the secret must not linger in the page
+    });
+
     $("policy-agent").addEventListener("change", fillPolicySheet);
     $("policy-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
@@ -3525,6 +4910,16 @@
     $("ssh-guard-modal").addEventListener("close", function () {
       state.pendingGuard = null;
     });
+    $("confirm-modal").addEventListener("close", function () {
+      state.pendingConfirm = null;
+    });
+    document.addEventListener("selectionchange", function () {
+      const sel = window.getSelection();
+      if (quiet.skipped && (!sel || sel.isCollapsed)) {
+        quiet.skipped = false;
+        renderQuietly();
+      }
+    });
     $("finding-query").addEventListener("input", function () {
       state.findingQuery = this.value;
       render();
@@ -3549,13 +4944,27 @@
     bindCanvas();
   }
 
+  // With the live feed up this is only a safety net; without it, it is the feed.
+  function pollEvery() {
+    if (stream.status === "live" && !state.syncError) {
+      return 30000;
+    }
+    return state.model.inFlight.length ? 3000 : 8000;
+  }
+
   function poll() {
     window.setTimeout(async function () {
-      if (state.authed && !document.hidden) {
+      if (state.authed && !document.hidden && Date.now() - state.lastTry >= pollEvery()) {
         await sync();
       }
       poll();
-    }, state.model.inFlight.length ? 3000 : 8000);
+    }, 1000);
+  }
+
+  function wakeStream() {
+    if (state.authed && (stream.status === "retry" || stream.status === "polling")) {
+      openStream();
+    }
   }
 
   function start() {
@@ -3571,8 +4980,10 @@
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden && state.authed) {
         sync();
+        wakeStream();
       }
     });
+    window.addEventListener("online", wakeStream);
     showGate(!state.token);
     if (state.token) {
       sync();

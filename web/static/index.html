@@ -61,8 +61,10 @@
           <nav class="tabs" aria-label="Console sections">
             <button type="button" class="tab" data-act="view" data-view="topology"><span data-icon="canvas"></span><span class="tab-label">Architecture</span></button>
             <button type="button" class="tab" data-act="view" data-view="findings"><span data-icon="alert"></span><span class="tab-label">Findings</span><span id="tab-findings-count" class="count" hidden></span></button>
+            <button type="button" class="tab" data-act="view" data-view="campaigns"><span data-icon="target"></span><span class="tab-label">Campaigns</span><span id="tab-campaigns-count" class="count count-violet" hidden></span></button>
             <button type="button" class="tab" data-act="view" data-view="posture"><span data-icon="globe"></span><span class="tab-label">Endpoints</span></button>
             <button type="button" class="tab" data-act="view" data-view="remediation"><span data-icon="activity"></span><span class="tab-label">Orders</span><span id="tab-orders-count" class="count count-violet" hidden></span></button>
+            <button type="button" class="tab" data-act="view" data-view="automation"><span data-icon="repeat"></span><span class="tab-label">Automation</span></button>
             <button type="button" class="tab" data-act="view" data-view="access"><span data-icon="shield"></span><span class="tab-label">Access</span></button>
           </nav>
         </aside>
@@ -85,6 +87,7 @@
               <rect class="grid-bg" width="100%" height="100%" fill="url(#dot-grid)" />
               <g id="map-viewport">
                 <g id="layer-edges"></g>
+                <g id="layer-pulses" aria-hidden="true"></g>
                 <g id="layer-nodes"></g>
                 <g id="layer-labels"></g>
               </g>
@@ -120,7 +123,7 @@
           <!-- Activity tray -->
           <section id="tray" class="tray" aria-label="Recent activity">
             <button type="button" id="tray-toggle" class="tray-toggle" data-act="tray" aria-expanded="false" aria-controls="tray-body">
-              <span data-icon="activity"></span><span>Activity</span><span id="tray-count" class="tray-count"></span><span class="tray-chevron" data-icon="chevron"></span>
+              <span data-icon="activity"></span><span>Activity</span><span id="tray-count" class="tray-count"></span><span id="tray-note" class="tray-note"></span><span class="tray-chevron" data-icon="chevron"></span>
             </button>
             <div id="tray-body" class="tray-body" hidden></div>
           </section>
@@ -148,6 +151,37 @@
           <div id="findings-body"></div>
         </section>
 
+        <!-- Campaigns -->
+        <section id="view-campaigns" class="view page" aria-labelledby="campaigns-h" hidden>
+          <header class="page-head"><h1 id="campaigns-h">Campaigns</h1></header>
+          <form id="campaign-form" class="panel launcher" novalidate>
+            <header class="panel-head"><h2>Launch a purple team exercise</h2></header>
+            <div id="playbooks" class="playbooks" role="radiogroup" aria-label="Playbook">
+              <button type="button" class="action-card playbook" role="radio" data-act="playbook" data-template="perimeter_exposure_drill">
+                <span data-icon="radar"></span><b>Perimeter Exposure Drill</b><span>Is anything open that policy says should be closed?</span>
+              </button>
+              <button type="button" class="action-card playbook" role="radio" data-act="playbook" data-template="tls_http_hardening">
+                <span data-icon="lock"></span><b>TLS &amp; HTTP Hardening</b><span>Certificates, security headers, cookies and leaked paths.</span>
+              </button>
+              <button type="button" class="action-card playbook" role="radio" data-act="playbook" data-template="ssh_bastion_audit">
+                <span data-icon="terminal"></span><b>SSH Bastion Audit</b><span>What SSH shows outside, and how sshd is set up inside.</span>
+              </button>
+              <button type="button" class="action-card playbook" role="radio" data-act="playbook" data-template="full_purple_baseline">
+                <span data-icon="shieldcheck"></span><b>Full Purple Baseline</b><span>Every red and blue check, for one overall score.</span>
+              </button>
+            </div>
+            <div class="launch-grid">
+              <label class="field" for="cmp-target"><span>Target host or IP</span><input id="cmp-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
+              <label class="field" for="cmp-agent"><span>Machine</span><select id="cmp-agent" class="input"></select></label>
+              <label class="field" for="cmp-ports"><span>Ports, optional</span><input id="cmp-ports" class="input mono" placeholder="Playbook defaults" spellcheck="false" /></label>
+              <label class="field" for="cmp-name"><span>Name, optional</span><input id="cmp-name" class="input" maxlength="100" /></label>
+            </div>
+            <p class="form-error" role="alert" hidden></p>
+            <div class="actions"><button id="cmp-launch" type="submit" class="btn btn-primary"><span data-icon="play"></span>Launch exercise</button><span id="cmp-note" class="hint"></span></div>
+          </form>
+          <div id="campaigns-body"></div>
+        </section>
+
         <!-- Endpoints -->
         <section id="view-posture" class="view page" aria-labelledby="posture-h" hidden>
           <header class="page-head">
@@ -167,9 +201,11 @@
                 <span id="bld-mode" class="badge"></span>
               </header>
 
-              <div id="starfort-actions-key" class="action-cards" role="radiogroup" aria-label="Action">
+              <div id="starfort-actions-key" class="action-cards action-cards-5" role="radiogroup" aria-label="Action">
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_APPLY_FIREWALL_RULE"><span data-icon="wall"></span><b>Firewall rule</b><span>Block or allow one port</span></button>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_REVOKE_FIREWALL_RULE"><span data-icon="undo"></span><b>Rollback firewall rule</b><span>Remove a rule Vauban applied</span></button>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_RELOAD_SERVICE"><span data-icon="reload"></span><b>Reload service</b><span>Apply changed config</span></button>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_MANAGE_SERVICE"><span data-icon="power"></span><b>Manage service</b><span>Reload, restart or stop</span></button>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_UPDATE_PACKAGE"><span data-icon="box"></span><b>Update package</b><span>Move to one version</span></button>
               </div>
 
@@ -177,7 +213,7 @@
               <div id="bld-host-caps" class="caps" aria-live="polite"></div>
 
               <div id="bld-firewall" class="form-grid">
-                <label class="field" for="bld-decision"><span>Verdict</span><select id="bld-decision" class="input"><option value="deny">Block</option><option value="allow">Allow</option></select></label>
+                <label class="field" for="bld-decision"><span id="bld-decision-label">Verdict</span><select id="bld-decision" class="input"><option value="deny">Block</option><option value="allow">Allow</option></select></label>
                 <label class="field" for="bld-port"><span>Port</span><input id="bld-port" class="input mono" inputmode="numeric" maxlength="5" placeholder="8080" /></label>
                 <label class="field" for="bld-proto"><span>Protocol</span><select id="bld-proto" class="input"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
                 <label class="field" for="bld-dir"><span>Direction</span><select id="bld-dir" class="input"><option value="inbound">Inbound</option><option value="outbound">Outbound</option></select></label>
@@ -185,6 +221,14 @@
               </div>
               <div id="bld-service" class="form-grid" hidden>
                 <label class="field span-2" for="bld-unit"><span>systemd unit</span><input id="bld-unit" class="input mono" placeholder="nginx.service" spellcheck="false" autocapitalize="off" /></label>
+                <div id="bld-op-field" class="field span-2" hidden>
+                  <span id="bld-op-label">Operation</span>
+                  <div class="seg seg-fill" role="group" aria-labelledby="bld-op-label">
+                    <button type="button" class="seg-btn" data-act="bld-op" data-op="reload">Reload</button>
+                    <button type="button" class="seg-btn" data-act="bld-op" data-op="restart">Restart</button>
+                    <button type="button" class="seg-btn" data-act="bld-op" data-op="stop">Stop</button>
+                  </div>
+                </div>
               </div>
               <div id="bld-package" class="form-grid" hidden>
                 <label class="field" for="bld-pkg"><span>Package</span><input id="bld-pkg" class="input mono" placeholder="openssl" spellcheck="false" autocapitalize="off" /></label>
@@ -210,6 +254,25 @@
               <div id="trail-body"></div>
             </section>
           </div>
+        </section>
+
+        <!-- Automation -->
+        <section id="view-automation" class="view page" aria-labelledby="automation-h" hidden>
+          <header class="page-head"><h1 id="automation-h">Automation</h1></header>
+          <section class="panel rules" aria-labelledby="schedules-h">
+            <header class="panel-head">
+              <div><h2 id="schedules-h">Recurring audits</h2><p class="hint">Probe the same target again on a timer.</p></div>
+              <button type="button" id="schedule-new" class="btn btn-sm" data-act="schedule-open"><span data-icon="plus"></span>New schedule</button>
+            </header>
+            <div id="schedules-body"></div>
+          </section>
+          <section class="panel rules" aria-labelledby="webhooks-h">
+            <header class="panel-head">
+              <div><h2 id="webhooks-h">Alert webhooks</h2><p class="hint">Tell another system when something changes.</p></div>
+              <button type="button" id="webhook-new" class="btn btn-sm" data-act="webhook-open"><span data-icon="plus"></span>New webhook</button>
+            </header>
+            <div id="webhooks-body"></div>
+          </section>
         </section>
 
         <!-- Access -->
@@ -251,10 +314,11 @@
         <header class="sheet-head"><h2 id="sheet-audit-h">New perimeter audit</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
         <p class="hint">The next sapper to check in probes this target from outside. It must be on the sapper's own allowed list.</p>
         <label class="field" for="audit-target"><span>Target host or IP</span><input id="audit-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
-        <datalist id="audit-targets"></datalist>
         <label class="field" for="audit-ports"><span>Ports, up to 64</span><input id="audit-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
         <label class="check"><input id="audit-tls" type="checkbox" checked /><span>Check TLS version and certificate</span></label>
         <label class="check"><input id="audit-http" type="checkbox" checked /><span>Check HTTP security headers</span></label>
+        <label class="check"><input id="audit-paths" type="checkbox" /><span>Sensitive paths<small>Requests well-known files such as /.env and /.git that should never be public</small></span></label>
+        <label class="check"><input id="audit-ssh" type="checkbox" /><span>SSH banner<small>Reads the version string SSH announces, without signing in</small></span></label>
         <p class="form-error" role="alert" hidden></p>
         <div class="actions"><button type="submit" class="btn btn-primary">Queue audit</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
       </form>
@@ -284,14 +348,60 @@
       </form>
     </dialog>
 
+    <!-- Schedule sheet -->
+    <dialog id="sheet-schedule" class="sheet" aria-labelledby="sheet-schedule-h">
+      <form id="schedule-form" novalidate>
+        <header class="sheet-head"><h2 id="sheet-schedule-h">New schedule</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
+        <label class="field" for="sch-target"><span>Target host or IP</span><input id="sch-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
+        <label class="field" for="sch-ports"><span>Ports, up to 64</span><input id="sch-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
+        <label class="field" for="sch-interval"><span>Repeat</span><select id="sch-interval" class="input"></select></label>
+        <label class="check"><input id="sch-tls" type="checkbox" checked /><span>Check TLS version and certificate</span></label>
+        <label class="check"><input id="sch-http" type="checkbox" checked /><span>Check HTTP security headers</span></label>
+        <label class="check"><input id="sch-paths" type="checkbox" /><span>Sensitive paths</span></label>
+        <label class="check"><input id="sch-ssh" type="checkbox" /><span>SSH banner</span></label>
+        <label class="check check-apart"><input id="sch-enabled" type="checkbox" checked /><span>Schedule is on</span></label>
+        <p class="form-error" role="alert" hidden></p>
+        <div class="actions"><button type="submit" class="btn btn-primary">Save schedule</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
+      </form>
+    </dialog>
+
+    <!-- Webhook sheet -->
+    <dialog id="sheet-webhook" class="sheet" aria-labelledby="sheet-webhook-h">
+      <form id="webhook-form" autocomplete="off" novalidate>
+        <header class="sheet-head"><h2 id="sheet-webhook-h">New webhook</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
+        <label class="field" for="hook-name"><span>Name</span><input id="hook-name" class="input" maxlength="100" placeholder="On-call channel" /></label>
+        <label class="field" for="hook-url"><span>Address to POST to</span><input id="hook-url" class="input mono" inputmode="url" placeholder="hooks.example.com/vauban" spellcheck="false" autocapitalize="off" /></label>
+        <label class="field" for="hook-secret"><span>HMAC secret, optional</span><input id="hook-secret" class="input mono" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" aria-describedby="hook-secret-hint" /></label>
+        <p id="hook-secret-hint" class="hint">Signs each delivery so the receiver can tell it came from here. It is never shown again.</p>
+        <fieldset id="hook-events" class="checks">
+          <legend>Send when</legend>
+          <label class="check"><input type="checkbox" value="finding_opened" checked /><span>A finding opens</span></label>
+          <label class="check"><input type="checkbox" value="finding_resolved" /><span>A finding is resolved</span></label>
+          <label class="check"><input type="checkbox" value="remediation_completed" /><span>An order finishes</span></label>
+          <label class="check"><input type="checkbox" value="campaign_completed" /><span>A campaign finishes</span></label>
+        </fieldset>
+        <p class="form-error" role="alert" hidden></p>
+        <div class="actions"><button type="submit" class="btn btn-primary">Add webhook</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
+      </form>
+    </dialog>
+
+    <!-- Delete confirmation -->
+    <dialog id="confirm-modal" class="modal" role="alertdialog" aria-labelledby="confirm-h" aria-describedby="confirm-desc">
+      <span class="modal-icon" data-icon="trash"></span>
+      <h2 id="confirm-h"></h2>
+      <p id="confirm-desc"></p>
+      <div class="actions"><button type="button" class="btn" data-act="close-dialog" autofocus>Keep it</button><button type="button" id="confirm-go" class="btn btn-danger" data-act="confirm-go">Delete</button></div>
+    </dialog>
+
     <!-- SSH lockout guard -->
     <dialog id="ssh-guard-modal" class="modal" role="alertdialog" aria-labelledby="ssh-guard-h" aria-describedby="ssh-guard-desc">
       <span class="modal-icon" data-icon="alert"></span>
-      <h2 id="ssh-guard-h">Block SSH on this machine?</h2>
+      <h2 id="ssh-guard-h">This can lock you out of SSH</h2>
       <p id="ssh-guard-desc"></p>
-      <div class="actions"><button type="button" class="btn" data-act="close-dialog" autofocus>Keep SSH open</button><button type="button" class="btn btn-danger" data-act="ssh-confirm">Block SSH anyway</button></div>
+      <div class="actions"><button type="button" class="btn" data-act="close-dialog" autofocus>Keep SSH open</button><button type="button" class="btn btn-danger" data-act="ssh-confirm">Send it anyway</button></div>
     </dialog>
 
+    <datalist id="audit-targets"></datalist>
     <svg id="tip-layer" class="tip-layer" aria-hidden="true"><foreignObject id="tip-box" width="320" height="260"><div id="tip-text" class="tip"></div></foreignObject></svg>
     <div id="toast-stack" class="toasts" role="status" aria-live="polite"></div>
   </body>
