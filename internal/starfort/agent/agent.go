@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,7 @@ type Agent struct {
 	pollInterval   time.Duration
 	pollJitter     float64
 	readOnly       bool
+	allowlist      config.RemediationAllowlist
 	httpClient     *http.Client
 	transport      *http.Transport
 	collector      *collector.Collector
@@ -113,7 +115,14 @@ func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 		pollInterval:   cfg.PollInterval(),
 		pollJitter:     cfg.PollJitter(),
 		readOnly:       readOnly,
-		activeCert:     clientCert,
+		allowlist: config.RemediationAllowlist{
+			AllowedServices:      slices.Clone(cfg.Allowlist.AllowedServices),
+			AllowedPackages:      slices.Clone(cfg.Allowlist.AllowedPackages),
+			AllowedFirewallPorts: slices.Clone(cfg.Allowlist.AllowedFirewallPorts),
+			PackageManager:       cfg.Allowlist.PackageManager,
+			FirewallBackend:      cfg.Allowlist.FirewallBackend,
+		},
+		activeCert: clientCert,
 	}
 
 	tlsCfg, err := crypto.BuildDynamicClientTLSConfig(caPool, ag.getActiveCert, cfg.ServerName)
@@ -286,6 +295,17 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
+func (a *Agent) remediationCapabilities() *protocol.HostRemediationCapabilities {
+	return &protocol.HostRemediationCapabilities{
+		ReadOnly:             a.readOnly,
+		AllowedServices:      slices.Clone(a.allowlist.AllowedServices),
+		AllowedPackages:      slices.Clone(a.allowlist.AllowedPackages),
+		AllowedFirewallPorts: slices.Clone(a.allowlist.AllowedFirewallPorts),
+		FirewallBackend:      a.allowlist.FirewallBackend,
+		PackageManager:       a.allowlist.PackageManager,
+	}
+}
+
 // PollOnce performs one outbound pull/push cycle:
 //  1. Collects local read-only HostInventory.
 //  2. Sends POST /api/v1/starfort/heartbeat.
@@ -299,6 +319,7 @@ func (a *Agent) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("collect inventory: %w", err)
 	}
+	inv.Remediation = a.remediationCapabilities()
 
 	hbReq := protocol.HeartbeatRequest{
 		Hostname: inv.Hostname,
@@ -346,7 +367,7 @@ func ComputeJitteredInterval(base time.Duration, jitterFraction float64) time.Du
 		return base
 	}
 	// Map random uint64 to [-1.0, +1.0].
-	unit := (float64(binary.LittleEndian.Uint64(buf[:])) / float64(^uint64(0)))*2.0 - 1.0
+	unit := (float64(binary.LittleEndian.Uint64(buf[:]))/float64(^uint64(0)))*2.0 - 1.0
 	multiplier := 1.0 + unit*jitterFraction
 	jittered := time.Duration(float64(base) * multiplier)
 	if jittered <= 0 {

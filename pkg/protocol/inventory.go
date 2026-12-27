@@ -9,14 +9,28 @@ import (
 // HostInventory represents a read-only point-in-time snapshot of an internal host
 // collected by a starfort defensive agent.
 type HostInventory struct {
-	AgentID          string             `json:"agent_id"`
-	Hostname         string             `json:"hostname"`
-	CollectedAt      time.Time          `json:"collected_at"`
-	OS               OSMetadata         `json:"os"`
-	ListeningSockets []ListeningSocket  `json:"listening_sockets"`
-	SystemdUnits     []SystemdUnit      `json:"systemd_units,omitempty"`
-	Containers       []ContainerSummary `json:"containers,omitempty"`
-	Packages         []InstalledPackage `json:"packages,omitempty"`
+	AgentID          string                       `json:"agent_id"`
+	Hostname         string                       `json:"hostname"`
+	CollectedAt      time.Time                    `json:"collected_at"`
+	OS               OSMetadata                   `json:"os"`
+	ListeningSockets []ListeningSocket            `json:"listening_sockets"`
+	SystemdUnits     []SystemdUnit                `json:"systemd_units,omitempty"`
+	Containers       []ContainerSummary           `json:"containers,omitempty"`
+	Packages         []InstalledPackage           `json:"packages,omitempty"`
+	Remediation      *HostRemediationCapabilities `json:"remediation,omitempty"`
+}
+
+// HostRemediationCapabilities summarizes what a starfort host permits locally
+// (read-only mode and allowlisted remediation targets) so the control plane UI
+// can clearly indicate whether an issue can be remediated directly or requires
+// updating the host's local allowlist/mode first.
+type HostRemediationCapabilities struct {
+	ReadOnly             bool     `json:"read_only"`
+	AllowedServices      []string `json:"allowed_services,omitempty"`
+	AllowedPackages      []string `json:"allowed_packages,omitempty"`
+	AllowedFirewallPorts []uint16 `json:"allowed_firewall_ports,omitempty"`
+	FirewallBackend      string   `json:"firewall_backend,omitempty"`
+	PackageManager       string   `json:"package_manager,omitempty"`
 }
 
 // OSMetadata describes the host operating system and kernel environment.
@@ -106,6 +120,35 @@ func (inv *HostInventory) Validate() error {
 	for i, pkg := range inv.Packages {
 		if pkg.Name == "" || pkg.Version == "" {
 			return fmt.Errorf("protocol: packages[%d] requires name and version", i)
+		}
+	}
+	if inv.Remediation != nil {
+		for i, svc := range inv.Remediation.AllowedServices {
+			if ContainsShellMetacharacters(svc) {
+				return fmt.Errorf("%w in remediation.allowed_services[%d]", ErrShellMetacharDetected, i)
+			}
+			if svc == "" {
+				return fmt.Errorf("protocol: remediation.allowed_services[%d] cannot be empty", i)
+			}
+		}
+		for i, pkg := range inv.Remediation.AllowedPackages {
+			if ContainsShellMetacharacters(pkg) {
+				return fmt.Errorf("%w in remediation.allowed_packages[%d]", ErrShellMetacharDetected, i)
+			}
+			if pkg == "" {
+				return fmt.Errorf("protocol: remediation.allowed_packages[%d] cannot be empty", i)
+			}
+		}
+		for i, port := range inv.Remediation.AllowedFirewallPorts {
+			if port == 0 {
+				return fmt.Errorf("%w: remediation.allowed_firewall_ports[%d]=0", ErrInvalidPort, i)
+			}
+		}
+		if ContainsShellMetacharacters(inv.Remediation.FirewallBackend) {
+			return fmt.Errorf("%w in remediation.firewall_backend", ErrShellMetacharDetected)
+		}
+		if ContainsShellMetacharacters(inv.Remediation.PackageManager) {
+			return fmt.Errorf("%w in remediation.package_manager", ErrShellMetacharDetected)
 		}
 	}
 	return nil

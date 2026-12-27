@@ -66,6 +66,14 @@ func TestHostInventoryValidate(t *testing.T) {
 					Manager:      "dpkg",
 				},
 			},
+			Remediation: &HostRemediationCapabilities{
+				ReadOnly:             true,
+				AllowedServices:      []string{"postgresql.service"},
+				AllowedPackages:      []string{"openssh-server"},
+				AllowedFirewallPorts: []uint16{5432},
+				FirewallBackend:      "iptables",
+				PackageManager:       "apt",
+			},
 		}
 	}
 
@@ -120,6 +128,41 @@ func TestHostInventoryValidate(t *testing.T) {
 				inv.ListeningSockets[0].Port = 0
 			},
 			wantErr: ErrInvalidPort,
+		},
+		{
+			name: "zero remediation allowed_firewall_ports entry",
+			mutate: func(inv *HostInventory) {
+				inv.Remediation.AllowedFirewallPorts = []uint16{5432, 0}
+			},
+			wantErr: ErrInvalidPort,
+		},
+		{
+			name: "shell metacharacter in remediation allowed_services",
+			mutate: func(inv *HostInventory) {
+				inv.Remediation.AllowedServices = []string{"nginx.service;id"}
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "shell metacharacter in remediation allowed_packages",
+			mutate: func(inv *HostInventory) {
+				inv.Remediation.AllowedPackages = []string{"openssl$(whoami)"}
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "shell metacharacter in remediation firewall_backend",
+			mutate: func(inv *HostInventory) {
+				inv.Remediation.FirewallBackend = "iptables|sh"
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "shell metacharacter in remediation package_manager",
+			mutate: func(inv *HostInventory) {
+				inv.Remediation.PackageManager = "apt && id"
+			},
+			wantErr: ErrShellMetacharDetected,
 		},
 	}
 
@@ -537,6 +580,127 @@ func TestSignedRemediationTaskValidation(t *testing.T) {
 			}
 			if err == nil || !errors.Is(err, tc.wantErr) {
 				t.Fatalf("SignedRemediationTask.Validate() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestControlModeAndDispatchRemediationRequestValidate(t *testing.T) {
+	if !ControlModeOffline.IsValid() || !ControlModeActive.IsValid() {
+		t.Fatalf("expected offline and active ControlMode values to be valid")
+	}
+	if ControlMode("").IsValid() || ControlMode("push").IsValid() {
+		t.Fatalf("expected empty or unknown ControlMode to be invalid")
+	}
+
+	validParams := ActionParameters{
+		ReloadService: &ReloadServiceParams{UnitName: "nginx.service"},
+	}
+
+	tests := []struct {
+		name    string
+		req     DispatchRemediationRequest
+		wantErr error
+	}{
+		{
+			name: "valid default TTL (0)",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "valid min TTL (60s)",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+				TTLSeconds:    60,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "valid max TTL (900s)",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+				TTLSeconds:    900,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "rejects invalid target_agent_id",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort;rm",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "rejects invalid action",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionType("ACTION_SHELL"),
+				Parameters:    validParams,
+			},
+			wantErr: ErrInvalidActionType,
+		},
+		{
+			name: "rejects mismatched parameters",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionUpdatePackage,
+				Parameters:    validParams,
+			},
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects TTL < 60s",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+				TTLSeconds:    59,
+			},
+			wantErr: ErrInvalidTimestamp,
+		},
+		{
+			name: "rejects negative TTL",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+				TTLSeconds:    -10,
+			},
+			wantErr: ErrInvalidTimestamp,
+		},
+		{
+			name: "rejects TTL > 900s",
+			req: DispatchRemediationRequest{
+				TargetAgentID: "starfort-web-01",
+				Action:        ActionReloadService,
+				Parameters:    validParams,
+				TTLSeconds:    901,
+			},
+			wantErr: ErrInvalidTimestamp,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.req.Validate()
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("DispatchRemediationRequest.Validate() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("DispatchRemediationRequest.Validate() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
 			}
 		})
 	}

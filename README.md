@@ -13,7 +13,7 @@ It continuously correlates internal host telemetry collected by **`starfort`** a
 
 - **Inside-Out Port & Exposure Diffing**: Compares native Linux `/proc/net/{tcp,tcp6,udp,udp6}` socket inventories (`0.0.0.0`/`::` vs. `127.0.0.1`/`::1`) and `intended_public` host policies against external TCP reachability probes.
 - **Passive TLS & HTTP Header Auditing**: Audits negotiated TLS protocol versions, cipher suites, X.509 chain trust, 14-day certificate expiration windows, baseline HTTP security headers (`HSTS`, `CSP`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`), and `Server` banner leakage.
-- **Offline-Signed Remediations & Closed-Loop Verification**: Administrators sign typed remediation actions locally with an offline **Ed25519** private key via `vauban-ctl`. Once `starfort` verifies and executes an allowlisted action, `vauban-server` automatically schedules a targeted `sapper` re-check to verify resolution.
+- **Dual-Mode Signed Remediations & Closed-Loop Verification**: Run `vauban-server` in default air-gapped **`offline`** mode (zero signing keys on the server; sign locally via `vauban-ctl sign`) or opt into **`active`** pull-only order dispatch (`-mode active -admin-ed25519-key`) to queue Ed25519-signed typed orders from the console/API for `starfort` to pull over mTLS. Each `starfort` host reports its local read-only/allowlist capabilities in inventory and enforces them locally before scheduling a targeted `sapper` re-check.
 - **Zero-CDN Air-Gapped Dark-Mode Console**: Embedded directly into `vauban-server` via Go `embed.FS` with strict `Content-Security-Policy` headers and zero external dependencies—ready for isolated management VPNs.
 
 ---
@@ -44,9 +44,9 @@ Every component enforces four non-negotiable invariants (documented in full in [
    - `OU=role:starfort` is locked strictly to `/api/v1/starfort/*`.
    - `/api/v1/admin/*` and the embedded dashboard run on a separate local/VPN management listener (`127.0.0.1:9444`, with optional TLS 1.3) that rejects all agent client certificates, requires a mandatory Bearer token (`>= 16` chars), and enforces `Host`, `Origin`, and `Content-Type: application/json` checks against CSRF and DNS rebinding.
 3. **No Arbitrary Command Execution**:
-   - `vauban-server` **never** holds the administrator Ed25519 private signing key.
-   - `starfort` runs unprivileged in `--read-only=true` mode by default (collecting inventory only and rejecting all remediation tasks).
-   - Even when `--read-only=false` is explicitly enabled (which requires persistent on-disk `nonce_state_path`), `starfort` executes only verified absolute binary paths (zero shell interpreters; `sh`/`bash` and parent `PATH` lookups are blocked), accepts only a compiled enum of typed actions (`ACTION_RELOAD_SERVICE`, `ACTION_UPDATE_PACKAGE`, `ACTION_APPLY_FIREWALL_RULE`) validated against strict parameter regexes, verifies the canonical JSON **Ed25519** signature + target binding + TTL + single-use replay nonces, and restricts targets to a local read-only allowlist.
+   - In default **`-mode offline`**, `vauban-server` holds **zero** Ed25519 private signing keys (`-admin-ed25519-key` is rejected at startup and `POST /api/v1/admin/remediations/dispatch` returns `403 Forbidden`). Operators who prefer one-click console/API order dispatch can explicitly opt into **`-mode active -admin-ed25519-key <0600-key-path>`**, where `vauban-server` signs typed orders queued for `starfort` to **pull** over TLS 1.3 mTLS (still 100% pull-only, zero inbound connections to hosts).
+   - `starfort` runs unprivileged in `--read-only=true` mode by default (collecting inventory and reporting local remediation capabilities, while rejecting all remediation tasks).
+   - Even when `--read-only=false` is explicitly enabled (which requires persistent on-disk `nonce_state_path`), `starfort` executes only verified absolute binary paths (zero shell interpreters; `sh`/`bash` and parent `PATH` lookups are blocked), accepts only a compiled enum of typed actions (`ACTION_RELOAD_SERVICE`, `ACTION_UPDATE_PACKAGE`, `ACTION_APPLY_FIREWALL_RULE`) validated against strict parameter regexes, verifies the canonical JSON **Ed25519** signature + target binding + TTL + single-use replay nonces, and restricts targets to its local read-only `/etc/vauban/starfort.json` allowlist.
 4. **Safe & Scoped Perimeter Auditing**:
    - `sapper` enforces a local `allowed_targets` list of owned domains and CIDRs, refusing out-of-scope jobs even if dispatched by a compromised server.
    - For domain targets, `sapper` queries `_vauban-verify.<domain>` DNS `TXT` records and verifies a deterministic per-domain `HMAC-SHA256(secret, domain)` token before opening any probe socket, pins the verified unmapped IP to block DNS rebinding across all IANA special-use ranges (RFC 1918, `169.254.169.254` cloud IMDS, `100.64.0.0/10` CGNAT, NAT64, 6to4), enforces global and per-target concurrency/RPS ceilings, never follows HTTP redirects, and performs strictly non-destructive checks.
@@ -154,8 +154,10 @@ CGO_ENABLED=0 go build -o bin/sapper        ./cmd/sapper
 umask 0077
 openssl rand -hex 32 > ./admin.token
 
-# Optional: pass -admin-tls-cert / -admin-tls-key to serve the admin listener over TLS 1.3 HTTPS
+# Default: air-gapped offline signing mode (-mode offline; server holds zero signing keys).
+# Optional: pass -admin-tls-cert / -admin-tls-key to serve the admin listener over TLS 1.3 HTTPS.
 ./bin/vauban-server serve \
+  -mode offline \
   -db vauban.db \
   -agent-listen 0.0.0.0:8443 \
   -admin-listen 127.0.0.1:9444 \
@@ -166,6 +168,10 @@ openssl rand -hex 32 > ./admin.token
   -server-cert ./pki/server.crt \
   -server-key ./pki/server.key \
   -admin-ed25519-pub ./admin_ed25519.pub
+
+# Opt-in active mode (pull-only signed order dispatch via POST /api/v1/admin/remediations/dispatch;
+# requires 0600/0400 permissions on admin_ed25519.key):
+# ./bin/vauban-server serve ... -mode active -admin-ed25519-key ./admin_ed25519.key
 ```
 
 ### 4. Configure & Run `starfort` (Internal Host)
@@ -265,7 +271,7 @@ openssl rand -hex 32 > ./ownership.secret
 
 ## Production Hardening, Releases & Security Policy
 
-- **Hardened `systemd` Units**: See [`deploy/systemd/`](deploy/systemd/) (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, empty `CapabilityBoundingSet` in read-only mode, plus [`vauban-starfort-remediation.override.conf`](deploy/systemd/vauban-starfort-remediation.override.conf) keeping `ReadOnlyPaths=/etc/vauban` and stripping `CAP_SYS_ADMIN` / `CAP_SYS_MODULE` / `CAP_SYS_PTRACE` when `-read-only=false` is enabled).
+- **Hardened `systemd` Units**: See [`deploy/systemd/`](deploy/systemd/) (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, empty `CapabilityBoundingSet` in read-only mode, [`vauban-server-active.override.conf`](deploy/systemd/vauban-server-active.override.conf) for opt-in `-mode active` pull-only order dispatch with `ReadOnlyPaths=/etc/vauban`, and [`vauban-starfort-remediation.override.conf`](deploy/systemd/vauban-starfort-remediation.override.conf) keeping `ReadOnlyPaths=/etc/vauban` and stripping `CAP_SYS_ADMIN` / `CAP_SYS_MODULE` / `CAP_SYS_PTRACE` when `-read-only=false` is enabled).
 - **Automated Static Releases (`CGO_ENABLED=0`)**: Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.goreleaser.yaml`](.goreleaser.yaml) via GitHub Actions to publish stripped static `linux/amd64` and `linux/arm64` binaries (`vauban-server`, `starfort`, `sapper`, `vauban-ctl`) with `SHA-256` checksums.
 - **Vulnerability Disclosure & License**: See [`SECURITY.md`](SECURITY.md) for threat-boundary reporting guidelines and [`LICENSE`](LICENSE) (`Apache-2.0`).
 - **Run Full Test & Vulnerability Suite**:

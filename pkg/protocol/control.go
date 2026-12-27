@@ -181,3 +181,51 @@ type SecurityFinding struct {
 	ResolvedAt   *time.Time      `json:"resolved_at,omitempty"`
 	LastReportID string          `json:"last_report_job_id,omitempty"`
 }
+
+// ControlMode enumerates vauban-server remediation signing modes.
+type ControlMode string
+
+const (
+	ControlModeOffline ControlMode = "offline"
+	ControlModeActive  ControlMode = "active"
+)
+
+// IsValid reports whether m is a supported ControlMode.
+func (m ControlMode) IsValid() bool {
+	return m == ControlModeOffline || m == ControlModeActive
+}
+
+// ServerStatusResponse reports control-plane operating mode on GET /api/v1/admin/status.
+type ServerStatusResponse struct {
+	ControlMode             ControlMode `json:"control_mode"`
+	CanDispatchRemediations bool        `json:"can_dispatch_remediations"`
+}
+
+// DispatchRemediationRequest accepts an unsigned typed remediation action in active mode
+// (POST /api/v1/admin/remediations/dispatch).
+type DispatchRemediationRequest struct {
+	TargetAgentID string           `json:"target_agent_id"`
+	Action        ActionType       `json:"action"`
+	Parameters    ActionParameters `json:"parameters"`
+	TTLSeconds    int              `json:"ttl_seconds,omitempty"`
+}
+
+// Validate checks target_agent_id, compiled action type, typed parameters, and optional TTL bounds (60..900s).
+func (r *DispatchRemediationRequest) Validate() error {
+	if r == nil {
+		return fmt.Errorf("%w: nil DispatchRemediationRequest", ErrInvalidIdentifier)
+	}
+	if err := validateIdentifier("target_agent_id", r.TargetAgentID); err != nil {
+		return err
+	}
+	if !r.Action.IsValid() {
+		return fmt.Errorf("%w: %q", ErrInvalidActionType, r.Action)
+	}
+	if err := r.Parameters.ValidateFor(r.Action); err != nil {
+		return err
+	}
+	if r.TTLSeconds != 0 && (r.TTLSeconds < 60 || r.TTLSeconds > 900) {
+		return fmt.Errorf("%w: ttl_seconds must be between 60 and 900 (got %d)", ErrInvalidTimestamp, r.TTLSeconds)
+	}
+	return nil
+}

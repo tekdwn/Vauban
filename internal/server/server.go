@@ -8,9 +8,11 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -68,12 +71,14 @@ type Config struct {
 	Store             *store.Store
 	Correlator        *correlator.Engine
 	AgentTLSConfig    *tls.Config
-	AdminTLSConfig    *tls.Config // Optional TLS 1.3 configuration for the admin listener
-	AgentListenAddr   string      // e.g., "0.0.0.0:8443"
-	AdminListenAddr   string      // e.g., "127.0.0.1:9444"
-	AllowedAdminHosts []string    // Optional extra Host header names permitted on the admin listener
-	AdminToken        string      // Mandatory Bearer token (>= 16 chars) required on /api/v1/admin/*
+	AdminTLSConfig    *tls.Config          // Optional TLS 1.3 configuration for the admin listener
+	AgentListenAddr   string               // e.g., "0.0.0.0:8443"
+	AdminListenAddr   string               // e.g., "127.0.0.1:9444"
+	AllowedAdminHosts []string             // Optional extra Host header names permitted on the admin listener
+	AdminToken        string               // Mandatory Bearer token (>= 16 chars) required on /api/v1/admin/*
+	ControlMode       protocol.ControlMode // Defaults to protocol.ControlModeOffline
 	AdminEd25519Pub   ed25519.PublicKey
+	AdminEd25519Priv  ed25519.PrivateKey // Required in active mode; forbidden in offline mode
 	IssuingCA         *crypto.InternalCA // Optional Intermediate Issuing CA for mTLS leaf renewal (Root CA key stays offline)
 	RenewalLeafTTL    time.Duration
 	AgentRateRPS      float64
@@ -90,8 +95,10 @@ type ControlPlane struct {
 	agentAddr         string
 	adminAddr         string
 	allowedAdminHosts map[string]struct{}
+	controlMode       protocol.ControlMode
 	adminToken        string
 	adminPub          ed25519.PublicKey
+	adminPriv         ed25519.PrivateKey
 	issuingCA         *crypto.InternalCA
 	renewalTTL        time.Duration
 	nowFn             func() time.Time
@@ -109,6 +116,41 @@ func New(cfg Config) (*ControlPlane, error) {
 	trimmedToken := strings.TrimSpace(cfg.AdminToken)
 	if len(trimmedToken) < MinAdminTokenLength {
 		return nil, ErrMissingAdminToken
+	}
+
+	mode := cfg.ControlMode
+	if mode == "" {
+		mode = protocol.ControlModeOffline
+	}
+	if !mode.IsValid() {
+		return nil, fmt.Errorf("server: unsupported ControlMode %q (expected %q or %q)", mode, protocol.ControlModeOffline, protocol.ControlModeActive)
+	}
+
+	var adminPub ed25519.PublicKey
+	var adminPriv ed25519.PrivateKey
+	switch mode {
+	case protocol.ControlModeOffline:
+		if len(cfg.AdminEd25519Priv) > 0 {
+			return nil, errors.New("server: offline mode must not load AdminEd25519Priv")
+		}
+		adminPub = slices.Clone(cfg.AdminEd25519Pub)
+	case protocol.ControlModeActive:
+		if len(cfg.AdminEd25519Priv) != ed25519.PrivateKeySize {
+			return nil, errors.New("server: active mode requires a valid 64-byte AdminEd25519Priv")
+		}
+		adminPriv = slices.Clone(cfg.AdminEd25519Priv)
+		derivedPub, ok := adminPriv.Public().(ed25519.PublicKey)
+		if !ok || len(derivedPub) != ed25519.PublicKeySize {
+			return nil, errors.New("server: failed to derive Ed25519 public key from AdminEd25519Priv")
+		}
+		if len(cfg.AdminEd25519Pub) > 0 {
+			if !derivedPub.Equal(cfg.AdminEd25519Pub) {
+				return nil, errors.New("server: AdminEd25519Pub does not match AdminEd25519Priv")
+			}
+			adminPub = slices.Clone(cfg.AdminEd25519Pub)
+		} else {
+			adminPub = slices.Clone(derivedPub)
+		}
 	}
 
 	corr := cfg.Correlator
@@ -162,8 +204,10 @@ func New(cfg Config) (*ControlPlane, error) {
 		agentAddr:         cfg.AgentListenAddr,
 		adminAddr:         cfg.AdminListenAddr,
 		allowedAdminHosts: allowedHosts,
+		controlMode:       mode,
 		adminToken:        trimmedToken,
-		adminPub:          cfg.AdminEd25519Pub,
+		adminPub:          adminPub,
+		adminPriv:         adminPriv,
 		issuingCA:         cfg.IssuingCA,
 		renewalTTL:        renewalTTL,
 		nowFn:             nowFn,
@@ -281,6 +325,7 @@ func (cp *ControlPlane) AgentHandler() http.Handler {
 func (cp *ControlPlane) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 
+	mux.HandleFunc("GET /api/v1/admin/status", cp.handleAdminStatus)
 	mux.HandleFunc("GET /api/v1/admin/agents", cp.handleAdminListAgents)
 	mux.HandleFunc("GET /api/v1/admin/inventories", cp.handleAdminListInventories)
 	mux.HandleFunc("GET /api/v1/admin/policies", cp.handleAdminListPolicies)
@@ -292,6 +337,7 @@ func (cp *ControlPlane) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/findings", cp.handleAdminListFindings)
 	mux.HandleFunc("GET /api/v1/admin/tasks", cp.handleAdminListTasks)
 	mux.HandleFunc("POST /api/v1/admin/tasks", cp.handleAdminEnqueueTask)
+	mux.HandleFunc("POST /api/v1/admin/remediations/dispatch", cp.handleAdminDispatchRemediation)
 	mux.HandleFunc("GET /api/v1/admin/revocations", cp.handleAdminListRevocations)
 	mux.HandleFunc("POST /api/v1/admin/revocations", cp.handleAdminRevokeCertificate)
 
@@ -703,6 +749,90 @@ func (cp *ControlPlane) handleSapperSubmitReport(w http.ResponseWriter, r *http.
 }
 
 // --- Admin Local/VPN Management Handlers ---
+
+func (cp *ControlPlane) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, protocol.ServerStatusResponse{
+		ControlMode:             cp.controlMode,
+		CanDispatchRemediations: cp.controlMode == protocol.ControlModeActive && len(cp.adminPriv) == ed25519.PrivateKeySize,
+	})
+}
+
+func (cp *ControlPlane) handleAdminDispatchRemediation(w http.ResponseWriter, r *http.Request) {
+	if cp.controlMode != protocol.ControlModeActive || len(cp.adminPriv) != ed25519.PrivateKeySize {
+		writeJSONError(w, http.StatusForbidden, "server is running in offline signing mode; sign tasks locally with vauban-ctl")
+		return
+	}
+
+	var req protocol.DispatchRemediationRequest
+	if code, err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ttl := 5 * time.Minute
+	if req.TTLSeconds != 0 {
+		ttl = time.Duration(req.TTLSeconds) * time.Second
+	}
+
+	taskID, err := generateDispatchedTaskID()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to generate task ID")
+		return
+	}
+	nonce, err := crypto.GenerateNonce()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to generate replay nonce")
+		return
+	}
+
+	now := cp.nowFn().UTC()
+	task := protocol.SignedRemediationTask{
+		TaskID:        taskID,
+		TargetAgentID: req.TargetAgentID,
+		Nonce:         nonce,
+		Action:        req.Action,
+		Parameters:    req.Parameters,
+		IssuedAt:      now,
+		ExpiresAt:     now.Add(ttl),
+	}
+	if err := crypto.SignRemediationTask(cp.adminPriv, &task); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to sign remediation task")
+		return
+	}
+
+	verifier, err := crypto.NewRemediationVerifier(cp.adminPub, crypto.WithClock(cp.nowFn))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "verifier init failed")
+		return
+	}
+	if err := verifier.Verify(&task); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "dispatched task signature self-check failed")
+		return
+	}
+
+	if err := cp.store.EnqueueRemediationTask(r.Context(), task); err != nil {
+		if errors.Is(err, store.ErrDuplicateID) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to enqueue remediation task")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, task)
+}
+
+func generateDispatchedTaskID() (string, error) {
+	var buf [6]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return "task-" + hex.EncodeToString(buf[:]), nil
+}
 
 func (cp *ControlPlane) handleAdminListAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := cp.store.ListAgents(r.Context())

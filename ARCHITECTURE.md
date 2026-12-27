@@ -40,7 +40,7 @@ Vauban/
 Vauban assumes a **defense-in-depth / zero-implicit-trust** threat model:
 
 1. **`sapper` runs in an untrusted environment** (external cloud VPS). An attacker who compromises a `sapper` host steals its client certificate and local memory. That attacker **must not** be able to query internal asset inventory, push malicious tasks, or pivot inbound to internal hosts.
-2. **`vauban-server` is high-value but not omnipotent**. Even if `vauban-server` is compromised, an attacker **must not** gain arbitrary shell execution on internal `starfort` nodes (because `vauban-server` does not hold the offline admin Ed25519 private signing key, and `starfort` contains no arbitrary command interpreter) nor turn `sapper` nodes into arbitrary offensive scanners against third-party targets (because `sapper` enforces local allowlists, DNS ownership proofs, rate limits, and non-destructive check primitives).
+2. **`vauban-server` is high-value but not omnipotent**. Even if `vauban-server` is compromised, an attacker **must not** gain arbitrary shell execution on internal `starfort` nodes (in the default `offline` signing mode `vauban-server` holds zero Ed25519 private signing keys, and even when operators explicitly opt into `active` pull-only order dispatch mode, `starfort` contains no arbitrary command interpreter and enforces its own local `-read-only` flag and `/etc/vauban/starfort.json` target allowlist) nor turn `sapper` nodes into arbitrary offensive scanners against third-party targets (because `sapper` enforces local allowlists, DNS ownership proofs, rate limits, and non-destructive check primitives).
 3. **Internal networks do not accept inbound connections from the control plane or external agents**. Firewalls around protected segments remain closed to inbound management ports.
 
 ```
@@ -87,16 +87,20 @@ Every pull request, package API, and configuration schema in Vauban must uphold 
 
 ### Invariant 3: No Arbitrary Command Execution
 
-* **Rule**: `starfort` **never** executes raw shell strings, dynamic scripts, or arbitrary binaries supplied over the network. Any state-changing defensive task executed by `starfort` must map to a compiled Go enum of strongly typed actions and carry a valid cryptographic signature verified against a locally pinned, offline administrator **Ed25519** public key.
+* **Rule**: `starfort` **never** executes raw shell strings, dynamic scripts, or arbitrary binaries supplied over the network. Any state-changing defensive task executed by `starfort` must map to a compiled Go enum of strongly typed actions, pass `starfort`'s local read-only allowlist, and carry a valid cryptographic signature verified against a locally pinned administrator **Ed25519** public key.
+* **Control-Plane Signing Modes (`offline` vs. `active`)**:
+  * **`offline` mode (default, strict air-gap)**: `vauban-server` holds zero Ed25519 private signing keys (`-admin-ed25519-key` is rejected at startup, and `POST /api/v1/admin/remediations/dispatch` returns `403 Forbidden`). Tasks must be signed on an offline/workstation machine via `vauban-ctl sign` and submitted pre-signed.
+  * **`active` mode (opt-in pull-only order dispatch)**: Operators may explicitly start `vauban-server` with `-mode active -admin-ed25519-key <0600-pem-path>` so authenticated operators can queue Ed25519-signed typed remediation orders via `POST /api/v1/admin/remediations/dispatch` for `starfort` to **pull** over TLS 1.3 mTLS. Communication remains 100% pull-only (zero inbound connections to hosts), zero shell/arbitrary execution exists, and each `starfort` host's local `-read-only` flag and `/etc/vauban/starfort.json` allowlist remain absolute final guardrails.
 * **Implications & Enforcement**:
   * `pkg/protocol` defines a closed set (typed enum) of defensive action types with strictly validated, structured parameter structs (no `cmd`, `shell`, `script`, or `args []string` pass-through fields).
-  * In `cmd/starfort`, read-only telemetry collection (asset metadata and listening port inventory) uses native OS APIs / `/proc` / platform syscalls rather than shell pipelines.
-  * Defensive tasks include canonicalized metadata (task ID, target agent identity, typed action identifier, structured parameters, issuance timestamp, and expiration timestamp) signed offline with an administrator Ed25519 private key that **never resides on `vauban-server`**.
-  * Before executing any defensive action, `starfort` independently verifies via `pkg/crypto`:
-    1. The Ed25519 signature over the canonical task payload against its locally configured admin public key.
-    2. Task freshness (non-expired TTL) and replay protection (seen task ID / nonce tracking).
-    3. Target binding (the signed task is explicitly addressed to that `starfort` agent identity).
-    4. Exact match of the action identifier against the compiled allowlist enum.
+  * In `cmd/starfort`, read-only telemetry collection (asset metadata, listening port inventory, and reported local remediation capabilities) uses native OS APIs / `/proc` / platform syscalls rather than shell pipelines.
+  * Defensive tasks include canonicalized metadata (task ID, target agent identity, replay nonce, typed action identifier, structured parameters, issuance timestamp, and expiration timestamp) signed with the administrator Ed25519 private key (offline by default via `vauban-ctl`, or on `vauban-server` only when `-mode active` is explicitly configured).
+  * Before executing any defensive action, `starfort` independently verifies via `pkg/crypto` and its local executor:
+    1. Local `-read-only` mode is disabled (`-read-only=false`) and persistent `nonce_state_path` is configured.
+    2. The Ed25519 signature over the canonical task payload against its locally configured admin public key.
+    3. Task freshness (non-expired TTL) and replay protection (seen task ID / nonce tracking).
+    4. Target binding (the signed task is explicitly addressed to that `starfort` agent identity).
+    5. Exact match of the action identifier and target service/package/port against the compiled enum and local `/etc/vauban/starfort.json` allowlist.
 
 ### Invariant 4: Safe & Scoped Perimeter Auditing
 
@@ -118,5 +122,5 @@ Before merging new packages or endpoints into Vauban, verify:
 
 - [ ] **No inbound agent listeners**: Does any change introduce `net.Listen` or an inbound control socket in `cmd/starfort` or `cmd/sapper`? (Must be **No**.)
 - [ ] **TLS 1.3 + OU enforcement**: Do all server listeners enforce `MinVersion: tls.VersionTLS13`, client CA verification, and middleware isolation locking `role:sapper` strictly to `/api/v1/sapper/*`? (Must be **Yes**.)
-- [ ] **Zero shell pass-through & offline Ed25519 verification**: Are all `starfort` actions compiled typed enums verified against the pinned offline Ed25519 public key with expiry and replay checks, with zero raw command/shell execution paths? (Must be **Yes**.)
+- [ ] **Zero shell pass-through & Ed25519 + local allowlist verification**: Are all `starfort` actions compiled typed enums verified against the pinned Ed25519 public key with expiry, replay checks, and local `starfort.json` allowlist enforcement (with zero private signing keys on `vauban-server` in default `offline` mode), and zero raw command/shell execution paths? (Must be **Yes**.)
 - [ ] **Independent `sapper` guardrails**: Does `sapper` check its local domain/CIDR allowlist (pre- and post-DNS resolution), verify the DNS `TXT` ownership token, apply local rate limits, and restrict probes to TCP reachability, TLS handshake audit, and HTTP security header inspection? (Must be **Yes**.)

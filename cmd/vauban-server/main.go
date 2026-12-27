@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/tekdwn/Vauban/internal/server"
 	"github.com/tekdwn/Vauban/internal/store"
 	"github.com/tekdwn/Vauban/pkg/crypto"
+	"github.com/tekdwn/Vauban/pkg/protocol"
 )
 
 func main() {
@@ -73,11 +75,34 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	adminTLSKeyPath := fs.String("admin-tls-key", "", "Optional TLS private key PEM for the admin listener")
 	adminTokenFile := fs.String("admin-token-file", os.Getenv("VAUBAN_ADMIN_TOKEN_FILE"), "Path to 0600 file containing mandatory admin Bearer token (recommended over CLI flag)")
 	adminTokenFlag := fs.String("admin-token", "", "Admin Bearer token (prefer VAUBAN_ADMIN_TOKEN_FILE or VAUBAN_ADMIN_TOKEN to avoid argv exposure)")
-	adminEd25519PubPath := fs.String("admin-ed25519-pub", "", "Optional path to offline admin Ed25519 public key PEM")
+	modeFlag := fs.String("mode", string(protocol.ControlModeOffline), "Control-plane remediation signing mode: \"offline\" (air-gapped default) or \"active\" (opt-in pull-only order dispatch)")
+	adminEd25519PubPath := fs.String("admin-ed25519-pub", "", "Optional path to admin Ed25519 public key PEM")
+	adminEd25519KeyPath := fs.String("admin-ed25519-key", "", "Path to 0600 admin Ed25519 private key PEM (required when -mode=active; forbidden when -mode=offline)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
+	controlMode := protocol.ControlMode(strings.TrimSpace(*modeFlag))
+	if !controlMode.IsValid() {
+		return fmt.Errorf("invalid -mode %q (expected %q or %q)", *modeFlag, protocol.ControlModeOffline, protocol.ControlModeActive)
+	}
+	trimmedPrivKeyPath := strings.TrimSpace(*adminEd25519KeyPath)
+	if controlMode == protocol.ControlModeOffline && trimmedPrivKeyPath != "" {
+		return errors.New("-admin-ed25519-key is forbidden when -mode=offline (keep the Ed25519 private key air-gapped or explicitly set -mode=active)")
+	}
+	if controlMode == protocol.ControlModeActive && trimmedPrivKeyPath == "" {
+		return errors.New("-admin-ed25519-key is required when -mode=active")
+	}
+	var adminPriv ed25519.PrivateKey
+	if trimmedPrivKeyPath != "" {
+		var err error
+		adminPriv, err = loadAdminEd25519PrivateKeyFile(trimmedPrivKeyPath)
+		if err != nil {
+			return err
+		}
+	}
+
 	if *caCertPath == "" || *serverCertPath == "" || *serverKeyPath == "" {
 		return errors.New("-ca-cert, -server-cert, and -server-key are required (run `vauban-server pki` to bootstrap)")
 	}
@@ -166,7 +191,9 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		AdminListenAddr:   *adminListen,
 		AllowedAdminHosts: splitCSV(*adminHostsCSV),
 		AdminToken:        token,
+		ControlMode:       controlMode,
 		AdminEd25519Pub:   adminPub,
+		AdminEd25519Priv:  adminPriv,
 		IssuingCA:         issuingCA,
 	})
 	if err != nil {
@@ -180,8 +207,12 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	if adminTLS != nil {
 		adminScheme = "https"
 	}
-	fmt.Fprintf(stdout, "vauban-server listening: agent_mtls=https://%s admin_local=%s://%s db=%s\n",
-		*agentListen, adminScheme, *adminListen, *dbPath)
+	modeDesc := string(protocol.ControlModeOffline)
+	if controlMode == protocol.ControlModeActive {
+		modeDesc = "active (pull-only order dispatch)"
+	}
+	fmt.Fprintf(stdout, "vauban-server listening: mode=%s agent_mtls=https://%s admin_local=%s://%s db=%s\n",
+		modeDesc, *agentListen, adminScheme, *adminListen, *dbPath)
 	return cp.Start(ctx)
 }
 
@@ -208,6 +239,28 @@ func readTokenFileSecure(path string) (string, error) {
 		return server.LoadSecretTokenFile(path)
 	}
 	return server.LoadSecretTokenFile(path)
+}
+
+func loadAdminEd25519PrivateKeyFile(path string) (ed25519.PrivateKey, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat admin Ed25519 private key %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("admin Ed25519 private key %q is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" && (info.Mode().Perm()&0o077) != 0 {
+		return nil, fmt.Errorf("admin Ed25519 private key %q has insecure mode %04o (expected 0600 or 0400)", path, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read admin Ed25519 private key %q: %w", path, err)
+	}
+	priv, err := crypto.ParseEd25519PrivateKeyPEM(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse admin Ed25519 private key %q: %w", path, err)
+	}
+	return priv, nil
 }
 
 func loadCertPoolFromFile(path string) (*x509.CertPool, error) {

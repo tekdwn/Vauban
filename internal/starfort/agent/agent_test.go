@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,7 +136,11 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 		ClientKeyPath:       keyPath,
 		AdminEd25519PubPath: pubPath,
 		Allowlist: config.RemediationAllowlist{
-			AllowedServices: []string{"nginx.service"},
+			AllowedServices:      []string{"nginx.service"},
+			AllowedPackages:      []string{"openssl"},
+			AllowedFirewallPorts: []uint16{443, 8443},
+			PackageManager:       "apt",
+			FirewallBackend:      "iptables",
 		},
 	}
 	cfgBytes, _ := json.Marshal(cfgObj)
@@ -180,18 +186,50 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent.New(readOnly=true): %v", err)
 	}
+	// Mutate caller slice after agent.New to verify defensive slice copying.
+	loadedCfg.Allowlist.AllowedServices[0] = "tampered.service"
 	if err := roAgent.PollOnce(ctx); err != nil {
 		t.Fatalf("roAgent.PollOnce: %v", err)
 	}
+	loadedCfg.Allowlist.AllowedServices[0] = "nginx.service"
 	// Verify automated mTLS CSR renewal + live hot-reload rotated the active leaf certificate!
 	if roAgent.ActiveCertificateSerialHex() == initialSerial {
 		t.Fatalf("expected starfort to auto-renew and hot-reload expiring certificate via Intermediate Issuing CA")
 	}
 
-	// Confirm inventory was pushed AND task1 was rejected as "failed" due to read-only mode.
+	// Confirm inventory (including HostRemediationCapabilities) was pushed AND preserved via GET /api/v1/admin/inventories,
+	// and task1 was rejected as "failed" due to read-only mode.
 	storedInv, err := st.GetHostInventory(ctx, "starfort-node-01")
 	if err != nil || len(storedInv.ListeningSockets) != 1 || storedInv.ListeningSockets[0].Port != 443 {
 		t.Fatalf("expected stored HostInventory with port 443, got %+v (err=%v)", storedInv, err)
+	}
+	if storedInv.Remediation == nil || !storedInv.Remediation.ReadOnly ||
+		len(storedInv.Remediation.AllowedServices) != 1 || storedInv.Remediation.AllowedServices[0] != "nginx.service" ||
+		len(storedInv.Remediation.AllowedPackages) != 1 || storedInv.Remediation.AllowedPackages[0] != "openssl" ||
+		len(storedInv.Remediation.AllowedFirewallPorts) != 2 || storedInv.Remediation.AllowedFirewallPorts[0] != 443 ||
+		storedInv.Remediation.FirewallBackend != "iptables" || storedInv.Remediation.PackageManager != "apt" {
+		t.Fatalf("unexpected stored HostInventory.Remediation in read-only mode: %+v", storedInv.Remediation)
+	}
+
+	adminReq, err := http.NewRequest(http.MethodGet, "http://"+adminLn.Addr().String()+"/api/v1/admin/inventories", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest: %v", err)
+	}
+	adminReq.Header.Set("Authorization", "Bearer starfort-agent-test-admin-token")
+	adminResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(adminReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/admin/inventories: %v", err)
+	}
+	adminBody, _ := io.ReadAll(adminResp.Body)
+	_ = adminResp.Body.Close()
+	if adminResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/admin/inventories status=%d body=%s", adminResp.StatusCode, string(adminBody))
+	}
+	var invList struct {
+		Inventories []protocol.HostInventory `json:"inventories"`
+	}
+	if err := json.Unmarshal(adminBody, &invList); err != nil || len(invList.Inventories) != 1 || invList.Inventories[0].Remediation == nil || !invList.Inventories[0].Remediation.ReadOnly {
+		t.Fatalf("expected GET /api/v1/admin/inventories to preserve HostInventory.Remediation, got %s (err=%v)", string(adminBody), err)
 	}
 	tasks, err := st.ListRemediationTasks(ctx)
 	if err != nil || len(tasks) != 1 || tasks[0].Status != string(protocol.TaskStatusFailed) {
@@ -237,6 +275,10 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	}
 	if len(recRunner.executed) != 1 || recRunner.executed[0] != "/usr/bin/systemctl reload -- nginx.service" {
 		t.Fatalf("unexpected executed commands: %+v", recRunner.executed)
+	}
+	rwInv, err := st.GetHostInventory(ctx, "starfort-node-01")
+	if err != nil || rwInv.Remediation == nil || rwInv.Remediation.ReadOnly {
+		t.Fatalf("expected updated HostInventory.Remediation.ReadOnly=false, got %+v (err=%v)", rwInv, err)
 	}
 
 	// Verify jitter helper stays strictly within [base*(1-jitter), base*(1+jitter)].

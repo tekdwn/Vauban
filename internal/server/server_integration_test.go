@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,10 +191,12 @@ func TestSapperCannotAccessStarfortOrAdminEndpoints(t *testing.T) {
 		{method: http.MethodPost, path: "/api/v1/starfort/inventory", body: map[string]any{}},
 		{method: http.MethodGet, path: "/api/v1/starfort/tasks"},
 		{method: http.MethodPost, path: "/api/v1/starfort/tasks", body: map[string]any{}},
+		{method: http.MethodGet, path: "/api/v1/admin/status"},
 		{method: http.MethodGet, path: "/api/v1/admin/agents"},
 		{method: http.MethodGet, path: "/api/v1/admin/inventories"},
 		{method: http.MethodGet, path: "/api/v1/admin/findings"},
 		{method: http.MethodPost, path: "/api/v1/admin/tasks", body: map[string]any{}},
+		{method: http.MethodPost, path: "/api/v1/admin/remediations/dispatch", body: map[string]any{}},
 	}
 
 	for _, tc := range forbiddenForSapper {
@@ -572,4 +575,341 @@ func TestEndToEndControlPlaneWorkflow(t *testing.T) {
 	if status != http.StatusForbidden {
 		t.Fatalf("expected HTTP 403 for revoked sapper certificate, got %d", status)
 	}
+}
+
+func TestDualModeOfflineVsActiveDispatchWorkflow(t *testing.T) {
+	pub1, priv1, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair(1): %v", err)
+	}
+	pub2, _, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair(2): %v", err)
+	}
+
+	const adminToken = "dual-mode-admin-bearer-token"
+
+	// 1. Validate server.New mode & key invariants.
+	t.Run("config_mode_and_key_invariants", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer st.Close()
+
+		// Invalid ControlMode rejected.
+		if _, err := New(Config{
+			Store:       st,
+			AdminToken:  adminToken,
+			ControlMode: protocol.ControlMode("hybrid"),
+		}); err == nil {
+			t.Fatalf("expected error for unsupported ControlMode")
+		}
+
+		// Default (offline) and explicit offline mode MUST reject AdminEd25519Priv.
+		for _, mode := range []protocol.ControlMode{"", protocol.ControlModeOffline} {
+			if _, err := New(Config{
+				Store:            st,
+				AdminToken:       adminToken,
+				ControlMode:      mode,
+				AdminEd25519Priv: priv1,
+			}); err == nil {
+				t.Fatalf("expected offline mode (%q) to reject AdminEd25519Priv", mode)
+			}
+		}
+
+		// Active mode rejects missing or truncated AdminEd25519Priv.
+		if _, err := New(Config{
+			Store:       st,
+			AdminToken:  adminToken,
+			ControlMode: protocol.ControlModeActive,
+		}); err == nil {
+			t.Fatalf("expected active mode without AdminEd25519Priv to fail")
+		}
+		if _, err := New(Config{
+			Store:            st,
+			AdminToken:       adminToken,
+			ControlMode:      protocol.ControlModeActive,
+			AdminEd25519Priv: priv1[:16],
+		}); err == nil {
+			t.Fatalf("expected active mode with truncated AdminEd25519Priv to fail")
+		}
+
+		// Active mode rejects mismatched AdminEd25519Pub.
+		if _, err := New(Config{
+			Store:            st,
+			AdminToken:       adminToken,
+			ControlMode:      protocol.ControlModeActive,
+			AdminEd25519Priv: priv1,
+			AdminEd25519Pub:  pub2,
+		}); err == nil {
+			t.Fatalf("expected active mode with mismatched AdminEd25519Pub to fail")
+		}
+
+		// Active mode derives AdminEd25519Pub when omitted and accepts matching AdminEd25519Pub.
+		cpDerived, err := New(Config{
+			Store:            st,
+			AdminToken:       adminToken,
+			ControlMode:      protocol.ControlModeActive,
+			AdminEd25519Priv: priv1,
+		})
+		if err != nil || !bytes.Equal(cpDerived.adminPub, pub1) {
+			t.Fatalf("expected active mode to derive adminPub from priv1, err=%v", err)
+		}
+	})
+
+	// 2. Offline mode HTTP behavior: GET /api/v1/admin/status -> offline/false,
+	//    POST /api/v1/admin/remediations/dispatch -> 403 Forbidden.
+	t.Run("offline_mode_status_and_403_dispatch", func(t *testing.T) {
+		h, _, _, _ := startTestControlPlane(t)
+		defer h.cleanup()
+
+		// Missing bearer token -> 401.
+		status, _ := doJSONRequest(t, h.adminHTTP, http.MethodGet, h.adminBaseURL+"/api/v1/admin/status", "", nil)
+		if status != http.StatusUnauthorized {
+			t.Fatalf("GET /api/v1/admin/status without token got %d, want 401", status)
+		}
+
+		status, body := doJSONRequest(t, h.adminHTTP, http.MethodGet, h.adminBaseURL+"/api/v1/admin/status", h.adminToken, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET /api/v1/admin/status failed: %d %s", status, string(body))
+		}
+		var stResp protocol.ServerStatusResponse
+		if err := json.Unmarshal(body, &stResp); err != nil {
+			t.Fatalf("unmarshal ServerStatusResponse: %v", err)
+		}
+		if stResp.ControlMode != protocol.ControlModeOffline || stResp.CanDispatchRemediations {
+			t.Fatalf("unexpected offline ServerStatusResponse: %+v", stResp)
+		}
+
+		status, body = doJSONRequest(t, h.adminHTTP, http.MethodPost, h.adminBaseURL+"/api/v1/admin/remediations/dispatch", h.adminToken, protocol.DispatchRemediationRequest{
+			TargetAgentID: "starfort-01",
+			Action:        protocol.ActionReloadService,
+			Parameters: protocol.ActionParameters{
+				ReloadService: &protocol.ReloadServiceParams{UnitName: "nginx.service"},
+			},
+		})
+		if status != http.StatusForbidden {
+			t.Fatalf("POST /api/v1/admin/remediations/dispatch in offline mode got %d (%s), want 403", status, string(body))
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(body, &errBody); err != nil || errBody["error"] != "server is running in offline signing mode; sign tasks locally with vauban-ctl" {
+			t.Fatalf("unexpected 403 error payload: %s", string(body))
+		}
+	})
+
+	// 3. Active mode end-to-end pull-only dispatch:
+	//    GET /api/v1/admin/status -> active/true,
+	//    POST /api/v1/admin/remediations/dispatch -> 201 Created with valid Ed25519 signature,
+	//    starfort pulls over mTLS, verifies signature, reports receipt, and triggers verification job!
+	t.Run("active_mode_end_to_end_pull_dispatch_and_inventory_capabilities", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer st.Close()
+
+		ca, err := crypto.NewRootCA("Vauban Active Mode Test CA", 24*time.Hour)
+		if err != nil {
+			t.Fatalf("NewRootCA: %v", err)
+		}
+		srvIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+			CommonName:  "vauban-server.internal",
+			Role:        crypto.RoleServer,
+			DNSNames:    []string{"vauban-server.internal", "localhost"},
+			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		})
+		if err != nil {
+			t.Fatalf("issue server cert: %v", err)
+		}
+		srvTLSCert, _ := srvIssued.TLSCertificate()
+		srvTLSConfig, err := crypto.BuildServerTLSConfig(ca.CertPool(), srvTLSCert)
+		if err != nil {
+			t.Fatalf("BuildServerTLSConfig: %v", err)
+		}
+
+		starfortIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+			CommonName: "starfort-01",
+			Role:       crypto.RoleStarfort,
+		})
+		if err != nil {
+			t.Fatalf("issue starfort cert: %v", err)
+		}
+		starfortTLSCert, _ := starfortIssued.TLSCertificate()
+		starfortClientTLS, err := crypto.BuildClientTLSConfig(ca.CertPool(), starfortTLSCert, "vauban-server.internal")
+		if err != nil {
+			t.Fatalf("BuildClientTLSConfig: %v", err)
+		}
+
+		cp, err := New(Config{
+			Store:            st,
+			Correlator:       correlator.New(st, nil),
+			AgentTLSConfig:   srvTLSConfig,
+			AdminToken:       adminToken,
+			ControlMode:      protocol.ControlModeActive,
+			AdminEd25519Priv: priv1,
+		})
+		if err != nil {
+			t.Fatalf("server.New(active): %v", err)
+		}
+
+		agentRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen agent: %v", err)
+		}
+		agentLn := tls.NewListener(agentRawLn, srvTLSConfig)
+		adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen admin: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- cp.ServeListeners(ctx, agentLn, adminLn)
+		}()
+		defer func() {
+			cancel()
+			<-doneCh
+		}()
+
+		adminBase := "http://" + adminLn.Addr().String()
+		agentBase := "https://" + agentLn.Addr().String()
+		adminHTTP := &http.Client{Timeout: 5 * time.Second}
+		starfortHTTP := &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: starfortClientTLS},
+		}
+
+		// (a) Check GET /api/v1/admin/status reports active mode.
+		status, body := doJSONRequest(t, adminHTTP, http.MethodGet, adminBase+"/api/v1/admin/status", adminToken, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET /api/v1/admin/status got %d: %s", status, string(body))
+		}
+		var stResp protocol.ServerStatusResponse
+		if err := json.Unmarshal(body, &stResp); err != nil || stResp.ControlMode != protocol.ControlModeActive || !stResp.CanDispatchRemediations {
+			t.Fatalf("unexpected active ServerStatusResponse: %+v (err=%v)", stResp, err)
+		}
+
+		// (b) Push HostInventory with Remediation capabilities and verify GET /api/v1/admin/inventories round-trips it.
+		now := time.Now().UTC()
+		invPayload := protocol.HostInventory{
+			AgentID:     "starfort-01",
+			Hostname:    "app01.internal.vauban.local",
+			CollectedAt: now,
+			OS:          protocol.OSMetadata{Family: "linux", Architecture: "amd64"},
+			ListeningSockets: []protocol.ListeningSocket{
+				{Protocol: protocol.ProtocolTCP, LocalAddress: "0.0.0.0", Port: 9090, ProcessName: "metrics"},
+			},
+			Remediation: &protocol.HostRemediationCapabilities{
+				ReadOnly:             false,
+				AllowedServices:      []string{"nginx.service"},
+				AllowedPackages:      []string{"openssl"},
+				AllowedFirewallPorts: []uint16{9090},
+				FirewallBackend:      "iptables",
+				PackageManager:       "apt",
+			},
+		}
+		status, body = doJSONRequest(t, starfortHTTP, http.MethodPost, agentBase+"/api/v1/starfort/inventory", "", invPayload)
+		if status != http.StatusOK {
+			t.Fatalf("POST /api/v1/starfort/inventory failed: %d %s", status, string(body))
+		}
+
+		status, body = doJSONRequest(t, adminHTTP, http.MethodGet, adminBase+"/api/v1/admin/inventories", adminToken, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET /api/v1/admin/inventories failed: %d %s", status, string(body))
+		}
+		var invResp struct {
+			Inventories []protocol.HostInventory `json:"inventories"`
+		}
+		if err := json.Unmarshal(body, &invResp); err != nil || len(invResp.Inventories) != 1 || invResp.Inventories[0].Remediation == nil {
+			t.Fatalf("expected HostInventory.Remediation in /api/v1/admin/inventories, got %s (err=%v)", string(body), err)
+		}
+		gotRem := invResp.Inventories[0].Remediation
+		if gotRem.ReadOnly || len(gotRem.AllowedFirewallPorts) != 1 || gotRem.AllowedFirewallPorts[0] != 9090 || gotRem.FirewallBackend != "iptables" {
+			t.Fatalf("unexpected round-tripped Remediation capabilities: %+v", gotRem)
+		}
+
+		// (c) Validation errors on POST /api/v1/admin/remediations/dispatch (unknown fields, out-of-range TTL).
+		unknownReq, _ := http.NewRequest(http.MethodPost, adminBase+"/api/v1/admin/remediations/dispatch",
+			strings.NewReader(`{"target_agent_id":"starfort-01","action":"ACTION_RELOAD_SERVICE","parameters":{"reload_service":{"unit_name":"nginx.service"}},"shell":"id"}`))
+		unknownReq.Header.Set("Authorization", "Bearer "+adminToken)
+		unknownReq.Header.Set("Content-Type", "application/json")
+		unknownResp, err := adminHTTP.Do(unknownReq)
+		if err != nil {
+			t.Fatalf("dispatch unknown field request: %v", err)
+		}
+		_ = unknownResp.Body.Close()
+		if unknownResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 on unknown field in dispatch payload, got %d", unknownResp.StatusCode)
+		}
+
+		status, _ = doJSONRequest(t, adminHTTP, http.MethodPost, adminBase+"/api/v1/admin/remediations/dispatch", adminToken, protocol.DispatchRemediationRequest{
+			TargetAgentID: "starfort-01",
+			Action:        protocol.ActionReloadService,
+			Parameters: protocol.ActionParameters{
+				ReloadService: &protocol.ReloadServiceParams{UnitName: "nginx.service"},
+			},
+			TTLSeconds: 30, // < 60s minimum
+		})
+		if status != http.StatusBadRequest {
+			t.Fatalf("expected 400 on ttl_seconds=30, got %d", status)
+		}
+
+		// (d) Dispatch valid typed firewall remediation in active mode -> 201 Created.
+		status, body = doJSONRequest(t, adminHTTP, http.MethodPost, adminBase+"/api/v1/admin/remediations/dispatch", adminToken, protocol.DispatchRemediationRequest{
+			TargetAgentID: "starfort-01",
+			Action:        protocol.ActionApplyFirewallRule,
+			Parameters: protocol.ActionParameters{
+				ApplyFirewallRule: &protocol.ApplyFirewallRuleParams{
+					Direction:  protocol.FirewallDirectionInbound,
+					Decision:   protocol.FirewallDecisionDeny,
+					Protocol:   protocol.ProtocolTCP,
+					SourceCIDR: "0.0.0.0/0",
+					Port:       9090,
+				},
+			},
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("POST /api/v1/admin/remediations/dispatch failed: %d %s", status, string(body))
+		}
+		var createdTask protocol.SignedRemediationTask
+		if err := json.Unmarshal(body, &createdTask); err != nil {
+			t.Fatalf("unmarshal created SignedRemediationTask: %v", err)
+		}
+		if !strings.HasPrefix(createdTask.TaskID, "task-") || len(createdTask.TaskID) != len("task-")+12 {
+			t.Fatalf("expected task-<12hex> TaskID, got %q", createdTask.TaskID)
+		}
+		if gotTTL := createdTask.ExpiresAt.Sub(createdTask.IssuedAt); gotTTL != 5*time.Minute {
+			t.Fatalf("expected default 5m TTL, got %s", gotTTL)
+		}
+
+		// (e) starfort-01 pulls task via mTLS GET /api/v1/starfort/tasks, verifies signature against pub1, and reports receipt.
+		status, body = doJSONRequest(t, starfortHTTP, http.MethodGet, agentBase+"/api/v1/starfort/tasks", "", nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET /api/v1/starfort/tasks failed: %d %s", status, string(body))
+		}
+		var pulled protocol.PollRemediationTasksResponse
+		if err := json.Unmarshal(body, &pulled); err != nil || len(pulled.Tasks) != 1 {
+			t.Fatalf("expected 1 pulled task, got %+v (err=%v)", pulled, err)
+		}
+		verifier, err := crypto.NewRemediationVerifier(pub1, crypto.WithAgentID("starfort-01"))
+		if err != nil {
+			t.Fatalf("NewRemediationVerifier: %v", err)
+		}
+		if err := verifier.Verify(&pulled.Tasks[0]); err != nil {
+			t.Fatalf("starfort Ed25519 signature verification of server-dispatched task failed: %v", err)
+		}
+
+		status, body = doJSONRequest(t, starfortHTTP, http.MethodPost, agentBase+"/api/v1/starfort/tasks", "", protocol.RemediationTaskResult{
+			TaskID:      createdTask.TaskID,
+			AgentID:     "starfort-01",
+			Status:      protocol.TaskStatusSucceeded,
+			Detail:      "applied iptables DROP on TCP 9090",
+			CompletedAt: time.Now().UTC(),
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST /api/v1/starfort/tasks completion failed: %d %s", status, string(body))
+		}
+	})
 }
