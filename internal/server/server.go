@@ -25,6 +25,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,8 @@ type Config struct {
 	AdminEd25519Priv  ed25519.PrivateKey // Required in active mode; forbidden in offline mode
 	IssuingCA         *crypto.InternalCA // Optional Intermediate Issuing CA for mTLS leaf renewal (Root CA key stays offline)
 	RenewalLeafTTL    time.Duration
+	SchedulerInterval time.Duration // Optional background audit schedule poll cadence (defaults to 15s)
+	SSEKeepalive      time.Duration // Optional SSE keepalive comment cadence (defaults to 20s)
 	AgentRateRPS      float64
 	AgentRateBurst    float64
 	NowFn             func() time.Time
@@ -101,8 +104,23 @@ type ControlPlane struct {
 	adminPriv         ed25519.PrivateKey
 	issuingCA         *crypto.InternalCA
 	renewalTTL        time.Duration
+	schedulerInterval time.Duration
+	sseKeepalive      time.Duration
 	nowFn             func() time.Time
 	agentLimiter      *perAgentRateLimiter
+
+	broker        *eventBroker
+	webhookClient *http.Client
+	webhookSem    chan struct{}
+
+	shutdownOnce  sync.Once
+	shutdownCh    chan struct{}
+	schedulerOnce sync.Once
+	bgMu          sync.Mutex
+	bgClosed      bool
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
 
 	agentHTTP *http.Server
 	adminHTTP *http.Server
@@ -195,6 +213,15 @@ func New(cfg Config) (*ControlPlane, error) {
 	if renewalTTL <= 0 {
 		renewalTTL = crypto.DefaultLeafValidity
 	}
+	schedInterval := cfg.SchedulerInterval
+	if schedInterval <= 0 {
+		schedInterval = defaultSchedulerInterval
+	}
+	sseKeepalive := cfg.SSEKeepalive
+	if sseKeepalive <= 0 {
+		sseKeepalive = defaultSSEKeepaliveInterval
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	cp := &ControlPlane{
 		store:             cfg.Store,
@@ -210,8 +237,21 @@ func New(cfg Config) (*ControlPlane, error) {
 		adminPriv:         adminPriv,
 		issuingCA:         cfg.IssuingCA,
 		renewalTTL:        renewalTTL,
+		schedulerInterval: schedInterval,
+		sseKeepalive:      sseKeepalive,
 		nowFn:             nowFn,
 		agentLimiter:      newPerAgentRateLimiter(rps, burst),
+		broker:            newEventBroker(),
+		webhookClient: &http.Client{
+			Timeout: webhookHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		webhookSem:        make(chan struct{}, maxConcurrentWebhooks),
+		shutdownCh:        make(chan struct{}),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 	}
 
 	cp.agentHTTP = &http.Server{
@@ -264,9 +304,11 @@ func (cp *ControlPlane) Start(ctx context.Context) error {
 	return cp.ServeListeners(ctx, agentLn, adminLn)
 }
 
-// ServeListeners runs the agent HTTP server on agentLn and the admin HTTP server on adminLn
-// until ctx is cancelled.
+// ServeListeners runs the agent HTTP server on agentLn, the admin HTTP server on adminLn,
+// and the background recurring audit scheduler until ctx is cancelled.
 func (cp *ControlPlane) ServeListeners(ctx context.Context, agentLn, adminLn net.Listener) error {
+	cp.startScheduler(ctx)
+
 	errCh := make(chan error, 2)
 
 	go func() {
@@ -294,11 +336,51 @@ func (cp *ControlPlane) ServeListeners(ctx context.Context, agentLn, adminLn net
 	}
 }
 
-// Shutdown gracefully stops both listeners.
+// Shutdown gracefully stops both listeners, closes SSE streams, stops the background
+// scheduler, and waits for any in-flight background webhook deliveries.
 func (cp *ControlPlane) Shutdown(ctx context.Context) error {
+	cp.shutdownOnce.Do(func() {
+		close(cp.shutdownCh)
+	})
+
 	errA := cp.agentHTTP.Shutdown(ctx)
 	errB := cp.adminHTTP.Shutdown(ctx)
+
+	cp.bgMu.Lock()
+	cp.bgClosed = true
+	cp.bgMu.Unlock()
+
+	waitCh := make(chan struct{})
+	go func() {
+		cp.bgWG.Wait()
+		close(waitCh)
+	}()
+
+	select {
+	case <-waitCh:
+		cp.bgCancel()
+	case <-ctx.Done():
+		cp.bgCancel()
+		<-waitCh
+	}
+
 	return errors.Join(errA, errB)
+}
+
+func (cp *ControlPlane) spawnBackground(fn func(context.Context)) {
+	cp.bgMu.Lock()
+	if cp.bgClosed {
+		cp.bgMu.Unlock()
+		return
+	}
+	cp.bgWG.Add(1)
+	bgCtx := cp.bgCtx
+	cp.bgMu.Unlock()
+
+	go func() {
+		defer cp.bgWG.Done()
+		fn(bgCtx)
+	}()
 }
 
 // AgentHandler returns the HTTP handler mounted on the strict mTLS agent listener.
@@ -326,6 +408,7 @@ func (cp *ControlPlane) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/v1/admin/status", cp.handleAdminStatus)
+	mux.HandleFunc("GET /api/v1/admin/events", cp.handleAdminEvents)
 	mux.HandleFunc("GET /api/v1/admin/agents", cp.handleAdminListAgents)
 	mux.HandleFunc("GET /api/v1/admin/inventories", cp.handleAdminListInventories)
 	mux.HandleFunc("GET /api/v1/admin/policies", cp.handleAdminListPolicies)
@@ -334,12 +417,27 @@ func (cp *ControlPlane) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/jobs", cp.handleAdminListJobs)
 	mux.HandleFunc("POST /api/v1/admin/jobs", cp.handleAdminEnqueueJob)
 	mux.HandleFunc("GET /api/v1/admin/reports", cp.handleAdminListReports)
+	mux.HandleFunc("GET /api/v1/admin/reports/history", cp.handleAdminListReportHistory)
 	mux.HandleFunc("GET /api/v1/admin/findings", cp.handleAdminListFindings)
 	mux.HandleFunc("GET /api/v1/admin/tasks", cp.handleAdminListTasks)
 	mux.HandleFunc("POST /api/v1/admin/tasks", cp.handleAdminEnqueueTask)
 	mux.HandleFunc("POST /api/v1/admin/remediations/dispatch", cp.handleAdminDispatchRemediation)
 	mux.HandleFunc("GET /api/v1/admin/revocations", cp.handleAdminListRevocations)
 	mux.HandleFunc("POST /api/v1/admin/revocations", cp.handleAdminRevokeCertificate)
+
+	mux.HandleFunc("GET /api/v1/admin/schedules", cp.handleAdminListSchedules)
+	mux.HandleFunc("POST /api/v1/admin/schedules", cp.handleAdminCreateSchedule)
+	mux.HandleFunc("PUT /api/v1/admin/schedules/{id}", cp.handleAdminUpdateSchedule)
+	mux.HandleFunc("DELETE /api/v1/admin/schedules/{id}", cp.handleAdminDeleteSchedule)
+
+	mux.HandleFunc("GET /api/v1/admin/webhooks", cp.handleAdminListWebhooks)
+	mux.HandleFunc("POST /api/v1/admin/webhooks", cp.handleAdminCreateWebhook)
+	mux.HandleFunc("DELETE /api/v1/admin/webhooks/{id}", cp.handleAdminDeleteWebhook)
+	mux.HandleFunc("POST /api/v1/admin/webhooks/{id}/test", cp.handleAdminTestWebhook)
+
+	mux.HandleFunc("GET /api/v1/admin/campaigns", cp.handleAdminListCampaigns)
+	mux.HandleFunc("POST /api/v1/admin/campaigns", cp.handleAdminCreateCampaign)
+	mux.HandleFunc("GET /api/v1/admin/campaigns/{id}/report", cp.handleAdminCampaignReport)
 
 	staticSub, err := fs.Sub(web.StaticFS, "static")
 	if err == nil {
@@ -514,6 +612,13 @@ func (cp *ControlPlane) handleStarfortHeartbeat(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:      EventHeartbeat,
+		Timestamp: now,
+		AgentID:   id.AgentID,
+		Detail:    req.Hostname,
+	})
+
 	writeJSON(w, http.StatusOK, protocol.HeartbeatResponse{
 		AgentID:      id.AgentID,
 		Role:         string(id.Role),
@@ -554,16 +659,24 @@ func (cp *ControlPlane) handleStarfortInventory(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	findings, err := cp.correlator.CorrelateAll(r.Context())
+	delta, err := cp.correlator.CorrelateAllWithDelta(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:      EventInventoryUpdated,
+		Timestamp: now,
+		AgentID:   id.AgentID,
+		Detail:    inv.Hostname,
+	})
+	cp.emitCorrelationTransitions(delta, now)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "accepted",
 		"agent_id":      id.AgentID,
-		"open_findings": len(findings),
+		"open_findings": len(delta.OpenFindings),
 	})
 }
 
@@ -630,6 +743,27 @@ func (cp *ControlPlane) handleStarfortCompleteTask(w http.ResponseWriter, r *htt
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+
+	now := cp.nowFn().UTC()
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:      EventTaskCompleted,
+		Timestamp: now,
+		AgentID:   res.AgentID,
+		TaskID:    res.TaskID,
+		Detail:    string(res.Status),
+	})
+	cp.dispatchRemediationWebhook(*task, res, now)
+	for _, vj := range verificationJobs {
+		cp.publishEvent(protocol.ControlPlaneEvent{
+			Type:       EventJobEnqueued,
+			Timestamp:  now,
+			AgentID:    res.AgentID,
+			TargetHost: vj.TargetHost,
+			TaskID:     res.TaskID,
+			JobID:      vj.JobID,
+			Detail:     "verification",
+		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -735,8 +869,23 @@ func (cp *ControlPlane) handleSapperSubmitReport(w http.ResponseWriter, r *http.
 		return
 	}
 
-	findings, err := cp.correlator.CorrelateAll(r.Context())
+	rep.AuditedAt = now
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:       EventReportReceived,
+		Timestamp:  now,
+		AgentID:    id.AgentID,
+		TargetHost: rep.TargetHost,
+		JobID:      rep.JobID,
+	})
+
+	delta, err := cp.correlator.CorrelateReport(r.Context(), rep)
 	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	cp.emitCorrelationTransitions(delta, now)
+
+	if err := cp.evaluateRunningCampaignsForReport(r.Context(), rep, delta.OpenFindings, now); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -744,7 +893,7 @@ func (cp *ControlPlane) handleSapperSubmitReport(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "accepted",
 		"job_id":        rep.JobID,
-		"open_findings": len(findings),
+		"open_findings": len(delta.OpenFindings),
 	})
 }
 
@@ -823,15 +972,51 @@ func (cp *ControlPlane) handleAdminDispatchRemediation(w http.ResponseWriter, r 
 		return
 	}
 
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:      EventTaskDispatched,
+		Timestamp: now,
+		AgentID:   task.TargetAgentID,
+		TaskID:    task.TaskID,
+		Detail:    string(task.Action),
+	})
 	writeJSON(w, http.StatusCreated, task)
 }
 
 func generateDispatchedTaskID() (string, error) {
+	return generatePrefixedID("task-")
+}
+
+func generatePrefixedID(prefix string) (string, error) {
 	var buf [6]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
-	return "task-" + hex.EncodeToString(buf[:]), nil
+	return prefix + hex.EncodeToString(buf[:]), nil
+}
+
+func (cp *ControlPlane) emitCorrelationTransitions(delta correlator.CorrelationDelta, now time.Time) {
+	for _, f := range delta.NewlyOpened {
+		cp.publishEvent(protocol.ControlPlaneEvent{
+			Type:       EventFindingOpened,
+			Timestamp:  now,
+			AgentID:    f.AgentID,
+			TargetHost: f.TargetHost,
+			JobID:      f.LastReportID,
+			Detail:     f.Title,
+		})
+		cp.dispatchFindingWebhook(protocol.WebhookEventFindingOpened, f, now)
+	}
+	for _, f := range delta.NewlyResolved {
+		cp.publishEvent(protocol.ControlPlaneEvent{
+			Type:       EventFindingResolved,
+			Timestamp:  now,
+			AgentID:    f.AgentID,
+			TargetHost: f.TargetHost,
+			JobID:      f.LastReportID,
+			Detail:     f.Title,
+		})
+		cp.dispatchFindingWebhook(protocol.WebhookEventFindingResolved, f, now)
+	}
 }
 
 func (cp *ControlPlane) handleAdminListAgents(w http.ResponseWriter, r *http.Request) {
@@ -889,10 +1074,12 @@ func (cp *ControlPlane) handleAdminUpsertPolicy(w http.ResponseWriter, r *http.R
 		writeJSONError(w, http.StatusInternalServerError, "failed to save policy")
 		return
 	}
-	if _, err := cp.correlator.CorrelateAll(r.Context()); err != nil {
+	delta, err := cp.correlator.CorrelateAllWithDelta(r.Context())
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to run correlation")
 		return
 	}
+	cp.emitCorrelationTransitions(delta, pol.UpdatedAt)
 	writeJSON(w, http.StatusOK, pol)
 }
 
@@ -914,6 +1101,14 @@ func (cp *ControlPlane) handleAdminEnqueueJob(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, code, err.Error())
 		return
 	}
+	if strings.TrimSpace(job.JobID) == "" {
+		jobID, err := generatePrefixedID("job-")
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to generate job_id")
+			return
+		}
+		job.JobID = jobID
+	}
 	if job.CreatedAt.IsZero() {
 		job.CreatedAt = cp.nowFn().UTC()
 	}
@@ -929,6 +1124,12 @@ func (cp *ControlPlane) handleAdminEnqueueJob(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusInternalServerError, "failed to enqueue job")
 		return
 	}
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:       EventJobEnqueued,
+		Timestamp:  cp.nowFn().UTC(),
+		TargetHost: job.TargetHost,
+		JobID:      job.JobID,
+	})
 	writeJSON(w, http.StatusCreated, job)
 }
 
@@ -936,6 +1137,28 @@ func (cp *ControlPlane) handleAdminListReports(w http.ResponseWriter, r *http.Re
 	reps, err := cp.store.ListLatestPerimeterReports(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to list reports")
+		return
+	}
+	if reps == nil {
+		reps = []protocol.PerimeterAuditReport{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reports": reps})
+}
+
+func (cp *ControlPlane) handleAdminListReportHistory(w http.ResponseWriter, r *http.Request) {
+	targetHost := strings.TrimSpace(r.URL.Query().Get("target_host"))
+	limit := 50
+	if limitStr := strings.TrimSpace(r.URL.Query().Get("limit")); limitStr != "" {
+		parsed, err := strconv.Atoi(limitStr)
+		if err != nil || parsed <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid limit parameter (must be a positive integer)")
+			return
+		}
+		limit = parsed
+	}
+	reps, err := cp.store.ListPerimeterReportHistory(r.Context(), targetHost, limit)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to list report history")
 		return
 	}
 	if reps == nil {
@@ -1009,6 +1232,13 @@ func (cp *ControlPlane) handleAdminEnqueueTask(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, http.StatusInternalServerError, "failed to enqueue task")
 		return
 	}
+	cp.publishEvent(protocol.ControlPlaneEvent{
+		Type:      EventTaskDispatched,
+		Timestamp: cp.nowFn().UTC(),
+		AgentID:   task.TargetAgentID,
+		TaskID:    task.TaskID,
+		Detail:    string(task.Action),
+	})
 	writeJSON(w, http.StatusCreated, task)
 }
 

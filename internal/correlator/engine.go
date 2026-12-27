@@ -45,9 +45,96 @@ type hostContext struct {
 	policy    *protocol.HostExposurePolicy
 }
 
+// CorrelationDelta captures active open findings alongside newly opened and newly resolved
+// finding transitions produced by a correlation pass so control-plane SSE streams and
+// webhooks fire only on genuine state transitions.
+type CorrelationDelta struct {
+	OpenFindings  []protocol.SecurityFinding
+	NewlyOpened   []protocol.SecurityFinding
+	NewlyResolved []protocol.SecurityFinding
+}
+
+var portPostureDriftRules = []string{
+	"tls_protocol",
+	"tls_cert_expiry",
+	"http_security_headers",
+	"cors_misconfig",
+	"insecure_cookie",
+	"ssh_root_login_exposed",
+	"ssh_password_auth_exposed",
+}
+
 // CorrelateAll evaluates latest HostInventory snapshots, admin HostExposurePolicies,
-// and latest server-ordered PerimeterAuditReports to upsert active findings and resolve fixed ones.
+// and latest server-ordered merged PerimeterAuditReports to upsert active findings
+// and resolve fixed ones.
 func (e *Engine) CorrelateAll(ctx context.Context) ([]protocol.SecurityFinding, error) {
+	delta, err := e.CorrelateAllWithDelta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return delta.OpenFindings, nil
+}
+
+// CorrelateAllWithDelta evaluates all stored inventories, policies, and merged perimeter
+// reports and returns open findings alongside newly opened and newly resolved transitions.
+func (e *Engine) CorrelateAllWithDelta(ctx context.Context) (CorrelationDelta, error) {
+	targetIndex, err := e.loadTargetIndex(ctx)
+	if err != nil {
+		return CorrelationDelta{}, err
+	}
+	reports, err := e.store.ListLatestPerimeterReports(ctx)
+	if err != nil {
+		return CorrelationDelta{}, fmt.Errorf("correlator: list perimeter reports: %w", err)
+	}
+	existingOpen, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	if err != nil {
+		return CorrelationDelta{}, fmt.Errorf("correlator: list open findings: %w", err)
+	}
+
+	var delta CorrelationDelta
+	for _, rep := range reports {
+		hc := targetIndex[strings.ToLower(strings.TrimSpace(rep.TargetHost))]
+		if err := e.evaluateReport(ctx, rep, hc, existingOpen, &delta); err != nil {
+			return CorrelationDelta{}, err
+		}
+	}
+
+	openNow, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	if err != nil {
+		return CorrelationDelta{}, err
+	}
+	delta.OpenFindings = openNow
+	return delta, nil
+}
+
+// CorrelateReport evaluates a single newly ingested (potentially partial) PerimeterAuditReport
+// against stored policies and inventories without falsely resolving findings on ports omitted
+// from rep.
+func (e *Engine) CorrelateReport(ctx context.Context, rep protocol.PerimeterAuditReport) (CorrelationDelta, error) {
+	targetIndex, err := e.loadTargetIndex(ctx)
+	if err != nil {
+		return CorrelationDelta{}, err
+	}
+	existingOpen, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	if err != nil {
+		return CorrelationDelta{}, fmt.Errorf("correlator: list open findings: %w", err)
+	}
+
+	var delta CorrelationDelta
+	hc := targetIndex[strings.ToLower(strings.TrimSpace(rep.TargetHost))]
+	if err := e.evaluateReport(ctx, rep, hc, existingOpen, &delta); err != nil {
+		return CorrelationDelta{}, err
+	}
+
+	openNow, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	if err != nil {
+		return CorrelationDelta{}, err
+	}
+	delta.OpenFindings = openNow
+	return delta, nil
+}
+
+func (e *Engine) loadTargetIndex(ctx context.Context) (map[string]*hostContext, error) {
 	inventories, err := e.store.ListHostInventories(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("correlator: list inventories: %w", err)
@@ -55,10 +142,6 @@ func (e *Engine) CorrelateAll(ctx context.Context) ([]protocol.SecurityFinding, 
 	policies, err := e.store.ListHostPolicies(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("correlator: list policies: %w", err)
-	}
-	reports, err := e.store.ListLatestPerimeterReports(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("correlator: list perimeter reports: %w", err)
 	}
 
 	invByAgent := make(map[string]*protocol.HostInventory, len(inventories))
@@ -84,18 +167,38 @@ func (e *Engine) CorrelateAll(ctx context.Context) ([]protocol.SecurityFinding, 
 			}
 		}
 	}
-
-	for _, rep := range reports {
-		hc := targetIndex[strings.ToLower(strings.TrimSpace(rep.TargetHost))]
-		if err := e.evaluateReport(ctx, rep, hc); err != nil {
-			return nil, err
-		}
-	}
-
-	return e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	return targetIndex, nil
 }
 
-func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAuditReport, hc *hostContext) error {
+func (e *Engine) recordOpen(ctx context.Context, f protocol.SecurityFinding, delta *CorrelationDelta) error {
+	newlyOpened, err := e.store.UpsertFindingWithTransition(ctx, f)
+	if err != nil {
+		return err
+	}
+	if newlyOpened && delta != nil {
+		delta.NewlyOpened = append(delta.NewlyOpened, f)
+	}
+	return nil
+}
+
+func (e *Engine) recordResolve(ctx context.Context, findingID string, resolvedAt time.Time, reportJobID string, delta *CorrelationDelta) error {
+	resolved, newlyResolved, err := e.store.ResolveFindingWithTransition(ctx, findingID, resolvedAt, reportJobID)
+	if err != nil {
+		return err
+	}
+	if newlyResolved && resolved != nil && delta != nil {
+		delta.NewlyResolved = append(delta.NewlyResolved, *resolved)
+	}
+	return nil
+}
+
+func (e *Engine) evaluateReport(
+	ctx context.Context,
+	rep protocol.PerimeterAuditReport,
+	hc *hostContext,
+	existingOpen []protocol.SecurityFinding,
+	delta *CorrelationDelta,
+) error {
 	var agentID, hostname string
 	intendedPublic := make(map[uint16]bool)
 	listeningTCP := make(map[uint16]protocol.ListeningSocket)
@@ -168,22 +271,29 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				LastSeenAt:   refTime,
 				LastReportID: rep.JobID,
 			}
-			if err := e.store.UpsertFinding(ctx, f); err != nil {
+			if err := e.recordOpen(ctx, f, delta); err != nil {
 				return err
 			}
 		} else {
-			if err := e.store.ResolveFinding(ctx, findingID, refTime, rep.JobID); err != nil {
+			if err := e.recordResolve(ctx, findingID, refTime, rep.JobID, delta); err != nil {
 				return err
 			}
 		}
 
 		// When a port is confirmed externally unreachable (e.g., blocked by firewall remediation),
-		// sapper cannot and does not emit TLSFindings/HTTPFindings for it; resolve any prior
-		// external posture drift findings recorded while that port was exposed.
+		// sapper cannot and does not emit TLSFindings/HTTPFindings/SSHFindings for it; resolve any prior
+		// external posture drift or exposed path findings recorded while that port was exposed.
 		if !pr.Reachable {
-			for _, rule := range []string{"tls_protocol", "tls_cert_expiry", "http_security_headers"} {
-				if err := e.store.ResolveFinding(ctx, postureDriftID(rep.TargetHost, pr.Port, rule), refTime, rep.JobID); err != nil {
+			for _, rule := range portPostureDriftRules {
+				if err := e.recordResolve(ctx, postureDriftID(rep.TargetHost, pr.Port, rule), refTime, rep.JobID, delta); err != nil {
 					return err
+				}
+			}
+			for _, of := range existingOpen {
+				if strings.EqualFold(of.TargetHost, rep.TargetHost) && of.Port == pr.Port && of.Rule == "exposed_sensitive_path" {
+					if err := e.recordResolve(ctx, of.FindingID, refTime, rep.JobID, delta); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -214,11 +324,11 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				LastSeenAt:   refTime,
 				LastReportID: rep.JobID,
 			}
-			if err := e.store.UpsertFinding(ctx, f); err != nil {
+			if err := e.recordOpen(ctx, f, delta); err != nil {
 				return err
 			}
 		} else {
-			if err := e.store.ResolveFinding(ctx, protoFindingID, refTime, rep.JobID); err != nil {
+			if err := e.recordResolve(ctx, protoFindingID, refTime, rep.JobID, delta); err != nil {
 				return err
 			}
 		}
@@ -248,17 +358,17 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				LastSeenAt:   refTime,
 				LastReportID: rep.JobID,
 			}
-			if err := e.store.UpsertFinding(ctx, f); err != nil {
+			if err := e.recordOpen(ctx, f, delta); err != nil {
 				return err
 			}
 		} else {
-			if err := e.store.ResolveFinding(ctx, expiryFindingID, refTime, rep.JobID); err != nil {
+			if err := e.recordResolve(ctx, expiryFindingID, refTime, rep.JobID, delta); err != nil {
 				return err
 			}
 		}
 	}
 
-	// 3. Posture Drift: Baseline HTTP security headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options).
+	// 3. HTTP security headers, CORS misconfiguration, insecure cookie flags, and exposed sensitive paths.
 	for _, hf := range rep.HTTPFindings {
 		hdrFindingID := postureDriftID(rep.TargetHost, hf.Port, "http_security_headers")
 		var missing []string
@@ -296,11 +406,211 @@ func (e *Engine) evaluateReport(ctx context.Context, rep protocol.PerimeterAudit
 				LastSeenAt:   refTime,
 				LastReportID: rep.JobID,
 			}
-			if err := e.store.UpsertFinding(ctx, f); err != nil {
+			if err := e.recordOpen(ctx, f, delta); err != nil {
 				return err
 			}
 		} else {
-			if err := e.store.ResolveFinding(ctx, hdrFindingID, refTime, rep.JobID); err != nil {
+			if err := e.recordResolve(ctx, hdrFindingID, refTime, rep.JobID, delta); err != nil {
+				return err
+			}
+		}
+
+		// 3b. CORS wildcard/reflection with credentials.
+		corsID := postureDriftID(rep.TargetHost, hf.Port, "cors_misconfig")
+		if hf.CORSWildcardCredentials {
+			f := protocol.SecurityFinding{
+				FindingID:    corsID,
+				Category:     protocol.FindingPostureDrift,
+				Rule:         "cors_misconfig",
+				Severity:     protocol.SeverityHigh,
+				Status:       protocol.FindingStatusOpen,
+				AgentID:      agentID,
+				Hostname:     hostname,
+				TargetHost:   rep.TargetHost,
+				Port:         hf.Port,
+				Title:        fmt.Sprintf("Permissive CORS policy with credentials on %s:%d", rep.TargetHost, hf.Port),
+				Description:  fmt.Sprintf("Endpoint %s:%d allows cross-origin requests with credentials enabled.", rep.TargetHost, hf.Port),
+				FirstSeenAt:  refTime,
+				LastSeenAt:   refTime,
+				LastReportID: rep.JobID,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		} else {
+			if err := e.recordResolve(ctx, corsID, refTime, rep.JobID, delta); err != nil {
+				return err
+			}
+		}
+
+		// 3c. Insecure cookie flags (cookie names only; never cookie values).
+		cookieID := postureDriftID(rep.TargetHost, hf.Port, "insecure_cookie")
+		if len(hf.InsecureCookies) > 0 {
+			names := strings.Join(hf.InsecureCookies, ", ")
+			f := protocol.SecurityFinding{
+				FindingID:    cookieID,
+				Category:     protocol.FindingPostureDrift,
+				Rule:         "insecure_cookie",
+				Severity:     protocol.SeverityMedium,
+				Status:       protocol.FindingStatusOpen,
+				AgentID:      agentID,
+				Hostname:     hostname,
+				TargetHost:   rep.TargetHost,
+				Port:         hf.Port,
+				Title:        fmt.Sprintf("Cookies missing security attributes on %s:%d", rep.TargetHost, hf.Port),
+				Description:  fmt.Sprintf("Endpoint %s:%d set cookies without required Secure/HttpOnly/SameSite attributes: %s.", rep.TargetHost, hf.Port, names),
+				FirstSeenAt:  refTime,
+				LastSeenAt:   refTime,
+				LastReportID: rep.JobID,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		} else {
+			if err := e.recordResolve(ctx, cookieID, refTime, rep.JobID, delta); err != nil {
+				return err
+			}
+		}
+
+		// 3d. Exposed sensitive HTTP paths (/.env, /.git/HEAD -> CRITICAL; /metrics, /swagger.json, /actuator/health -> HIGH).
+		activePathIDs := make(map[string]struct{}, len(hf.ExposedPaths))
+		for _, ep := range hf.ExposedPaths {
+			pathID := exposedPathFindingID(rep.TargetHost, hf.Port, ep.Path)
+			activePathIDs[pathID] = struct{}{}
+			sev := exposedPathSeverity(ep.Path)
+			desc := fmt.Sprintf("Sensitive HTTP path %s on %s:%d responded with HTTP %d.", ep.Path, rep.TargetHost, hf.Port, ep.StatusCode)
+			if ep.Evidence != "" {
+				desc = fmt.Sprintf("Sensitive HTTP path %s on %s:%d responded with HTTP %d (%s).", ep.Path, rep.TargetHost, hf.Port, ep.StatusCode, ep.Evidence)
+			}
+			f := protocol.SecurityFinding{
+				FindingID:    pathID,
+				Category:     protocol.FindingUnexpectedExposure,
+				Rule:         "exposed_sensitive_path",
+				Severity:     sev,
+				Status:       protocol.FindingStatusOpen,
+				AgentID:      agentID,
+				Hostname:     hostname,
+				TargetHost:   rep.TargetHost,
+				Port:         hf.Port,
+				Title:        fmt.Sprintf("Exposed sensitive HTTP path %s on %s:%d", ep.Path, rep.TargetHost, hf.Port),
+				Description:  desc,
+				FirstSeenAt:  refTime,
+				LastSeenAt:   refTime,
+				LastReportID: rep.JobID,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		}
+		for _, of := range existingOpen {
+			if strings.EqualFold(of.TargetHost, rep.TargetHost) && of.Port == hf.Port && of.Rule == "exposed_sensitive_path" {
+				if _, stillExposed := activePathIDs[of.FindingID]; !stillExposed {
+					if err := e.recordResolve(ctx, of.FindingID, refTime, rep.JobID, delta); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Inside-out SSH correlation (external SSH reachability + internal starfort sshd hardening posture).
+	sshBannerByPort := make(map[uint16]protocol.SSHBannerMetadata, len(rep.SSHFindings))
+	reachByPort := make(map[uint16]bool, len(rep.PortResults)+len(rep.SSHFindings))
+	for _, pr := range rep.PortResults {
+		reachByPort[pr.Port] = pr.Reachable
+	}
+	for _, sf := range rep.SSHFindings {
+		sshBannerByPort[sf.Port] = sf
+		if _, hasReach := reachByPort[sf.Port]; !hasReach {
+			reachByPort[sf.Port] = true
+		}
+	}
+
+	var sshPorts []uint16
+	for port := range reachByPort {
+		_, hasBanner := sshBannerByPort[port]
+		if port == 22 || port == 2222 || hasBanner {
+			sshPorts = append(sshPorts, port)
+		}
+	}
+	slices.Sort(sshPorts)
+
+	var sshCfg *protocol.SSHHardeningCheck
+	if hc != nil && hc.inventory != nil && hc.inventory.Hardening != nil {
+		sshCfg = hc.inventory.Hardening.SSHConfig
+	}
+
+	for _, port := range sshPorts {
+		rootID := postureDriftID(rep.TargetHost, port, "ssh_root_login_exposed")
+		pwID := postureDriftID(rep.TargetHost, port, "ssh_password_auth_exposed")
+
+		if !reachByPort[port] {
+			if err := e.recordResolve(ctx, rootID, refTime, rep.JobID, delta); err != nil {
+				return err
+			}
+			if err := e.recordResolve(ctx, pwID, refTime, rep.JobID, delta); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if sshCfg == nil {
+			continue
+		}
+
+		bannerNote := ""
+		if sf, ok := sshBannerByPort[port]; ok && sf.Banner != "" {
+			bannerNote = fmt.Sprintf(" (external banner %q)", sf.Banner)
+		}
+
+		if strings.EqualFold(strings.TrimSpace(sshCfg.PermitRootLogin), "yes") {
+			f := protocol.SecurityFinding{
+				FindingID:    rootID,
+				Category:     protocol.FindingPostureDrift,
+				Rule:         "ssh_root_login_exposed",
+				Severity:     protocol.SeverityCritical,
+				Status:       protocol.FindingStatusOpen,
+				AgentID:      agentID,
+				Hostname:     hostname,
+				TargetHost:   rep.TargetHost,
+				Port:         port,
+				Title:        fmt.Sprintf("Externally reachable SSH permits root login on %s:%d", rep.TargetHost, port),
+				Description:  fmt.Sprintf("SSH port %d on %s is externally reachable%s while internal host %s reports PermitRootLogin=yes.", port, rep.TargetHost, bannerNote, nonEmpty(hostname, agentID)),
+				FirstSeenAt:  refTime,
+				LastSeenAt:   refTime,
+				LastReportID: rep.JobID,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		} else {
+			if err := e.recordResolve(ctx, rootID, refTime, rep.JobID, delta); err != nil {
+				return err
+			}
+		}
+
+		if strings.EqualFold(strings.TrimSpace(sshCfg.PasswordAuthentication), "yes") {
+			f := protocol.SecurityFinding{
+				FindingID:    pwID,
+				Category:     protocol.FindingPostureDrift,
+				Rule:         "ssh_password_auth_exposed",
+				Severity:     protocol.SeverityHigh,
+				Status:       protocol.FindingStatusOpen,
+				AgentID:      agentID,
+				Hostname:     hostname,
+				TargetHost:   rep.TargetHost,
+				Port:         port,
+				Title:        fmt.Sprintf("Externally reachable SSH allows password authentication on %s:%d", rep.TargetHost, port),
+				Description:  fmt.Sprintf("SSH port %d on %s is externally reachable%s while internal host %s reports PasswordAuthentication=yes.", port, rep.TargetHost, bannerNote, nonEmpty(hostname, agentID)),
+				FirstSeenAt:  refTime,
+				LastSeenAt:   refTime,
+				LastReportID: rep.JobID,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		} else {
+			if err := e.recordResolve(ctx, pwID, refTime, rep.JobID, delta); err != nil {
 				return err
 			}
 		}
@@ -360,11 +670,25 @@ func (e *Engine) OnRemediationCompleted(
 		}
 	}
 
-	if task.Action == protocol.ActionApplyFirewallRule &&
-		task.Parameters.ApplyFirewallRule != nil &&
-		task.Parameters.ApplyFirewallRule.Direction == protocol.FirewallDirectionInbound &&
-		task.Parameters.ApplyFirewallRule.Port != 0 {
-		portSet[task.Parameters.ApplyFirewallRule.Port] = struct{}{}
+	switch task.Action {
+	case protocol.ActionApplyFirewallRule:
+		if task.Parameters.ApplyFirewallRule != nil &&
+			task.Parameters.ApplyFirewallRule.Direction == protocol.FirewallDirectionInbound &&
+			task.Parameters.ApplyFirewallRule.Port != 0 {
+			portSet[task.Parameters.ApplyFirewallRule.Port] = struct{}{}
+		}
+	case protocol.ActionRevokeFirewallRule:
+		// Never mark previously firewalled findings resolved when revoking a firewall rule;
+		// probe the affected inbound port immediately so sapper can detect if exposure returned.
+		if task.Parameters.RevokeFirewallRule != nil &&
+			task.Parameters.RevokeFirewallRule.Direction == protocol.FirewallDirectionInbound &&
+			task.Parameters.RevokeFirewallRule.Port != 0 {
+			portSet[task.Parameters.RevokeFirewallRule.Port] = struct{}{}
+		}
+	case protocol.ActionManageService:
+		// Service reload/restart/stop triggers an external verification audit across
+		// policy-declared and currently open finding ports without leaking internal sockets
+		// or prematurely resolving findings before external confirmation.
 	}
 
 	if len(portSet) == 0 {
@@ -393,6 +717,8 @@ func (e *Engine) OnRemediationCompleted(
 			Ports:            slices.Clone(ports),
 			CheckTLS:         true,
 			CheckHTTPHeaders: true,
+			CheckHTTPPaths:   true,
+			CheckSSH:         true,
 			CreatedAt:        now,
 		}
 		if err := e.store.EnqueuePerimeterJob(ctx, job, task.TaskID); err != nil {
@@ -405,6 +731,18 @@ func (e *Engine) OnRemediationCompleted(
 
 func unexpectedExposureID(target string, port uint16) string {
 	return fmt.Sprintf("UNEXPECTED_EXPOSURE:%s:%d", strings.ToLower(target), port)
+}
+
+func exposedPathFindingID(target string, port uint16, path string) string {
+	return fmt.Sprintf("UNEXPECTED_EXPOSURE:%s:%d:exposed_sensitive_path:%s", strings.ToLower(target), port, path)
+}
+
+func exposedPathSeverity(path string) protocol.FindingSeverity {
+	clean := strings.TrimSpace(path)
+	if clean == "/.env" || clean == "/.git/HEAD" || strings.HasPrefix(clean, "/.git/") {
+		return protocol.SeverityCritical
+	}
+	return protocol.SeverityHigh
 }
 
 func postureDriftID(target string, port uint16, rule string) string {

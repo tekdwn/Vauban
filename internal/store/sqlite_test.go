@@ -296,3 +296,227 @@ VALUES (
 		t.Fatalf("expected migrated legacy report intact, got %+v (err=%v)", reps, err)
 	}
 }
+
+func TestMergedPerPortReportsHistorySchedulesWebhooksAndCampaigns(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+
+	// 1. Verify CheckHTTPPaths and CheckSSH round-trip cleanly through perimeter_jobs.
+	jobFull := protocol.PerimeterAuditJob{
+		JobID:            "job-merge-1",
+		TargetHost:       "purple.vauban.example.com",
+		Ports:            []uint16{22, 80, 443},
+		CheckTLS:         true,
+		CheckHTTPHeaders: true,
+		CheckHTTPPaths:   true,
+		CheckSSH:         true,
+		CreatedAt:        base,
+	}
+	if err := st.EnqueuePerimeterJob(ctx, jobFull, ""); err != nil {
+		t.Fatalf("EnqueuePerimeterJob jobFull: %v", err)
+	}
+	claimed1, err := st.ClaimPerimeterJobs(ctx, "sapper-01", 1, base)
+	if err != nil || len(claimed1) != 1 || !claimed1[0].CheckHTTPPaths || !claimed1[0].CheckSSH {
+		t.Fatalf("expected CheckHTTPPaths & CheckSSH preserved on ClaimPerimeterJobs, got %+v (err=%v)", claimed1, err)
+	}
+
+	rep1 := protocol.PerimeterAuditReport{
+		JobID:             "job-merge-1",
+		AgentID:           "sapper-01",
+		TargetHost:        "purple.vauban.example.com",
+		OwnershipVerified: true,
+		AuditedAt:         base,
+		PortResults: []protocol.PortReachability{
+			{Port: 22, Reachable: true, LatencyMs: 5},
+			{Port: 80, Reachable: true, LatencyMs: 6},
+			{Port: 443, Reachable: true, LatencyMs: 7},
+		},
+		TLSFindings: []protocol.TLSCertificateMetadata{
+			{
+				Port:            443,
+				ProtocolVersion: "TLS 1.3",
+				Subject:         "CN=purple.vauban.example.com",
+				Issuer:          "CN=Vauban CA",
+				NotBefore:       base.Add(-24 * time.Hour),
+				ExpiresAt:       base.Add(60 * 24 * time.Hour),
+				VerifiedChain:   true,
+			},
+		},
+		HTTPFindings: []protocol.HTTPSecurityHeaderFindings{
+			{Port: 80, StatusCode: 301},
+			{
+				Port:         443,
+				StatusCode:   200,
+				ExposedPaths: []protocol.ExposedPathFinding{{Path: "/.env", StatusCode: 200}},
+			},
+		},
+		SSHFindings: []protocol.SSHBannerMetadata{
+			{Port: 22, Banner: "SSH-2.0-OpenSSH_9.6", ProtocolVersion: "2.0"},
+		},
+	}
+	if err := st.SavePerimeterReport(ctx, rep1, base.Add(time.Second)); err != nil {
+		t.Fatalf("SavePerimeterReport rep1: %v", err)
+	}
+
+	// Submit a partial re-check probing ONLY port 80 (now closed/firewalled); ports 22 and 443 MUST remain intact!
+	jobPartial := protocol.PerimeterAuditJob{
+		JobID:      "job-merge-2",
+		TargetHost: "purple.vauban.example.com",
+		Ports:      []uint16{80},
+		CreatedAt:  base.Add(10 * time.Second),
+	}
+	if err := st.EnqueuePerimeterJob(ctx, jobPartial, ""); err != nil {
+		t.Fatalf("EnqueuePerimeterJob jobPartial: %v", err)
+	}
+	if _, err := st.ClaimPerimeterJobs(ctx, "sapper-01", 1, base.Add(11*time.Second)); err != nil {
+		t.Fatalf("ClaimPerimeterJobs jobPartial: %v", err)
+	}
+	rep2 := protocol.PerimeterAuditReport{
+		JobID:             "job-merge-2",
+		AgentID:           "sapper-01",
+		TargetHost:        "purple.vauban.example.com",
+		OwnershipVerified: true,
+		AuditedAt:         base.Add(12 * time.Second),
+		PortResults: []protocol.PortReachability{
+			{Port: 80, Reachable: false, Error: "connection refused"},
+		},
+	}
+	if err := st.SavePerimeterReport(ctx, rep2, base.Add(12*time.Second)); err != nil {
+		t.Fatalf("SavePerimeterReport rep2: %v", err)
+	}
+
+	latest, err := st.ListLatestPerimeterReports(ctx)
+	if err != nil || len(latest) != 1 {
+		t.Fatalf("ListLatestPerimeterReports: %+v (err=%v)", latest, err)
+	}
+	merged := latest[0]
+	if merged.JobID != "job-merge-2" || len(merged.PortResults) != 3 {
+		t.Fatalf("expected merged report header job-merge-2 with all 3 ports preserved, got %+v", merged)
+	}
+	// Port 80 is now unreachable so its stale HTTPFindings entry must be dropped, while 443 TLS/HTTP and 22 SSH remain.
+	if merged.PortResults[0].Port != 22 || !merged.PortResults[0].Reachable ||
+		merged.PortResults[1].Port != 80 || merged.PortResults[1].Reachable ||
+		merged.PortResults[2].Port != 443 || !merged.PortResults[2].Reachable {
+		t.Fatalf("unexpected merged PortResults: %+v", merged.PortResults)
+	}
+	if len(merged.TLSFindings) != 1 || merged.TLSFindings[0].Port != 443 {
+		t.Fatalf("expected TLSFindings on 443 preserved, got %+v", merged.TLSFindings)
+	}
+	if len(merged.HTTPFindings) != 1 || merged.HTTPFindings[0].Port != 443 {
+		t.Fatalf("expected only port 443 HTTPFindings preserved (80 cleared when unreachable), got %+v", merged.HTTPFindings)
+	}
+	if len(merged.SSHFindings) != 1 || merged.SSHFindings[0].Port != 22 {
+		t.Fatalf("expected SSHFindings on 22 preserved, got %+v", merged.SSHFindings)
+	}
+
+	// Raw history returns both unmerged reports newest-first.
+	hist, err := st.ListPerimeterReportHistory(ctx, "purple.vauban.example.com", 10)
+	if err != nil || len(hist) != 2 || hist[0].JobID != "job-merge-2" || len(hist[0].PortResults) != 1 || hist[1].JobID != "job-merge-1" {
+		t.Fatalf("unexpected report history: %+v (err=%v)", hist, err)
+	}
+
+	// 2. AuditSchedules CRUD & fractional-second RFC3339Nano ListDueAuditSchedules accuracy.
+	nextWhole := base.Add(60 * time.Second)                  // ...:00Z
+	nextHalfSecAfter := nextWhole.Add(500 * time.Millisecond) // ...:00.5Z ('.' < 'Z' in ASCII, must NOT fire at nextWhole!)
+	schedDue := protocol.AuditSchedule{
+		ScheduleID:       "sched-due-1",
+		TargetHost:       "purple.vauban.example.com",
+		Ports:            []uint16{22, 443},
+		IntervalSeconds:  300,
+		CheckTLS:         true,
+		CheckHTTPHeaders: true,
+		CheckHTTPPaths:   true,
+		CheckSSH:         true,
+		Enabled:          true,
+		NextRunAt:        &nextWhole,
+		CreatedAt:        base,
+	}
+	schedNotYet := schedDue
+	schedNotYet.ScheduleID = "sched-not-yet-2"
+	schedNotYet.NextRunAt = &nextHalfSecAfter
+
+	if err := st.UpsertAuditSchedule(ctx, schedDue); err != nil {
+		t.Fatalf("UpsertAuditSchedule schedDue: %v", err)
+	}
+	if err := st.UpsertAuditSchedule(ctx, schedNotYet); err != nil {
+		t.Fatalf("UpsertAuditSchedule schedNotYet: %v", err)
+	}
+
+	dueAtWhole, err := st.ListDueAuditSchedules(ctx, nextWhole)
+	if err != nil || len(dueAtWhole) != 1 || dueAtWhole[0].ScheduleID != "sched-due-1" {
+		t.Fatalf("expected only sched-due-1 due at whole second, got %+v (err=%v)", dueAtWhole, err)
+	}
+	if err := st.DeleteAuditSchedule(ctx, "sched-not-yet-2"); err != nil {
+		t.Fatalf("DeleteAuditSchedule: %v", err)
+	}
+	if err := st.DeleteAuditSchedule(ctx, "sched-not-yet-2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting missing schedule, got %v", err)
+	}
+
+	// 3. AlertWebhooks secret redaction invariants.
+	wh := protocol.AlertWebhook{
+		WebhookID: "wh-sec-1",
+		Name:      "SOC Receiver",
+		URL:       "https://hooks.example.com/vauban",
+		Secret:    "top-secret-hmac-key",
+		Events:    []string{protocol.WebhookEventFindingOpened, protocol.WebhookEventCampaignCompleted},
+		Enabled:   true,
+		CreatedAt: base,
+	}
+	if err := st.UpsertAlertWebhook(ctx, wh); err != nil {
+		t.Fatalf("UpsertAlertWebhook: %v", err)
+	}
+	gotWH, err := st.GetAlertWebhook(ctx, "wh-sec-1")
+	if err != nil || gotWH.Secret != "" || !gotWH.HasSecret {
+		t.Fatalf("GetAlertWebhook leaked secret or missed HasSecret: %+v (err=%v)", gotWH, err)
+	}
+	listedWH, err := st.ListAlertWebhooks(ctx)
+	if err != nil || len(listedWH) != 1 || listedWH[0].Secret != "" || !listedWH[0].HasSecret {
+		t.Fatalf("ListAlertWebhooks leaked secret: %+v (err=%v)", listedWH, err)
+	}
+	recs, err := st.ListEnabledWebhookRecords(ctx)
+	if err != nil || len(recs) != 1 || recs[0].Secret != "top-secret-hmac-key" || recs[0].Webhook.Secret != "" {
+		t.Fatalf("unexpected ListEnabledWebhookRecords: %+v (err=%v)", recs, err)
+	}
+	if err := st.UpdateAlertWebhookStatus(ctx, "wh-sec-1", "200 OK", base.Add(time.Minute)); err != nil {
+		t.Fatalf("UpdateAlertWebhookStatus: %v", err)
+	}
+
+	// 4. PurpleCampaigns CRUD & FindRunningCampaignsByJobID.
+	camp := protocol.PurpleCampaign{
+		CampaignID: "camp-store-1",
+		Name:       "Baseline Exercise",
+		Template:   protocol.CampaignFullPurpleBaseline,
+		TargetHost: "purple.vauban.example.com",
+		AgentID:    "starfort-01",
+		Ports:      []uint16{22, 443},
+		JobID:      "job-camp-store-1",
+		Status:     "running",
+		StartedAt:  base,
+	}
+	if err := st.InsertPurpleCampaign(ctx, camp); err != nil {
+		t.Fatalf("InsertPurpleCampaign: %v", err)
+	}
+	running, err := st.FindRunningCampaignsByJobID(ctx, "job-camp-store-1")
+	if err != nil || len(running) != 1 || running[0].CampaignID != "camp-store-1" {
+		t.Fatalf("FindRunningCampaignsByJobID: %+v (err=%v)", running, err)
+	}
+	doneAt := base.Add(2 * time.Minute)
+	camp.Status = "completed"
+	camp.Score = 90
+	camp.CompletedAt = &doneAt
+	camp.Checks = []protocol.CampaignCheckItem{{ID: "red-1", Team: "red", Name: "Test", Passed: true}}
+	if err := st.UpdatePurpleCampaign(ctx, camp); err != nil {
+		t.Fatalf("UpdatePurpleCampaign: %v", err)
+	}
+	runningAfter, err := st.FindRunningCampaignsByJobID(ctx, "job-camp-store-1")
+	if err != nil || len(runningAfter) != 0 {
+		t.Fatalf("expected 0 running campaigns after completion, got %+v (err=%v)", runningAfter, err)
+	}
+}

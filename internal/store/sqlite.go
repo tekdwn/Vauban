@@ -3,11 +3,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -93,6 +95,13 @@ type RevokedCertRecord struct {
 	SerialHex string    `json:"serial_hex"`
 	Reason    string    `json:"reason,omitempty"`
 	RevokedAt time.Time `json:"revoked_at"`
+}
+
+// WebhookRecord pairs a redacted AlertWebhook with its internal HMAC signing secret
+// strictly for outbound webhook dispatchers.
+type WebhookRecord struct {
+	Webhook protocol.AlertWebhook
+	Secret  string
 }
 
 // Store persists Vauban control-plane state in SQLite.
@@ -233,6 +242,52 @@ CREATE TABLE IF NOT EXISTS revoked_certificates (
 	reason     TEXT NOT NULL DEFAULT '',
 	revoked_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_schedules (
+	schedule_id        TEXT PRIMARY KEY,
+	target_host        TEXT NOT NULL,
+	ports_json         TEXT NOT NULL,
+	interval_seconds   INTEGER NOT NULL,
+	check_tls          INTEGER NOT NULL DEFAULT 0,
+	check_http_headers INTEGER NOT NULL DEFAULT 0,
+	check_http_paths   INTEGER NOT NULL DEFAULT 0,
+	check_ssh          INTEGER NOT NULL DEFAULT 0,
+	enabled            INTEGER NOT NULL DEFAULT 1,
+	last_run_at        TEXT NOT NULL DEFAULT '',
+	next_run_at        TEXT NOT NULL DEFAULT '',
+	created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_schedules_due
+	ON audit_schedules(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS alert_webhooks (
+	webhook_id   TEXT PRIMARY KEY,
+	name         TEXT NOT NULL,
+	url          TEXT NOT NULL,
+	secret       TEXT NOT NULL DEFAULT '',
+	events_json  TEXT NOT NULL,
+	enabled      INTEGER NOT NULL DEFAULT 1,
+	last_status  TEXT NOT NULL DEFAULT '',
+	last_sent_at TEXT NOT NULL DEFAULT '',
+	created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS purple_campaigns (
+	campaign_id  TEXT PRIMARY KEY,
+	name         TEXT NOT NULL,
+	template     TEXT NOT NULL,
+	target_host  TEXT NOT NULL,
+	agent_id     TEXT NOT NULL DEFAULT '',
+	ports_json   TEXT NOT NULL DEFAULT '[]',
+	job_id       TEXT NOT NULL DEFAULT '',
+	status       TEXT NOT NULL,
+	score        INTEGER NOT NULL DEFAULT 0,
+	checks_json  TEXT NOT NULL DEFAULT '[]',
+	started_at   TEXT NOT NULL,
+	completed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_purple_campaigns_job_status
+	ON purple_campaigns(job_id, status);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
@@ -1033,26 +1088,161 @@ func (s *Store) SavePerimeterReport(ctx context.Context, report protocol.Perimet
 	return tx.Commit()
 }
 
-// ListLatestPerimeterReports returns the most recent PerimeterAuditReport per target_host
+// ListLatestPerimeterReports returns a merged per-port latest PerimeterAuditReport per target_host
 // ordered strictly by server-assigned monotonic report_seq (never by sapper-supplied audited_at).
+// Partial re-checks update only the ports they probed while preserving prior port observations.
 func (s *Store) ListLatestPerimeterReports(ctx context.Context) ([]protocol.PerimeterAuditReport, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT r.payload_json
-		 FROM perimeter_reports r
-		 INNER JOIN (
-		   SELECT LOWER(target_host) AS norm_target, MAX(report_seq) AS max_seq
-		   FROM perimeter_reports
-		   GROUP BY LOWER(target_host)
-		 ) latest
-		 ON r.report_seq = latest.max_seq
-		 ORDER BY LOWER(r.target_host) ASC`,
+		`SELECT payload_json FROM perimeter_reports ORDER BY report_seq ASC`,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var out []protocol.PerimeterAuditReport
+	grouped := make(map[string][]protocol.PerimeterAuditReport)
+	var keys []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var rep protocol.PerimeterAuditReport
+		if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+			return nil, err
+		}
+		norm := strings.ToLower(strings.TrimSpace(rep.TargetHost))
+		if _, exists := grouped[norm]; !exists {
+			keys = append(keys, norm)
+		}
+		grouped[norm] = append(grouped[norm], rep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	slices.Sort(keys)
+	out := make([]protocol.PerimeterAuditReport, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, mergePerimeterReports(grouped[k]))
+	}
+	return out, nil
+}
+
+func mergePerimeterReports(reports []protocol.PerimeterAuditReport) protocol.PerimeterAuditReport {
+	if len(reports) == 0 {
+		return protocol.PerimeterAuditReport{}
+	}
+	latest := reports[len(reports)-1]
+	merged := protocol.PerimeterAuditReport{
+		JobID:             latest.JobID,
+		AgentID:           latest.AgentID,
+		TargetHost:        latest.TargetHost,
+		OwnershipVerified: latest.OwnershipVerified,
+		AuditedAt:         latest.AuditedAt,
+	}
+
+	portMap := make(map[uint16]protocol.PortReachability)
+	tlsMap := make(map[uint16]protocol.TLSCertificateMetadata)
+	httpMap := make(map[uint16]protocol.HTTPSecurityHeaderFindings)
+	sshMap := make(map[uint16]protocol.SSHBannerMetadata)
+
+	for _, rep := range reports {
+		for _, pr := range rep.PortResults {
+			portMap[pr.Port] = pr
+			if !pr.Reachable {
+				delete(tlsMap, pr.Port)
+				delete(httpMap, pr.Port)
+				delete(sshMap, pr.Port)
+			}
+		}
+		for _, tf := range rep.TLSFindings {
+			tlsMap[tf.Port] = tf
+		}
+		for _, hf := range rep.HTTPFindings {
+			httpMap[hf.Port] = hf
+		}
+		for _, sf := range rep.SSHFindings {
+			sshMap[sf.Port] = sf
+		}
+	}
+
+	merged.PortResults = make([]protocol.PortReachability, 0, len(portMap))
+	for _, pr := range portMap {
+		merged.PortResults = append(merged.PortResults, pr)
+	}
+	slices.SortFunc(merged.PortResults, func(a, b protocol.PortReachability) int {
+		return cmp.Compare(a.Port, b.Port)
+	})
+
+	if len(tlsMap) > 0 {
+		merged.TLSFindings = make([]protocol.TLSCertificateMetadata, 0, len(tlsMap))
+		for _, tf := range tlsMap {
+			merged.TLSFindings = append(merged.TLSFindings, tf)
+		}
+		slices.SortFunc(merged.TLSFindings, func(a, b protocol.TLSCertificateMetadata) int {
+			return cmp.Compare(a.Port, b.Port)
+		})
+	}
+
+	if len(httpMap) > 0 {
+		merged.HTTPFindings = make([]protocol.HTTPSecurityHeaderFindings, 0, len(httpMap))
+		for _, hf := range httpMap {
+			merged.HTTPFindings = append(merged.HTTPFindings, hf)
+		}
+		slices.SortFunc(merged.HTTPFindings, func(a, b protocol.HTTPSecurityHeaderFindings) int {
+			return cmp.Compare(a.Port, b.Port)
+		})
+	}
+
+	if len(sshMap) > 0 {
+		merged.SSHFindings = make([]protocol.SSHBannerMetadata, 0, len(sshMap))
+		for _, sf := range sshMap {
+			merged.SSHFindings = append(merged.SSHFindings, sf)
+		}
+		slices.SortFunc(merged.SSHFindings, func(a, b protocol.SSHBannerMetadata) int {
+			return cmp.Compare(a.Port, b.Port)
+		})
+	}
+
+	return merged
+}
+
+// ListPerimeterReportHistory returns raw submitted PerimeterAuditReports ordered newest-first
+// (by report_seq DESC), optionally filtered by targetHost (default limit 50, max 200).
+func (s *Store) ListPerimeterReportHistory(ctx context.Context, targetHost string, limit int) ([]protocol.PerimeterAuditReport, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	trimmedTarget := strings.TrimSpace(targetHost)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if trimmedTarget != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT payload_json FROM perimeter_reports
+			 WHERE LOWER(target_host) = LOWER(?)
+			 ORDER BY report_seq DESC LIMIT ?`,
+			trimmedTarget, limit,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT payload_json FROM perimeter_reports
+			 ORDER BY report_seq DESC LIMIT ?`,
+			limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.PerimeterAuditReport{}
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
@@ -1070,8 +1260,15 @@ func (s *Store) ListLatestPerimeterReports(ctx context.Context) ([]protocol.Peri
 // UpsertFinding inserts a newly detected SecurityFinding or refreshes an existing one,
 // preserving first_seen_at while clearing resolved_at if an issue is active.
 func (s *Store) UpsertFinding(ctx context.Context, f protocol.SecurityFinding) error {
+	_, err := s.UpsertFindingWithTransition(ctx, f)
+	return err
+}
+
+// UpsertFindingWithTransition persists f and reports whether the finding transitioned
+// into the open state (i.e., did not previously exist or was previously resolved).
+func (s *Store) UpsertFindingWithTransition(ctx context.Context, f protocol.SecurityFinding) (bool, error) {
 	if f.FindingID == "" {
-		return errors.New("store: finding_id is required")
+		return false, errors.New("store: finding_id is required")
 	}
 	now := time.Now().UTC()
 	if f.FirstSeenAt.IsZero() {
@@ -1089,7 +1286,24 @@ func (s *Store) UpsertFinding(ctx context.Context, f protocol.SecurityFinding) e
 		resolvedStr = formatTime(*f.ResolvedAt)
 	}
 
-	_, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT status FROM security_findings WHERE finding_id = ?`, f.FindingID,
+	).Scan(&prevStatus)
+	existed := true
+	if errors.Is(err, sql.ErrNoRows) {
+		existed = false
+	} else if err != nil {
+		return false, err
+	}
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO security_findings (
 			finding_id, category, rule, severity, status, agent_id, hostname,
 			target_host, port, title, description, first_seen_at, last_seen_at,
@@ -1122,25 +1336,88 @@ func (s *Store) UpsertFinding(ctx context.Context, f protocol.SecurityFinding) e
 		f.LastReportID,
 	)
 	if err != nil {
-		return fmt.Errorf("store: upsert finding %q: %w", f.FindingID, err)
+		return false, fmt.Errorf("store: upsert finding %q: %w", f.FindingID, err)
 	}
-	return nil
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+
+	newlyOpened := f.Status == protocol.FindingStatusOpen && (!existed || prevStatus != string(protocol.FindingStatusOpen))
+	return newlyOpened, nil
 }
 
 // ResolveFinding marks an open SecurityFinding as resolved if it exists and is currently open.
 func (s *Store) ResolveFinding(ctx context.Context, findingID string, resolvedAt time.Time, reportJobID string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, _, err := s.ResolveFindingWithTransition(ctx, findingID, resolvedAt, reportJobID)
+	return err
+}
+
+// ResolveFindingWithTransition marks an open SecurityFinding as resolved and returns
+// the updated finding alongside newlyResolved=true iff it transitioned from open -> resolved.
+func (s *Store) ResolveFindingWithTransition(
+	ctx context.Context,
+	findingID string,
+	resolvedAt time.Time,
+	reportJobID string,
+) (*protocol.SecurityFinding, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var f protocol.SecurityFinding
+	var cat, sev, st, firstStr, lastStr, resStr string
+	var port int
+	err = tx.QueryRowContext(ctx,
+		`SELECT finding_id, category, rule, severity, status, agent_id, hostname,
+		        target_host, port, title, description, first_seen_at, last_seen_at,
+		        resolved_at, last_report_job_id
+		 FROM security_findings
+		 WHERE finding_id = ? AND status = ?`,
+		findingID, string(protocol.FindingStatusOpen),
+	).Scan(
+		&f.FindingID, &cat, &f.Rule, &sev, &st, &f.AgentID, &f.Hostname,
+		&f.TargetHost, &port, &f.Title, &f.Description, &firstStr, &lastStr,
+		&resStr, &f.LastReportID,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	resTimeUTC := resolvedAt.UTC()
+	_, err = tx.ExecContext(ctx,
 		`UPDATE security_findings
 		 SET status = ?, resolved_at = ?, last_report_job_id = CASE WHEN ? != '' THEN ? ELSE last_report_job_id END
 		 WHERE finding_id = ? AND status = ?`,
 		string(protocol.FindingStatusResolved),
-		formatTime(resolvedAt),
+		formatTime(resTimeUTC),
 		reportJobID,
 		reportJobID,
 		findingID,
 		string(protocol.FindingStatusOpen),
 	)
-	return err
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+
+	f.Category = protocol.FindingCategory(cat)
+	f.Severity = protocol.FindingSeverity(sev)
+	f.Status = protocol.FindingStatusResolved
+	f.Port = uint16(port)
+	f.FirstSeenAt, _ = parseTime(firstStr)
+	f.LastSeenAt, _ = parseTime(lastStr)
+	f.ResolvedAt = &resTimeUTC
+	if reportJobID != "" {
+		f.LastReportID = reportJobID
+	}
+	return &f, true, nil
 }
 
 // ListFindings returns correlated SecurityFinding records, optionally filtered by status ("open" or "resolved").
@@ -1196,4 +1473,616 @@ func formatTime(t time.Time) string {
 
 func parseTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339Nano, s)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// --- Audit Schedules ---
+
+// UpsertAuditSchedule inserts or updates a recurring AuditSchedule.
+func (s *Store) UpsertAuditSchedule(ctx context.Context, sched protocol.AuditSchedule) error {
+	if err := sched.Validate(); err != nil {
+		return err
+	}
+	portsJSON, err := json.Marshal(sched.Ports)
+	if err != nil {
+		return fmt.Errorf("store: marshal schedule ports: %w", err)
+	}
+	lastRunStr := ""
+	if sched.LastRunAt != nil && !sched.LastRunAt.IsZero() {
+		lastRunStr = formatTime(*sched.LastRunAt)
+	}
+	nextRunStr := ""
+	if sched.NextRunAt != nil && !sched.NextRunAt.IsZero() {
+		nextRunStr = formatTime(*sched.NextRunAt)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO audit_schedules (
+			schedule_id, target_host, ports_json, interval_seconds,
+			check_tls, check_http_headers, check_http_paths, check_ssh,
+			enabled, last_run_at, next_run_at, created_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(schedule_id) DO UPDATE SET
+		   target_host        = excluded.target_host,
+		   ports_json         = excluded.ports_json,
+		   interval_seconds   = excluded.interval_seconds,
+		   check_tls          = excluded.check_tls,
+		   check_http_headers = excluded.check_http_headers,
+		   check_http_paths   = excluded.check_http_paths,
+		   check_ssh          = excluded.check_ssh,
+		   enabled            = excluded.enabled,
+		   last_run_at        = excluded.last_run_at,
+		   next_run_at        = excluded.next_run_at`,
+		sched.ScheduleID,
+		sched.TargetHost,
+		string(portsJSON),
+		sched.IntervalSeconds,
+		boolToInt(sched.CheckTLS),
+		boolToInt(sched.CheckHTTPHeaders),
+		boolToInt(sched.CheckHTTPPaths),
+		boolToInt(sched.CheckSSH),
+		boolToInt(sched.Enabled),
+		lastRunStr,
+		nextRunStr,
+		formatTime(sched.CreatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: upsert audit schedule %q: %w", sched.ScheduleID, err)
+	}
+	return nil
+}
+
+// GetAuditSchedule retrieves a single AuditSchedule by scheduleID.
+func (s *Store) GetAuditSchedule(ctx context.Context, scheduleID string) (*protocol.AuditSchedule, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT schedule_id, target_host, ports_json, interval_seconds,
+		        check_tls, check_http_headers, check_http_paths, check_ssh,
+		        enabled, last_run_at, next_run_at, created_at
+		 FROM audit_schedules WHERE schedule_id = ?`,
+		scheduleID,
+	)
+	sched, err := scanAuditSchedule(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sched, nil
+}
+
+// ListAuditSchedules returns all stored AuditSchedules ordered newest first.
+func (s *Store) ListAuditSchedules(ctx context.Context) ([]protocol.AuditSchedule, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT schedule_id, target_host, ports_json, interval_seconds,
+		        check_tls, check_http_headers, check_http_paths, check_ssh,
+		        enabled, last_run_at, next_run_at, created_at
+		 FROM audit_schedules ORDER BY created_at DESC, schedule_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.AuditSchedule{}
+	for rows.Next() {
+		sched, err := scanAuditSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sched)
+	}
+	return out, rows.Err()
+}
+
+// ListDueAuditSchedules returns all enabled AuditSchedules whose NextRunAt is nil, zero, or <= now.
+// Comparisons use parsed time.Time values in Go rather than raw RFC3339Nano string ordering
+// (where '.' < 'Z' can invert fractional-second vs whole-second timestamps).
+func (s *Store) ListDueAuditSchedules(ctx context.Context, now time.Time) ([]protocol.AuditSchedule, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT schedule_id, target_host, ports_json, interval_seconds,
+		        check_tls, check_http_headers, check_http_paths, check_ssh,
+		        enabled, last_run_at, next_run_at, created_at
+		 FROM audit_schedules WHERE enabled = 1 ORDER BY created_at ASC, schedule_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	nowUTC := now.UTC()
+	out := []protocol.AuditSchedule{}
+	for rows.Next() {
+		sched, err := scanAuditSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		if sched.NextRunAt == nil || sched.NextRunAt.IsZero() || !sched.NextRunAt.After(nowUTC) {
+			out = append(out, sched)
+		}
+	}
+	return out, rows.Err()
+}
+
+// DeleteAuditSchedule deletes scheduleID or returns ErrNotFound if absent.
+func (s *Store) DeleteAuditSchedule(ctx context.Context, scheduleID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM audit_schedules WHERE schedule_id = ?`, scheduleID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAuditSchedule(sc rowScanner) (protocol.AuditSchedule, error) {
+	var sched protocol.AuditSchedule
+	var portsRaw, lastStr, nextStr, createdStr string
+	var chkTLS, chkHTTP, chkPaths, chkSSH, enabled int
+	if err := sc.Scan(
+		&sched.ScheduleID,
+		&sched.TargetHost,
+		&portsRaw,
+		&sched.IntervalSeconds,
+		&chkTLS,
+		&chkHTTP,
+		&chkPaths,
+		&chkSSH,
+		&enabled,
+		&lastStr,
+		&nextStr,
+		&createdStr,
+	); err != nil {
+		return protocol.AuditSchedule{}, err
+	}
+	if err := json.Unmarshal([]byte(portsRaw), &sched.Ports); err != nil {
+		return protocol.AuditSchedule{}, fmt.Errorf("store: unmarshal schedule ports: %w", err)
+	}
+	sched.CheckTLS = chkTLS != 0
+	sched.CheckHTTPHeaders = chkHTTP != 0
+	sched.CheckHTTPPaths = chkPaths != 0
+	sched.CheckSSH = chkSSH != 0
+	sched.Enabled = enabled != 0
+	sched.CreatedAt, _ = parseTime(createdStr)
+	if lastStr != "" {
+		if t, err := parseTime(lastStr); err == nil {
+			sched.LastRunAt = &t
+		}
+	}
+	if nextStr != "" {
+		if t, err := parseTime(nextStr); err == nil {
+			sched.NextRunAt = &t
+		}
+	}
+	return sched, nil
+}
+
+// --- Alert Webhooks ---
+
+// UpsertAlertWebhook inserts or updates an AlertWebhook, storing Secret internally.
+func (s *Store) UpsertAlertWebhook(ctx context.Context, wh protocol.AlertWebhook) error {
+	if err := wh.Validate(); err != nil {
+		return err
+	}
+	eventsJSON, err := json.Marshal(wh.Events)
+	if err != nil {
+		return fmt.Errorf("store: marshal webhook events: %w", err)
+	}
+	lastSentStr := ""
+	if wh.LastSentAt != nil && !wh.LastSentAt.IsZero() {
+		lastSentStr = formatTime(*wh.LastSentAt)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO alert_webhooks (
+			webhook_id, name, url, secret, events_json, enabled, last_status, last_sent_at, created_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(webhook_id) DO UPDATE SET
+		   name         = excluded.name,
+		   url          = excluded.url,
+		   secret       = excluded.secret,
+		   events_json  = excluded.events_json,
+		   enabled      = excluded.enabled,
+		   last_status  = excluded.last_status,
+		   last_sent_at = excluded.last_sent_at`,
+		wh.WebhookID,
+		wh.Name,
+		wh.URL,
+		wh.Secret,
+		string(eventsJSON),
+		boolToInt(wh.Enabled),
+		wh.LastStatus,
+		lastSentStr,
+		formatTime(wh.CreatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: upsert alert webhook %q: %w", wh.WebhookID, err)
+	}
+	return nil
+}
+
+// GetAlertWebhook returns a redacted AlertWebhook (Secret is never populated; HasSecret reflects storage).
+func (s *Store) GetAlertWebhook(ctx context.Context, webhookID string) (*protocol.AlertWebhook, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT webhook_id, name, url, secret, events_json, enabled, last_status, last_sent_at, created_at
+		 FROM alert_webhooks WHERE webhook_id = ?`,
+		webhookID,
+	)
+	rec, err := scanWebhookRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec.Webhook, nil
+}
+
+// GetAlertWebhookSecret returns the raw HMAC secret configured for webhookID (strictly for server-side signing).
+func (s *Store) GetAlertWebhookSecret(ctx context.Context, webhookID string) (string, error) {
+	var secret string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT secret FROM alert_webhooks WHERE webhook_id = ?`,
+		webhookID,
+	).Scan(&secret)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// ListAlertWebhooks returns all AlertWebhooks ordered newest first with Secret redacted.
+func (s *Store) ListAlertWebhooks(ctx context.Context) ([]protocol.AlertWebhook, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT webhook_id, name, url, secret, events_json, enabled, last_status, last_sent_at, created_at
+		 FROM alert_webhooks ORDER BY created_at DESC, webhook_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.AlertWebhook{}
+	for rows.Next() {
+		rec, err := scanWebhookRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec.Webhook)
+	}
+	return out, rows.Err()
+}
+
+// ListEnabledWebhookRecords returns enabled webhooks paired with their signing secrets for the dispatcher.
+func (s *Store) ListEnabledWebhookRecords(ctx context.Context) ([]WebhookRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT webhook_id, name, url, secret, events_json, enabled, last_status, last_sent_at, created_at
+		 FROM alert_webhooks WHERE enabled = 1 ORDER BY created_at ASC, webhook_id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []WebhookRecord{}
+	for rows.Next() {
+		rec, err := scanWebhookRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// DeleteAlertWebhook removes webhookID or returns ErrNotFound if absent.
+func (s *Store) DeleteAlertWebhook(ctx context.Context, webhookID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM alert_webhooks WHERE webhook_id = ?`, webhookID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateAlertWebhookStatus records the most recent HTTP delivery outcome for webhookID.
+func (s *Store) UpdateAlertWebhookStatus(ctx context.Context, webhookID, lastStatus string, lastSentAt time.Time) error {
+	if len(lastStatus) > 256 {
+		lastStatus = lastStatus[:256]
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE alert_webhooks SET last_status = ?, last_sent_at = ? WHERE webhook_id = ?`,
+		lastStatus, formatTime(lastSentAt), webhookID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanWebhookRecord(sc rowScanner) (WebhookRecord, error) {
+	var wh protocol.AlertWebhook
+	var secret, eventsRaw, lastSentStr, createdStr string
+	var enabled int
+	if err := sc.Scan(
+		&wh.WebhookID,
+		&wh.Name,
+		&wh.URL,
+		&secret,
+		&eventsRaw,
+		&enabled,
+		&wh.LastStatus,
+		&lastSentStr,
+		&createdStr,
+	); err != nil {
+		return WebhookRecord{}, err
+	}
+	if err := json.Unmarshal([]byte(eventsRaw), &wh.Events); err != nil {
+		return WebhookRecord{}, fmt.Errorf("store: unmarshal webhook events: %w", err)
+	}
+	wh.Secret = "" // Never populate Secret on returned AlertWebhook structs
+	wh.HasSecret = secret != ""
+	wh.Enabled = enabled != 0
+	wh.CreatedAt, _ = parseTime(createdStr)
+	if lastSentStr != "" {
+		if t, err := parseTime(lastSentStr); err == nil {
+			wh.LastSentAt = &t
+		}
+	}
+	return WebhookRecord{
+		Webhook: wh,
+		Secret:  secret,
+	}, nil
+}
+
+// --- Purple Team Campaigns ---
+
+// InsertPurpleCampaign persists a new PurpleCampaign record.
+func (s *Store) InsertPurpleCampaign(ctx context.Context, c protocol.PurpleCampaign) error {
+	if !protocol.IsValidIdentifier(c.CampaignID) {
+		return fmt.Errorf("%w: campaign_id=%q", protocol.ErrInvalidIdentifier, c.CampaignID)
+	}
+	if !c.Template.IsValid() {
+		return fmt.Errorf("store: invalid campaign template %q", c.Template)
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM purple_campaigns WHERE campaign_id = ?`, c.CampaignID).Scan(&exists); err == nil {
+		return fmt.Errorf("%w: campaign_id=%q", ErrDuplicateID, c.CampaignID)
+	}
+
+	ports := c.Ports
+	if ports == nil {
+		ports = []uint16{}
+	}
+	portsJSON, err := json.Marshal(ports)
+	if err != nil {
+		return fmt.Errorf("store: marshal campaign ports: %w", err)
+	}
+	checks := c.Checks
+	if checks == nil {
+		checks = []protocol.CampaignCheckItem{}
+	}
+	checksJSON, err := json.Marshal(checks)
+	if err != nil {
+		return fmt.Errorf("store: marshal campaign checks: %w", err)
+	}
+	compStr := ""
+	if c.CompletedAt != nil && !c.CompletedAt.IsZero() {
+		compStr = formatTime(*c.CompletedAt)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO purple_campaigns (
+			campaign_id, name, template, target_host, agent_id, ports_json,
+			job_id, status, score, checks_json, started_at, completed_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.CampaignID,
+		c.Name,
+		string(c.Template),
+		c.TargetHost,
+		c.AgentID,
+		string(portsJSON),
+		c.JobID,
+		c.Status,
+		c.Score,
+		string(checksJSON),
+		formatTime(c.StartedAt),
+		compStr,
+	)
+	if err != nil {
+		return fmt.Errorf("store: insert purple campaign %q: %w", c.CampaignID, err)
+	}
+	return nil
+}
+
+// GetPurpleCampaign retrieves a PurpleCampaign by campaignID.
+func (s *Store) GetPurpleCampaign(ctx context.Context, campaignID string) (*protocol.PurpleCampaign, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT campaign_id, name, template, target_host, agent_id, ports_json,
+		        job_id, status, score, checks_json, started_at, completed_at
+		 FROM purple_campaigns WHERE campaign_id = ?`,
+		campaignID,
+	)
+	c, err := scanPurpleCampaign(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// ListPurpleCampaigns returns all PurpleCampaigns ordered newest first.
+func (s *Store) ListPurpleCampaigns(ctx context.Context) ([]protocol.PurpleCampaign, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT campaign_id, name, template, target_host, agent_id, ports_json,
+		        job_id, status, score, checks_json, started_at, completed_at
+		 FROM purple_campaigns ORDER BY started_at DESC, campaign_id DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.PurpleCampaign{}
+	for rows.Next() {
+		c, err := scanPurpleCampaign(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// UpdatePurpleCampaign updates status, score, checks, and completion timestamp of an existing PurpleCampaign.
+func (s *Store) UpdatePurpleCampaign(ctx context.Context, c protocol.PurpleCampaign) error {
+	ports := c.Ports
+	if ports == nil {
+		ports = []uint16{}
+	}
+	portsJSON, err := json.Marshal(ports)
+	if err != nil {
+		return fmt.Errorf("store: marshal campaign ports: %w", err)
+	}
+	checks := c.Checks
+	if checks == nil {
+		checks = []protocol.CampaignCheckItem{}
+	}
+	checksJSON, err := json.Marshal(checks)
+	if err != nil {
+		return fmt.Errorf("store: marshal campaign checks: %w", err)
+	}
+	compStr := ""
+	if c.CompletedAt != nil && !c.CompletedAt.IsZero() {
+		compStr = formatTime(*c.CompletedAt)
+	}
+
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE purple_campaigns
+		 SET name = ?, template = ?, target_host = ?, agent_id = ?, ports_json = ?,
+		     job_id = ?, status = ?, score = ?, checks_json = ?, completed_at = ?
+		 WHERE campaign_id = ?`,
+		c.Name,
+		string(c.Template),
+		c.TargetHost,
+		c.AgentID,
+		string(portsJSON),
+		c.JobID,
+		c.Status,
+		c.Score,
+		string(checksJSON),
+		compStr,
+		c.CampaignID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: update purple campaign %q: %w", c.CampaignID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FindRunningCampaignsByJobID returns all PurpleCampaigns currently in "running" state linked to jobID.
+func (s *Store) FindRunningCampaignsByJobID(ctx context.Context, jobID string) ([]protocol.PurpleCampaign, error) {
+	if strings.TrimSpace(jobID) == "" {
+		return []protocol.PurpleCampaign{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT campaign_id, name, template, target_host, agent_id, ports_json,
+		        job_id, status, score, checks_json, started_at, completed_at
+		 FROM purple_campaigns WHERE job_id = ? AND status = 'running'
+		 ORDER BY started_at ASC, campaign_id ASC`,
+		jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.PurpleCampaign{}
+	for rows.Next() {
+		c, err := scanPurpleCampaign(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func scanPurpleCampaign(sc rowScanner) (protocol.PurpleCampaign, error) {
+	var c protocol.PurpleCampaign
+	var tmpl, portsRaw, checksRaw, startStr, compStr string
+	if err := sc.Scan(
+		&c.CampaignID,
+		&c.Name,
+		&tmpl,
+		&c.TargetHost,
+		&c.AgentID,
+		&portsRaw,
+		&c.JobID,
+		&c.Status,
+		&c.Score,
+		&checksRaw,
+		&startStr,
+		&compStr,
+	); err != nil {
+		return protocol.PurpleCampaign{}, err
+	}
+	c.Template = protocol.CampaignTemplate(tmpl)
+	if portsRaw != "" {
+		if err := json.Unmarshal([]byte(portsRaw), &c.Ports); err != nil {
+			return protocol.PurpleCampaign{}, fmt.Errorf("store: unmarshal campaign ports: %w", err)
+		}
+	}
+	if checksRaw != "" {
+		if err := json.Unmarshal([]byte(checksRaw), &c.Checks); err != nil {
+			return protocol.PurpleCampaign{}, fmt.Errorf("store: unmarshal campaign checks: %w", err)
+		}
+	}
+	c.StartedAt, _ = parseTime(startStr)
+	if compStr != "" {
+		if t, err := parseTime(compStr); err == nil {
+			c.CompletedAt = &t
+		}
+	}
+	return c, nil
 }
