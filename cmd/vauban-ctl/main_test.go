@@ -242,3 +242,120 @@ func TestVaubanCtlOfflineSigningWorkflow(t *testing.T) {
 		t.Fatalf("vauban-ctl revoke failed: %v", err)
 	}
 }
+
+func TestVaubanCtlSignAndInspectRevokeFirewallAndManageService(t *testing.T) {
+	adminPub, adminPriv, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair: %v", err)
+	}
+
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "admin_ed25519.key")
+	pubPath := filepath.Join(dir, "admin_ed25519.pub")
+	revokeTaskPath := filepath.Join(dir, "signed-revoke-fw.json")
+	manageTaskPath := filepath.Join(dir, "signed-manage-svc.json")
+
+	privPEM, _ := crypto.EncodeEd25519PrivateKeyPEM(adminPriv)
+	pubPEM, _ := crypto.EncodeEd25519PublicKeyPEM(adminPub)
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		t.Fatalf("write priv: %v", err)
+	}
+	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
+		t.Fatalf("write pub: %v", err)
+	}
+
+	// 1. Sign and inspect ACTION_REVOKE_FIREWALL_RULE using -dir, -decision, -proto, -cidr, -port.
+	var out, errBuf bytes.Buffer
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-task-id", "task-ctl-revoke-9090",
+		"-agent", "starfort-edge-01",
+		"-action", "ACTION_REVOKE_FIREWALL_RULE",
+		"-dir", "inbound",
+		"-decision", "deny",
+		"-proto", "tcp",
+		"-cidr", "0.0.0.0/0",
+		"-port", "9090",
+		"-out", revokeTaskPath,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl sign ACTION_REVOKE_FIREWALL_RULE failed: %v\nstderr=%s", err, errBuf.String())
+	}
+
+	rawRevoke, err := os.ReadFile(revokeTaskPath)
+	if err != nil {
+		t.Fatalf("read revokeTaskPath: %v", err)
+	}
+	var revokeTask protocol.SignedRemediationTask
+	if err := json.Unmarshal(rawRevoke, &revokeTask); err != nil {
+		t.Fatalf("unmarshal revokeTask: %v", err)
+	}
+	if revokeTask.Action != protocol.ActionRevokeFirewallRule ||
+		revokeTask.Parameters.RevokeFirewallRule == nil ||
+		revokeTask.Parameters.RevokeFirewallRule.Port != 9090 ||
+		revokeTask.Parameters.RevokeFirewallRule.Direction != protocol.FirewallDirectionInbound {
+		t.Fatalf("unexpected signed ACTION_REVOKE_FIREWALL_RULE payload: %+v", revokeTask)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"inspect", "-file", revokeTaskPath, "-pub", pubPath}, &out, &errBuf); err != nil {
+		t.Fatalf("vauban-ctl inspect revokeTask failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "VERIFIED OK") || !strings.Contains(out.String(), "ACTION_REVOKE_FIREWALL_RULE") || !strings.Contains(out.String(), "revoke inbound deny firewall rule") {
+		t.Fatalf("unexpected inspect output for revokeTask:\n%s", out.String())
+	}
+
+	// 2. Sign and inspect ACTION_MANAGE_SERVICE (reload, restart, stop) + reject invalid -op.
+	for _, op := range []string{"reload", "restart", "stop"} {
+		out.Reset()
+		errBuf.Reset()
+		if err := run([]string{
+			"sign",
+			"-key", privPath,
+			"-task-id", "task-ctl-manage-" + op,
+			"-agent", "starfort-edge-01",
+			"-action", "ACTION_MANAGE_SERVICE",
+			"-unit", "vauban-demo.service",
+			"-op", op,
+			"-out", manageTaskPath,
+			"-force",
+		}, &out, &errBuf); err != nil {
+			t.Fatalf("vauban-ctl sign ACTION_MANAGE_SERVICE (%s) failed: %v\nstderr=%s", op, err, errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if err := run([]string{"inspect", "-file", manageTaskPath, "-pub", pubPath}, &out, &errBuf); err != nil {
+			t.Fatalf("vauban-ctl inspect manageTask (%s) failed: %v\nstderr=%s", op, err, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "VERIFIED OK") || !strings.Contains(out.String(), op+" systemd unit vauban-demo.service") {
+			t.Fatalf("unexpected inspect output for manageTask (%s):\n%s", op, out.String())
+		}
+	}
+
+	// Invalid -op (e.g. "enable") must be rejected before signing.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-agent", "starfort-edge-01",
+		"-action", "ACTION_MANAGE_SERVICE",
+		"-unit", "vauban-demo.service",
+		"-op", "enable",
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected vauban-ctl sign to reject unsupported ACTION_MANAGE_SERVICE -op=enable")
+	}
+
+	// Verify SSH posture drift finding recommendation suggests ACTION_MANAGE_SERVICE.
+	rec, cmd := recommendForFinding(protocol.SecurityFinding{
+		Category: protocol.FindingPostureDrift,
+		Rule:     "ssh_root_login",
+		AgentID:  "starfort-bastion-01",
+		Port:     22,
+	})
+	if !strings.Contains(rec, "ACTION_MANAGE_SERVICE") || !strings.Contains(cmd, "-action ACTION_MANAGE_SERVICE -unit sshd.service -op reload") {
+		t.Fatalf("unexpected SSH finding recommendation: rec=%q cmd=%q", rec, cmd)
+	}
+}

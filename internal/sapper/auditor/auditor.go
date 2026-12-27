@@ -4,6 +4,7 @@
 package auditor
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -24,6 +25,22 @@ import (
 	"github.com/tekdwn/Vauban/internal/sapper/guard"
 	"github.com/tekdwn/Vauban/pkg/protocol"
 )
+
+const (
+	maxPassiveBodyBytes  = 4096
+	maxSSHBannerBytes    = 256
+	maxShortProbeTimeout = 3 * time.Second
+)
+
+// compiledSensitivePaths is the strictly fixed, non-extensible allowlist of paths
+// probed passively when PerimeterAuditJob.CheckHTTPPaths is enabled.
+var compiledSensitivePaths = []string{
+	"/.git/HEAD",
+	"/.env",
+	"/metrics",
+	"/swagger.json",
+	"/actuator/health",
+}
 
 // Options configures a non-destructive perimeter Auditor.
 type Options struct {
@@ -119,10 +136,11 @@ type perPortOutcome struct {
 	portReach protocol.PortReachability
 	tlsMeta   *protocol.TLSCertificateMetadata
 	httpMeta  *protocol.HTTPSecurityHeaderFindings
+	sshMeta   *protocol.SSHBannerMetadata
 }
 
 // AuditJob validates job against the local Scope & Ownership Guard and executes
-// rate-limited TCP, TLS, and passive HTTP header checks across job.Ports.
+// rate-limited TCP, TLS, passive HTTP header/path, and passive SSH banner checks across job.Ports.
 func (a *Auditor) AuditJob(ctx context.Context, agentID string, job protocol.PerimeterAuditJob) (protocol.PerimeterAuditReport, error) {
 	if err := job.Validate(); err != nil {
 		return protocol.PerimeterAuditReport{}, err
@@ -159,7 +177,15 @@ func (a *Auditor) AuditJob(ctx context.Context, agentID string, job protocol.Per
 				}
 				return
 			}
-			outcomes[i] = a.auditSinglePort(ctx, authTarget, p, job.CheckTLS, job.CheckHTTPHeaders)
+			outcomes[i] = a.auditSinglePort(
+				ctx,
+				authTarget,
+				p,
+				job.CheckTLS,
+				job.CheckHTTPHeaders,
+				job.CheckHTTPPaths,
+				job.CheckSSH,
+			)
 		}(idx, port)
 	}
 	wg.Wait()
@@ -184,6 +210,9 @@ func (a *Auditor) AuditJob(ctx context.Context, agentID string, job protocol.Per
 		if out.httpMeta != nil {
 			report.HTTPFindings = append(report.HTTPFindings, *out.httpMeta)
 		}
+		if out.sshMeta != nil {
+			report.SSHFindings = append(report.SSHFindings, *out.sshMeta)
+		}
 	}
 
 	if err := report.Validate(); err != nil {
@@ -198,6 +227,8 @@ func (a *Auditor) auditSinglePort(
 	port uint16,
 	checkTLS bool,
 	checkHTTP bool,
+	checkHTTPPaths bool,
+	checkSSH bool,
 ) perPortOutcome {
 	reach := a.probeTCPReachability(ctx, target.DialAddr, port)
 	res := perPortOutcome{portReach: reach}
@@ -216,8 +247,14 @@ func (a *Auditor) auditSinglePort(
 	}
 
 	if checkHTTP {
-		if httpMeta, ok := a.inspectHTTPHeaders(ctx, target, port, triedTLS, spokeTLS); ok {
+		if httpMeta, ok := a.inspectHTTPHeaders(ctx, target, port, triedTLS, spokeTLS, checkHTTPPaths); ok {
 			res.httpMeta = httpMeta
+		}
+	}
+
+	if checkSSH && (port == 22 || port == 2222 || (res.tlsMeta == nil && res.httpMeta == nil)) {
+		if sshMeta, ok := a.inspectSSHBanner(ctx, target, port); ok {
+			res.sshMeta = sshMeta
 		}
 	}
 	return res
@@ -324,6 +361,7 @@ func (a *Auditor) inspectHTTPHeaders(
 	port uint16,
 	triedTLS bool,
 	spokeTLS bool,
+	checkPaths bool,
 ) (*protocol.HTTPSecurityHeaderFindings, bool) {
 	var schemes []string
 	switch {
@@ -336,7 +374,7 @@ func (a *Auditor) inspectHTTPHeaders(
 	}
 
 	for _, scheme := range schemes {
-		if findings, ok := a.probeHTTPScheme(ctx, target, port, scheme); ok {
+		if findings, ok := a.probeHTTPScheme(ctx, target, port, scheme, checkPaths); ok {
 			return findings, true
 		}
 	}
@@ -348,6 +386,7 @@ func (a *Auditor) probeHTTPScheme(
 	target *guard.AuthorizedTarget,
 	port uint16,
 	scheme string,
+	checkPaths bool,
 ) (*protocol.HTTPSecurityHeaderFindings, bool) {
 	if err := a.waitRateLimit(ctx, target.DialAddr.String()); err != nil {
 		return nil, false
@@ -398,17 +437,24 @@ func (a *Auditor) probeHTTPScheme(
 	}
 
 	serverHdr := strings.TrimSpace(resp.Header.Get("Server"))
-	return &protocol.HTTPSecurityHeaderFindings{
-		Port:                port,
-		StatusCode:          resp.StatusCode,
-		HSTS:                checkHeader(resp.Header, "Strict-Transport-Security"),
-		CSP:                 checkHeader(resp.Header, "Content-Security-Policy"),
-		XFrameOptions:       checkHeader(resp.Header, "X-Frame-Options"),
-		XContentTypeOptions: checkHeader(resp.Header, "X-Content-Type-Options"),
-		ReferrerPolicy:      checkHeader(resp.Header, "Referrer-Policy"),
-		ServerBannerExposed: serverHdr != "",
-		ServerBanner:        serverHdr,
-	}, true
+	findings := &protocol.HTTPSecurityHeaderFindings{
+		Port:                    port,
+		StatusCode:              resp.StatusCode,
+		HSTS:                    checkHeader(resp.Header, "Strict-Transport-Security"),
+		CSP:                     checkHeader(resp.Header, "Content-Security-Policy"),
+		XFrameOptions:           checkHeader(resp.Header, "X-Frame-Options"),
+		XContentTypeOptions:     checkHeader(resp.Header, "X-Content-Type-Options"),
+		ReferrerPolicy:          checkHeader(resp.Header, "Referrer-Policy"),
+		ServerBannerExposed:     serverHdr != "",
+		ServerBanner:            serverHdr,
+		CORSWildcardCredentials: hasCORSWildcardCredentials(resp.Header),
+		InsecureCookies:         auditInsecureCookies(resp.Header, scheme == "https"),
+	}
+
+	if checkPaths {
+		findings.ExposedPaths = a.probeSensitivePaths(ctx, client, target, scheme, hostAuthority)
+	}
+	return findings, true
 }
 
 func (a *Auditor) sendPassiveRequest(ctx context.Context, client *http.Client, method, reqURL string) (*http.Response, error) {
@@ -424,9 +470,402 @@ func (a *Auditor) sendPassiveRequest(ctx context.Context, client *http.Client, m
 		return nil, err
 	}
 	// Drain at most 4 KiB and close immediately; sapper inspects headers only.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPassiveBodyBytes))
 	_ = resp.Body.Close()
 	return resp, nil
+}
+
+func (a *Auditor) shortProbeTimeout() time.Duration {
+	if a.probeTimeout > 0 && a.probeTimeout < maxShortProbeTimeout {
+		return a.probeTimeout
+	}
+	return maxShortProbeTimeout
+}
+
+func (a *Auditor) probeSensitivePaths(
+	ctx context.Context,
+	client *http.Client,
+	target *guard.AuthorizedTarget,
+	scheme string,
+	hostAuthority string,
+) []protocol.ExposedPathFinding {
+	reqTimeout := a.shortProbeTimeout()
+	var exposed []protocol.ExposedPathFinding
+
+	for _, relPath := range compiledSensitivePaths {
+		if err := a.waitRateLimit(ctx, target.DialAddr.String()); err != nil {
+			break
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, scheme+"://"+hostAuthority+relPath, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("User-Agent", a.userAgent)
+		req.Header.Set("Accept", "*/*")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxPassiveBodyBytes))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
+		if evidence, matched := matchSensitivePathSignature(relPath, body); matched {
+			exposed = append(exposed, protocol.ExposedPathFinding{
+				Path:       relPath,
+				StatusCode: resp.StatusCode,
+				Evidence:   evidence,
+			})
+		}
+	}
+	return exposed
+}
+
+func hasCORSWildcardCredentials(h http.Header) bool {
+	hasWildcard := false
+	for _, v := range h.Values("Access-Control-Allow-Origin") {
+		if strings.TrimSpace(v) == "*" {
+			hasWildcard = true
+			break
+		}
+	}
+	if !hasWildcard {
+		return false
+	}
+	for _, v := range h.Values("Access-Control-Allow-Credentials") {
+		if strings.EqualFold(strings.TrimSpace(v), "true") {
+			return true
+		}
+	}
+	return false
+}
+
+// auditInsecureCookies inspects Set-Cookie headers and returns sorted, deduplicated
+// cookie NAMES ONLY (never cookie values) when missing Secure (on TLS/HTTPS), HttpOnly, or SameSite.
+func auditInsecureCookies(h http.Header, isTLS bool) []string {
+	rawCookies := h.Values("Set-Cookie")
+	if len(rawCookies) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for _, raw := range rawCookies {
+		parts := strings.Split(raw, ";")
+		nv := strings.TrimSpace(parts[0])
+		eq := strings.IndexByte(nv, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := sanitizeCookieName(strings.TrimSpace(nv[:eq]))
+		if name == "" {
+			continue
+		}
+
+		var hasSecure, hasHttpOnly, hasSameSite bool
+		for _, attr := range parts[1:] {
+			attr = strings.TrimSpace(attr)
+			if attr == "" {
+				continue
+			}
+			ak, av, hasEq := strings.Cut(attr, "=")
+			ak = strings.TrimSpace(ak)
+			av = strings.TrimSpace(av)
+			switch {
+			case !hasEq && strings.EqualFold(ak, "Secure"):
+				hasSecure = true
+			case !hasEq && strings.EqualFold(ak, "HttpOnly"):
+				hasHttpOnly = true
+			case strings.EqualFold(ak, "SameSite") && hasEq && av != "":
+				hasSameSite = true
+			}
+		}
+
+		if (isTLS && !hasSecure) || !hasHttpOnly || !hasSameSite {
+			seen[name] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func sanitizeCookieName(s string) string {
+	if s == "" {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= 0x20 || b >= 0x7f || b == ';' || b == '=' || b == ',' {
+			return ""
+		}
+	}
+	return s
+}
+
+func matchSensitivePathSignature(path string, body []byte) (string, bool) {
+	if len(body) == 0 {
+		return "", false
+	}
+	text := string(body)
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") {
+		return "", false
+	}
+
+	switch path {
+	case "/.git/HEAD":
+		if idx := strings.Index(text, "ref: refs/"); idx >= 0 {
+			line := firstLineFrom(text[idx:])
+			return sanitizeEvidenceSnippet(line, 120), true
+		}
+		for _, rawLine := range strings.Split(text, "\n") {
+			trimmed := strings.TrimSpace(rawLine)
+			if trimmed == "" {
+				continue
+			}
+			if isFortyHex(trimmed) {
+				return trimmed, true
+			}
+			break
+		}
+		return "", false
+
+	case "/.env":
+		trimmedBody := strings.TrimSpace(text)
+		if strings.HasPrefix(trimmedBody, "<") || strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
+			return "", false
+		}
+		var redacted []string
+		seenKeys := make(map[string]struct{})
+		for _, rawLine := range strings.Split(text, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if after, ok := strings.CutPrefix(line, "export "); ok {
+				line = strings.TrimSpace(after)
+			}
+			key, _, ok := strings.Cut(line, "=")
+			if !ok || !isEnvAssignmentKey(key) {
+				continue
+			}
+			if _, dup := seenKeys[key]; dup {
+				continue
+			}
+			seenKeys[key] = struct{}{}
+			redacted = append(redacted, key+"=[redacted]")
+			if len(redacted) >= 4 {
+				break
+			}
+		}
+		if len(redacted) == 0 {
+			return "", false
+		}
+		return strings.Join(redacted, ", "), true
+
+	case "/metrics":
+		for _, marker := range []string{"# HELP ", "# TYPE "} {
+			if idx := strings.Index(text, marker); idx >= 0 {
+				line := firstLineFrom(text[idx:])
+				return sanitizeEvidenceSnippet(line, 120), true
+			}
+		}
+		return "", false
+
+	case "/swagger.json":
+		trimmedBody := strings.TrimSpace(text)
+		if !strings.HasPrefix(trimmedBody, "{") {
+			return "", false
+		}
+		for _, marker := range []string{`"openapi"`, `"swagger"`} {
+			if idx := strings.Index(text, marker); idx >= 0 {
+				return extractJSONKeyEvidence(text[idx:]), true
+			}
+		}
+		return "", false
+
+	case "/actuator/health":
+		trimmedBody := strings.TrimSpace(text)
+		if !strings.HasPrefix(trimmedBody, "{") {
+			return "", false
+		}
+		if idx := strings.Index(text, `"status"`); idx >= 0 {
+			return extractJSONKeyEvidence(text[idx:]), true
+		}
+		return "", false
+
+	default:
+		return "", false
+	}
+}
+
+func isFortyHex(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < 40; i++ {
+		b := s[i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isEnvAssignmentKey(key string) bool {
+	if len(key) == 0 || len(key) > 128 {
+		return false
+	}
+	first := key[0]
+	if !((first >= 'A' && first <= 'Z') || first == '_') {
+		return false
+	}
+	hasUpper := false
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+			continue
+		}
+		if (b >= '0' && b <= '9') || b == '_' {
+			continue
+		}
+		return false
+	}
+	return hasUpper
+}
+
+func firstLineFrom(s string) string {
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		s = s[:nl]
+	}
+	return strings.TrimRight(s, "\r")
+}
+
+func extractJSONKeyEvidence(s string) string {
+	line := firstLineFrom(s)
+	for i := 0; i < len(line); i++ {
+		if line[i] == ',' || line[i] == '}' {
+			line = line[:i]
+			break
+		}
+	}
+	return sanitizeEvidenceSnippet(line, 100)
+}
+
+func sanitizeEvidenceSnippet(s string, maxLen int) string {
+	var b strings.Builder
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch == ' ' || ch == '\t':
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case ch > 0x20 && ch < 0x7f:
+			b.WriteByte(ch)
+			prevSpace = false
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (a *Auditor) inspectSSHBanner(
+	ctx context.Context,
+	target *guard.AuthorizedTarget,
+	port uint16,
+) (*protocol.SSHBannerMetadata, bool) {
+	if err := a.waitRateLimit(ctx, target.DialAddr.String()); err != nil {
+		return nil, false
+	}
+
+	timeout := a.shortProbeTimeout()
+	addrPort := netip.AddrPortFrom(target.DialAddr, port).String()
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addrPort)
+	if err != nil {
+		return nil, false
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+
+	// Read at most 256 bytes / first line and close immediately without sending any data.
+	var buf [maxSSHBannerBytes]byte
+	var total int
+	for total < len(buf) {
+		n, rErr := conn.Read(buf[total:])
+		if n > 0 {
+			total += n
+			if bytes.IndexByte(buf[:total], '\n') >= 0 {
+				break
+			}
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	_ = conn.Close()
+
+	if total == 0 {
+		return nil, false
+	}
+	banner, protoVer, ok := parseSSHBannerLine(string(buf[:total]))
+	if !ok {
+		return nil, false
+	}
+	return &protocol.SSHBannerMetadata{
+		Port:            port,
+		Banner:          banner,
+		ProtocolVersion: protoVer,
+	}, true
+}
+
+func parseSSHBannerLine(raw string) (string, string, bool) {
+	line := firstLineFrom(raw)
+	banner := sanitizeEvidenceSnippet(line, 200)
+	if !strings.HasPrefix(banner, "SSH-") {
+		return "", "", false
+	}
+	var protoVer string
+	rest := strings.TrimPrefix(banner, "SSH-")
+	if dash := strings.IndexByte(rest, '-'); dash > 0 {
+		candidate := strings.TrimSpace(rest[:dash])
+		if isValidSSHProtoVersion(candidate) {
+			protoVer = candidate
+		}
+	}
+	return banner, protoVer, true
+}
+
+func isValidSSHProtoVersion(s string) bool {
+	if len(s) == 0 || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || b == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func checkHeader(h http.Header, name string) protocol.HeaderCheck {

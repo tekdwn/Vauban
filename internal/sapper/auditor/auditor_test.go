@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,5 +270,299 @@ func TestAuditorDetectsDriftedHeadersBannerLeakageAndBlocksOutOfScopeTargets(t *
 	}
 	if !hf.ServerBannerExposed || hf.ServerBanner != "Apache/2.4.58 (Ubuntu)" {
 		t.Fatalf("expected ServerBannerExposed with Apache version banner, got %+v", hf)
+	}
+}
+
+func TestAuditorPassiveCORSInsecureCookiesAndSensitivePathRedaction(t *testing.T) {
+	const superSecret = "s3cr3t_prod_db_pw_NEVER_LEAK"
+	const cookieSecretVal = "cookie_tok_99887766_NEVER_LEAK"
+
+	var externalRedirectHit atomic.Int32
+	var pathHits atomic.Int32
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Credentials", "True")
+			// Hardened cookie -> should NOT be flagged.
+			w.Header().Add("Set-Cookie", "__Host-ok=goodval; Path=/; Secure; HttpOnly; SameSite=Strict")
+			// Missing Secure on HTTPS -> flagged by name only.
+			w.Header().Add("Set-Cookie", "session_id="+cookieSecretVal+"; Path=/; HttpOnly; SameSite=Lax")
+			// Missing HttpOnly -> flagged (and duplicated to verify deduplication).
+			w.Header().Add("Set-Cookie", "ui_token="+cookieSecretVal+"; Path=/; Secure; SameSite=Strict")
+			w.Header().Add("Set-Cookie", "ui_token=second; Path=/; Secure; SameSite=Strict")
+			// Missing SameSite -> flagged.
+			w.Header().Add("Set-Cookie", "legacy_auth="+cookieSecretVal+"; Path=/; Secure; HttpOnly")
+			w.WriteHeader(http.StatusOK)
+		case "/.git/HEAD":
+			pathHits.Add(1)
+			_, _ = io.WriteString(w, "ref: refs/heads/main\n")
+		case "/.env":
+			pathHits.Add(1)
+			_, _ = io.WriteString(w, "# production config\nDB_PASSWORD="+superSecret+"\nexport API_TOKEN="+superSecret+"\n")
+		case "/metrics":
+			pathHits.Add(1)
+			_, _ = io.WriteString(w, "# HELP http_requests_total Total requests.\n# TYPE http_requests_total counter\nhttp_requests_total 42\n")
+		case "/swagger.json":
+			pathHits.Add(1)
+			_, _ = io.WriteString(w, `{"openapi":"3.1.0","info":{"title":"Demo"}}`)
+		case "/actuator/health":
+			pathHits.Add(1)
+			// Redirect must NOT be followed and must NOT count as HTTP 200 exposed path.
+			w.Header().Set("Location", "/redirect-target")
+			w.WriteHeader(http.StatusFound)
+		case "/redirect-target":
+			externalRedirectHit.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	srvPort := portOfListener(t, tlsSrv.Listener)
+	scopeGuard, err := guard.New(guard.Options{
+		AllowedTargets:       []string{"127.0.0.1/32"},
+		OwnershipTXTToken:    "vauban-lab-token",
+		AllowRawIPWithoutTXT: true,
+	})
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	aud, err := New(Options{
+		Guard:             scopeGuard,
+		MaxConcurrency:    2,
+		RequestsPerSecond: 100.0,
+		ProbeTimeout:      2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("auditor.New: %v", err)
+	}
+
+	// 1. CheckHTTPPaths=false must NOT probe sensitive paths, while still auditing CORS & cookies.
+	noPathsJob := protocol.PerimeterAuditJob{
+		JobID:            "job-cors-cookies-only",
+		TargetHost:       "127.0.0.1",
+		Ports:            []uint16{srvPort},
+		CheckTLS:         true,
+		CheckHTTPHeaders: true,
+		CheckHTTPPaths:   false,
+		CreatedAt:        time.Now().UTC(),
+	}
+	repNoPaths, err := aud.AuditJob(context.Background(), "sapper-01", noPathsJob)
+	if err != nil {
+		t.Fatalf("AuditJob(noPathsJob): %v", err)
+	}
+	if pathHits.Load() != 0 {
+		t.Fatalf("expected 0 sensitive path probes when CheckHTTPPaths=false, got %d", pathHits.Load())
+	}
+	if len(repNoPaths.HTTPFindings) != 1 {
+		t.Fatalf("expected 1 HTTPFinding, got %+v", repNoPaths.HTTPFindings)
+	}
+	hf0 := repNoPaths.HTTPFindings[0]
+	if !hf0.CORSWildcardCredentials {
+		t.Fatalf("expected CORSWildcardCredentials=true")
+	}
+	wantCookies := []string{"legacy_auth", "session_id", "ui_token"}
+	if !slices.Equal(hf0.InsecureCookies, wantCookies) {
+		t.Fatalf("InsecureCookies = %v, want %v", hf0.InsecureCookies, wantCookies)
+	}
+	for _, c := range hf0.InsecureCookies {
+		if strings.Contains(c, cookieSecretVal) || strings.Contains(c, "=") {
+			t.Fatalf("cookie value leaked in InsecureCookies: %q", c)
+		}
+	}
+
+	// 2. CheckHTTPPaths=true probes compiled allowlist, verifies signatures, and redacts .env values.
+	withPathsJob := noPathsJob
+	withPathsJob.JobID = "job-with-paths-01"
+	withPathsJob.CheckHTTPPaths = true
+	repPaths, err := aud.AuditJob(context.Background(), "sapper-01", withPathsJob)
+	if err != nil {
+		t.Fatalf("AuditJob(withPathsJob): %v", err)
+	}
+	if externalRedirectHit.Load() != 0 {
+		t.Fatalf("expected redirects on path probes never to be followed, got %d hits", externalRedirectHit.Load())
+	}
+	hf := repPaths.HTTPFindings[0]
+	if len(hf.ExposedPaths) != 4 {
+		t.Fatalf("expected 4 verified exposed paths (/.git/HEAD, /.env, /metrics, /swagger.json), got %+v", hf.ExposedPaths)
+	}
+	byPath := make(map[string]protocol.ExposedPathFinding, len(hf.ExposedPaths))
+	for _, ep := range hf.ExposedPaths {
+		if strings.Contains(ep.Evidence, superSecret) {
+			t.Fatalf("CRITICAL: raw secret leaked in %s evidence: %q", ep.Path, ep.Evidence)
+		}
+		byPath[ep.Path] = ep
+	}
+	if gitEP, ok := byPath["/.git/HEAD"]; !ok || gitEP.Evidence != "ref: refs/heads/main" {
+		t.Fatalf("unexpected /.git/HEAD finding: %+v", gitEP)
+	}
+	if envEP, ok := byPath["/.env"]; !ok || !strings.Contains(envEP.Evidence, "DB_PASSWORD=[redacted]") || !strings.Contains(envEP.Evidence, "API_TOKEN=[redacted]") {
+		t.Fatalf("unexpected /.env finding: %+v", envEP)
+	}
+	if metEP, ok := byPath["/metrics"]; !ok || !strings.HasPrefix(metEP.Evidence, "# HELP http_requests_total") {
+		t.Fatalf("unexpected /metrics finding: %+v", metEP)
+	}
+	if swEP, ok := byPath["/swagger.json"]; !ok || !strings.Contains(swEP.Evidence, `"openapi"`) {
+		t.Fatalf("unexpected /swagger.json finding: %+v", swEP)
+	}
+}
+
+func TestAuditorSPACatchAllDoesNotProduceExposedPathFalsePositives(t *testing.T) {
+	// SPA catch-all returning HTTP 200 HTML (even containing words like "status", "openapi", "KEY=VAL")
+	// must NOT produce false-positive ExposedPaths!
+	spaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Access-Control-Allow-Origin", "*") // Without Allow-Credentials: true -> false
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<!DOCTYPE html>
+<html><head><title>App</title></head>
+<body>
+SECRET_KEY=not_an_env_file
+ref: refs/heads/fake
+# HELP fake_metric
+{"openapi":"3.0.0","status":"UP"}
+</body></html>`)
+	}))
+	defer spaSrv.Close()
+
+	spaPort := portOfListener(t, spaSrv.Listener)
+	scopeGuard, err := guard.New(guard.Options{
+		AllowedTargets:       []string{"127.0.0.1/32"},
+		OwnershipTXTToken:    "vauban-lab-token",
+		AllowRawIPWithoutTXT: true,
+	})
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	aud, err := New(Options{
+		Guard:             scopeGuard,
+		MaxConcurrency:    2,
+		RequestsPerSecond: 100.0,
+		ProbeTimeout:      2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("auditor.New: %v", err)
+	}
+
+	job := protocol.PerimeterAuditJob{
+		JobID:            "job-spa-catchall",
+		TargetHost:       "127.0.0.1",
+		Ports:            []uint16{spaPort},
+		CheckTLS:         false,
+		CheckHTTPHeaders: true,
+		CheckHTTPPaths:   true,
+		CreatedAt:        time.Now().UTC(),
+	}
+	report, err := aud.AuditJob(context.Background(), "sapper-01", job)
+	if err != nil {
+		t.Fatalf("AuditJob(spa): %v", err)
+	}
+	if len(report.HTTPFindings) != 1 {
+		t.Fatalf("expected 1 HTTPFinding, got %+v", report.HTTPFindings)
+	}
+	if report.HTTPFindings[0].CORSWildcardCredentials {
+		t.Fatalf("expected CORSWildcardCredentials=false without Allow-Credentials: true")
+	}
+	if len(report.HTTPFindings[0].ExposedPaths) != 0 {
+		t.Fatalf("expected 0 ExposedPaths on SPA HTML catch-all, got %+v", report.HTTPFindings[0].ExposedPaths)
+	}
+
+	// Also verify detached 40-hex commit hash in /.git/HEAD and /actuator/health JSON match directly.
+	if ev, ok := matchSensitivePathSignature("/.git/HEAD", []byte("0123456789abcdef0123456789abcdef01234567\n")); !ok || ev != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("expected 40-hex /.git/HEAD match, got ok=%v ev=%q", ok, ev)
+	}
+	if ev, ok := matchSensitivePathSignature("/actuator/health", []byte(`{"status":"UP","components":{}}`)); !ok || !strings.Contains(ev, `"status"`) {
+		t.Fatalf("expected /actuator/health JSON match, got ok=%v ev=%q", ok, ev)
+	}
+}
+
+func TestAuditorPassiveSSHBannerGrab(t *testing.T) {
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake ssh: %v", err)
+	}
+	defer sshLn.Close()
+
+	var clientBytesReceived atomic.Int64
+	go func() {
+		for {
+			conn, err := sshLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+				// Include an ANSI control byte (\x1b) to verify banner sanitization.
+				_, _ = io.WriteString(c, "SSH-2.0-OpenSSH_9.7p1\x1b Debian-7\r\n")
+				buf := make([]byte, 64)
+				n, _ := c.Read(buf)
+				if n > 0 {
+					clientBytesReceived.Add(int64(n))
+				}
+			}(conn)
+		}
+	}()
+
+	sshPort := portOfListener(t, sshLn)
+	scopeGuard, err := guard.New(guard.Options{
+		AllowedTargets:       []string{"127.0.0.1/32"},
+		OwnershipTXTToken:    "vauban-lab-token",
+		AllowRawIPWithoutTXT: true,
+	})
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	aud, err := New(Options{
+		Guard:             scopeGuard,
+		MaxConcurrency:    2,
+		RequestsPerSecond: 100.0,
+		ProbeTimeout:      2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("auditor.New: %v", err)
+	}
+
+	// 1. CheckSSH=false does not populate SSHFindings.
+	jobOff := protocol.PerimeterAuditJob{
+		JobID:            "job-ssh-off",
+		TargetHost:       "127.0.0.1",
+		Ports:            []uint16{sshPort},
+		CheckTLS:         false,
+		CheckHTTPHeaders: false,
+		CheckSSH:         false,
+		CreatedAt:        time.Now().UTC(),
+	}
+	repOff, err := aud.AuditJob(context.Background(), "sapper-01", jobOff)
+	if err != nil {
+		t.Fatalf("AuditJob(jobOff): %v", err)
+	}
+	if len(repOff.SSHFindings) != 0 {
+		t.Fatalf("expected 0 SSHFindings when CheckSSH=false, got %+v", repOff.SSHFindings)
+	}
+
+	// 2. CheckSSH=true grabs and sanitizes the SSH banner without sending any bytes on the SSH connection.
+	jobOn := jobOff
+	jobOn.JobID = "job-ssh-on"
+	jobOn.CheckSSH = true
+	repOn, err := aud.AuditJob(context.Background(), "sapper-01", jobOn)
+	if err != nil {
+		t.Fatalf("AuditJob(jobOn): %v", err)
+	}
+	if clientBytesReceived.Load() != 0 {
+		t.Fatalf("expected passive SSH probe to send 0 bytes, server received %d bytes", clientBytesReceived.Load())
+	}
+	if len(repOn.SSHFindings) != 1 {
+		t.Fatalf("expected 1 SSHFinding, got %+v", repOn.SSHFindings)
+	}
+	sf := repOn.SSHFindings[0]
+	if sf.Port != sshPort || sf.ProtocolVersion != "2.0" {
+		t.Fatalf("unexpected SSHFinding port/version: %+v", sf)
+	}
+	if sf.Banner != "SSH-2.0-OpenSSH_9.7p1 Debian-7" || strings.ContainsRune(sf.Banner, '\x1b') {
+		t.Fatalf("expected sanitized SSH banner, got %q", sf.Banner)
 	}
 }

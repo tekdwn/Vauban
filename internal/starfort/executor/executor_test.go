@@ -495,3 +495,308 @@ func containsSubstr(s, sub string) bool {
 	}
 	return false
 }
+
+func TestRevokeFirewallRuleAndManageServiceActions(t *testing.T) {
+	adminPub, adminPriv, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair: %v", err)
+	}
+	now := time.Date(2026, 12, 27, 21, 0, 0, 0, time.UTC)
+
+	sign := func(t *testing.T, tk protocol.SignedRemediationTask) protocol.SignedRemediationTask {
+		t.Helper()
+		if err := crypto.SignRemediationTask(adminPriv, &tk); err != nil {
+			t.Fatalf("SignRemediationTask(%s): %v", tk.TaskID, err)
+		}
+		return tk
+	}
+
+	// 1. Read-only mode must reject both ACTION_REVOKE_FIREWALL_RULE and ACTION_MANAGE_SERVICE.
+	roRunner := &mockRunner{}
+	execRO, err := New(
+		"starfort-01",
+		adminPub,
+		true,
+		config.RemediationAllowlist{
+			AllowedServices:      []string{"nginx.service"},
+			AllowedFirewallPorts: []uint16{9090},
+			FirewallBackend:      "iptables",
+		},
+		WithRunner(roRunner),
+		WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("executor.New(RO): %v", err)
+	}
+
+	roRevoke := sign(t, protocol.SignedRemediationTask{
+		TaskID:        "task-ro-revoke-01",
+		TargetAgentID: "starfort-01",
+		Action:        protocol.ActionRevokeFirewallRule,
+		Parameters: protocol.ActionParameters{
+			RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
+				Direction:  protocol.FirewallDirectionInbound,
+				Decision:   protocol.FirewallDecisionDeny,
+				Protocol:   protocol.ProtocolTCP,
+				SourceCIDR: "0.0.0.0/0",
+				Port:       9090,
+			},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	})
+	if _, err := execRO.ExecuteTask(context.Background(), roRevoke); !errors.Is(err, ErrReadOnlyMode) {
+		t.Fatalf("expected ErrReadOnlyMode for revoke in read-only mode, got %v", err)
+	}
+
+	roManage := sign(t, protocol.SignedRemediationTask{
+		TaskID:        "task-ro-manage-01",
+		TargetAgentID: "starfort-01",
+		Action:        protocol.ActionManageService,
+		Parameters: protocol.ActionParameters{
+			ManageService: &protocol.ManageServiceParams{
+				UnitName:  "nginx.service",
+				Operation: protocol.ServiceOpRestart,
+			},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	})
+	if _, err := execRO.ExecuteTask(context.Background(), roManage); !errors.Is(err, ErrReadOnlyMode) {
+		t.Fatalf("expected ErrReadOnlyMode for manage_service in read-only mode, got %v", err)
+	}
+	if len(roRunner.calls) != 0 {
+		t.Fatalf("expected 0 calls in read-only mode, got %+v", roRunner.calls)
+	}
+
+	// 2. iptables / ip6tables ACTION_REVOKE_FIREWALL_RULE + ACTION_MANAGE_SERVICE (reload, restart, stop).
+	iptRunner := &mockRunner{}
+	execIPT, err := New(
+		"starfort-01",
+		adminPub,
+		false,
+		config.RemediationAllowlist{
+			AllowedServices:      []string{"nginx.service", "vauban-demo.service"},
+			AllowedFirewallPorts: []uint16{9090, 8443},
+			FirewallBackend:      "iptables",
+		},
+		WithRunner(iptRunner),
+		WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("executor.New(iptables): %v", err)
+	}
+
+	iptCases := []struct {
+		name     string
+		task     protocol.SignedRemediationTask
+		wantBin  string
+		wantArgs []string
+	}{
+		{
+			name: "iptables IPv4 inbound deny revoke (-D INPUT ... -j DROP)",
+			task: sign(t, protocol.SignedRemediationTask{
+				TaskID:        "task-revoke-ipt-v4-deny",
+				TargetAgentID: "starfort-01",
+				Action:        protocol.ActionRevokeFirewallRule,
+				Parameters: protocol.ActionParameters{
+					RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
+						Direction:  protocol.FirewallDirectionInbound,
+						Decision:   protocol.FirewallDecisionDeny,
+						Protocol:   protocol.ProtocolTCP,
+						SourceCIDR: "0.0.0.0/0",
+						Port:       9090,
+					},
+				},
+				IssuedAt:  now,
+				ExpiresAt: now.Add(5 * time.Minute),
+			}),
+			wantBin:  "/usr/sbin/iptables",
+			wantArgs: []string{"-D", "INPUT", "-p", "tcp", "-s", "0.0.0.0/0", "--dport", "9090", "-j", "DROP"},
+		},
+		{
+			name: "ip6tables IPv6 outbound allow revoke (-D OUTPUT ... -j ACCEPT)",
+			task: sign(t, protocol.SignedRemediationTask{
+				TaskID:        "task-revoke-ipt-v6-allow",
+				TargetAgentID: "starfort-01",
+				Action:        protocol.ActionRevokeFirewallRule,
+				Parameters: protocol.ActionParameters{
+					RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
+						Direction:  protocol.FirewallDirectionOutbound,
+						Decision:   protocol.FirewallDecisionAllow,
+						Protocol:   protocol.ProtocolUDP,
+						SourceCIDR: "2001:db8::/32",
+						Port:       8443,
+					},
+				},
+				IssuedAt:  now,
+				ExpiresAt: now.Add(5 * time.Minute),
+			}),
+			wantBin:  "/usr/sbin/ip6tables",
+			wantArgs: []string{"-D", "OUTPUT", "-p", "udp", "-s", "2001:db8::/32", "--dport", "8443", "-j", "ACCEPT"},
+		},
+		{
+			name: "manage_service reload",
+			task: sign(t, protocol.SignedRemediationTask{
+				TaskID:        "task-manage-reload",
+				TargetAgentID: "starfort-01",
+				Action:        protocol.ActionManageService,
+				Parameters: protocol.ActionParameters{
+					ManageService: &protocol.ManageServiceParams{
+						UnitName:  "nginx.service",
+						Operation: protocol.ServiceOpReload,
+					},
+				},
+				IssuedAt:  now,
+				ExpiresAt: now.Add(5 * time.Minute),
+			}),
+			wantBin:  "/usr/bin/systemctl",
+			wantArgs: []string{"reload", "nginx.service"},
+		},
+		{
+			name: "manage_service restart",
+			task: sign(t, protocol.SignedRemediationTask{
+				TaskID:        "task-manage-restart",
+				TargetAgentID: "starfort-01",
+				Action:        protocol.ActionManageService,
+				Parameters: protocol.ActionParameters{
+					ManageService: &protocol.ManageServiceParams{
+						UnitName:  "vauban-demo.service",
+						Operation: protocol.ServiceOpRestart,
+					},
+				},
+				IssuedAt:  now,
+				ExpiresAt: now.Add(5 * time.Minute),
+			}),
+			wantBin:  "/usr/bin/systemctl",
+			wantArgs: []string{"restart", "vauban-demo.service"},
+		},
+		{
+			name: "manage_service stop",
+			task: sign(t, protocol.SignedRemediationTask{
+				TaskID:        "task-manage-stop",
+				TargetAgentID: "starfort-01",
+				Action:        protocol.ActionManageService,
+				Parameters: protocol.ActionParameters{
+					ManageService: &protocol.ManageServiceParams{
+						UnitName:  "vauban-demo.service",
+						Operation: protocol.ServiceOpStop,
+					},
+				},
+				IssuedAt:  now,
+				ExpiresAt: now.Add(5 * time.Minute),
+			}),
+			wantBin:  "/usr/bin/systemctl",
+			wantArgs: []string{"stop", "vauban-demo.service"},
+		},
+	}
+
+	for _, tc := range iptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(iptRunner.calls)
+			if _, err := execIPT.ExecuteTask(context.Background(), tc.task); err != nil {
+				t.Fatalf("ExecuteTask(%s): %v", tc.name, err)
+			}
+			got := iptRunner.calls[before]
+			if got.binary != tc.wantBin || !reflect.DeepEqual(got.args, tc.wantArgs) {
+				t.Fatalf("got %s %v, want %s %v", got.binary, got.args, tc.wantBin, tc.wantArgs)
+			}
+		})
+	}
+
+	// 3. ufw ACTION_REVOKE_FIREWALL_RULE argv verification.
+	ufwRunner := &mockRunner{}
+	execUFW, err := New(
+		"starfort-01",
+		adminPub,
+		false,
+		config.RemediationAllowlist{
+			AllowedFirewallPorts: []uint16{5432},
+			FirewallBackend:      "ufw",
+		},
+		WithRunner(ufwRunner),
+		WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("executor.New(ufw): %v", err)
+	}
+	ufwRevoke := sign(t, protocol.SignedRemediationTask{
+		TaskID:        "task-revoke-ufw-5432",
+		TargetAgentID: "starfort-01",
+		Action:        protocol.ActionRevokeFirewallRule,
+		Parameters: protocol.ActionParameters{
+			RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
+				Direction:  protocol.FirewallDirectionInbound,
+				Decision:   protocol.FirewallDecisionDeny,
+				Protocol:   protocol.ProtocolTCP,
+				SourceCIDR: "0.0.0.0/0",
+				Port:       5432,
+			},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	})
+	if _, err := execUFW.ExecuteTask(context.Background(), ufwRevoke); err != nil {
+		t.Fatalf("ExecuteTask(ufwRevoke): %v", err)
+	}
+	wantUFWArgs := []string{"delete", "deny", "in", "proto", "tcp", "from", "0.0.0.0/0", "to", "any", "port", "5432"}
+	if len(ufwRunner.calls) != 1 || ufwRunner.calls[0].binary != "/usr/sbin/ufw" || !reflect.DeepEqual(ufwRunner.calls[0].args, wantUFWArgs) {
+		t.Fatalf("got %+v, want /usr/sbin/ufw %v", ufwRunner.calls, wantUFWArgs)
+	}
+
+	// 4. Allowlist rejections & invalid service operation rejection.
+	denyPortRevoke := sign(t, protocol.SignedRemediationTask{
+		TaskID:        "task-revoke-non-allowlisted-port",
+		TargetAgentID: "starfort-01",
+		Action:        protocol.ActionRevokeFirewallRule,
+		Parameters: protocol.ActionParameters{
+			RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
+				Direction:  protocol.FirewallDirectionInbound,
+				Decision:   protocol.FirewallDecisionDeny,
+				Protocol:   protocol.ProtocolTCP,
+				SourceCIDR: "0.0.0.0/0",
+				Port:       22, // Not in AllowedFirewallPorts
+			},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	})
+	if _, err := execIPT.ExecuteTask(context.Background(), denyPortRevoke); !errors.Is(err, ErrNotAllowlisted) {
+		t.Fatalf("expected ErrNotAllowlisted for port 22 revoke, got %v", err)
+	}
+
+	denySvcManage := sign(t, protocol.SignedRemediationTask{
+		TaskID:        "task-manage-non-allowlisted-svc",
+		TargetAgentID: "starfort-01",
+		Action:        protocol.ActionManageService,
+		Parameters: protocol.ActionParameters{
+			ManageService: &protocol.ManageServiceParams{
+				UnitName:  "sshd.service", // Not in AllowedServices
+				Operation: protocol.ServiceOpRestart,
+			},
+		},
+		IssuedAt:  now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	})
+	if _, err := execIPT.ExecuteTask(context.Background(), denySvcManage); !errors.Is(err, ErrNotAllowlisted) {
+		t.Fatalf("expected ErrNotAllowlisted for sshd.service manage, got %v", err)
+	}
+
+	// Mutate operation to an unsupported enum value ("enable") and verify validation rejects it before exec.
+	invalidOpTask := iptCases[2].task
+	invalidOpTask.TaskID = "task-manage-invalid-op"
+	invalidOpTask.Nonce = "11223344556677889900aabbccddeeff"
+	invalidOpTask.Parameters = protocol.ActionParameters{
+		ManageService: &protocol.ManageServiceParams{
+			UnitName:  "nginx.service",
+			Operation: protocol.ServiceOperation("enable"),
+		},
+	}
+	callsBeforeInvalid := len(iptRunner.calls)
+	if _, err := execIPT.ExecuteTask(context.Background(), invalidOpTask); !errors.Is(err, protocol.ErrInvalidActionParams) {
+		t.Fatalf("expected ErrInvalidActionParams for invalid operation 'enable', got %v", err)
+	}
+	if len(iptRunner.calls) != callsBeforeInvalid {
+		t.Fatalf("expected 0 command executions for invalid operation")
+	}
+}

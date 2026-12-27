@@ -280,6 +280,58 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 	if err != nil || rwInv.Remediation == nil || rwInv.Remediation.ReadOnly {
 		t.Fatalf("expected updated HostInventory.Remediation.ReadOnly=false, got %+v (err=%v)", rwInv, err)
 	}
+	if rwInv.Hardening == nil {
+		t.Fatalf("expected HostInventory.Hardening posture to be populated by starfort collector")
+	}
+
+	// 5. Enqueue ACTION_MANAGE_SERVICE and ACTION_REVOKE_FIREWALL_RULE and verify agent executes both.
+	task3 := protocol.SignedRemediationTask{
+		TaskID:        "task-agent-rw-manage-3",
+		TargetAgentID: "starfort-node-01",
+		Action:        protocol.ActionManageService,
+		Parameters: protocol.ActionParameters{
+			ManageService: &protocol.ManageServiceParams{
+				UnitName:  "nginx.service",
+				Operation: protocol.ServiceOpRestart,
+			},
+		},
+		IssuedAt:  now.Add(-5 * time.Second),
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &task3)
+	if err := st.EnqueueRemediationTask(ctx, task3); err != nil {
+		t.Fatalf("EnqueueRemediationTask(task3): %v", err)
+	}
+
+	task4 := protocol.SignedRemediationTask{
+		TaskID:        "task-agent-rw-revoke-4",
+		TargetAgentID: "starfort-node-01",
+		Action:        protocol.ActionRevokeFirewallRule,
+		Parameters: protocol.ActionParameters{
+			RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
+				Direction:  protocol.FirewallDirectionInbound,
+				Decision:   protocol.FirewallDecisionDeny,
+				Protocol:   protocol.ProtocolTCP,
+				SourceCIDR: "0.0.0.0/0",
+				Port:       8443,
+			},
+		},
+		IssuedAt:  now.Add(-5 * time.Second),
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &task4)
+	if err := st.EnqueueRemediationTask(ctx, task4); err != nil {
+		t.Fatalf("EnqueueRemediationTask(task4): %v", err)
+	}
+
+	if err := rwAgent.PollOnce(ctx); err != nil {
+		t.Fatalf("rwAgent.PollOnce (manage+revoke): %v", err)
+	}
+	if len(recRunner.executed) != 3 ||
+		recRunner.executed[1] != "/usr/bin/systemctl restart nginx.service" ||
+		recRunner.executed[2] != "/usr/sbin/iptables -D INPUT -p tcp -s 0.0.0.0/0 --dport 8443 -j DROP" {
+		t.Fatalf("unexpected executed commands after manage+revoke: %+v", recRunner.executed)
+	}
 
 	// Verify jitter helper stays strictly within [base*(1-jitter), base*(1+jitter)].
 	base := 30 * time.Second

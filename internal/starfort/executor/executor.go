@@ -425,6 +425,86 @@ func (e *Executor) buildAllowlistedCommand(task protocol.SignedRemediationTask) 
 				nil
 		}
 
+	case protocol.ActionRevokeFirewallRule:
+		params := task.Parameters.RevokeFirewallRule
+		if params == nil {
+			return "", nil, "", protocol.ErrInvalidActionParams
+		}
+		if err := params.Validate(); err != nil {
+			return "", nil, "", err
+		}
+		if !slices.Contains(e.allowlist.AllowedFirewallPorts, params.Port) {
+			return "", nil, "", fmt.Errorf("%w: port %d not in allowed_firewall_ports", ErrNotAllowlisted, params.Port)
+		}
+		prefix, err := netip.ParsePrefix(params.SourceCIDR)
+		if err != nil || !prefix.IsValid() || prefix.Masked() != prefix {
+			return "", nil, "", protocol.ErrInvalidCIDR
+		}
+		portStr := strconv.FormatUint(uint64(params.Port), 10)
+
+		switch e.allowlist.FirewallBackend {
+		case "iptables":
+			bin := "/usr/sbin/iptables"
+			if prefix.Addr().Is6() {
+				bin = "/usr/sbin/ip6tables"
+			}
+			chain := "INPUT"
+			if params.Direction == protocol.FirewallDirectionOutbound {
+				chain = "OUTPUT"
+			}
+			verdict := "ACCEPT"
+			if params.Decision == protocol.FirewallDecisionDeny {
+				verdict = "DROP"
+			}
+			return bin,
+				[]string{"-D", chain, "-p", string(params.Protocol), "-s", prefix.String(), "--dport", portStr, "-j", verdict},
+				fmt.Sprintf("revoked %s %s rule from %s on %s/%s from %s", filepath.Base(bin), verdict, chain, portStr, params.Protocol, prefix.String()),
+				nil
+		default: // "ufw"
+			dirArg := "in"
+			if params.Direction == protocol.FirewallDirectionOutbound {
+				dirArg = "out"
+			}
+			decArg := "allow"
+			if params.Decision == protocol.FirewallDecisionDeny {
+				decArg = "deny"
+			}
+			return "/usr/sbin/ufw",
+				[]string{"delete", decArg, dirArg, "proto", string(params.Protocol), "from", prefix.String(), "to", "any", "port", portStr},
+				fmt.Sprintf("revoked ufw %s %s rule on %s/%s from %s", decArg, dirArg, portStr, params.Protocol, prefix.String()),
+				nil
+		}
+
+	case protocol.ActionManageService:
+		params := task.Parameters.ManageService
+		if params == nil {
+			return "", nil, "", protocol.ErrInvalidActionParams
+		}
+		if err := params.Validate(); err != nil {
+			return "", nil, "", err
+		}
+		if strings.HasPrefix(params.UnitName, "-") {
+			return "", nil, "", fmt.Errorf("%w: leading hyphen in unit_name", ErrUnsafeArgument)
+		}
+		if !slices.Contains(e.allowlist.AllowedServices, params.UnitName) {
+			return "", nil, "", fmt.Errorf("%w: service %q not in allowed_services", ErrNotAllowlisted, params.UnitName)
+		}
+		var verb string
+		switch params.Operation {
+		case protocol.ServiceOpReload:
+			verb = "reloaded"
+		case protocol.ServiceOpRestart:
+			verb = "restarted"
+		case protocol.ServiceOpStop:
+			verb = "stopped"
+		default:
+			return "", nil, "", fmt.Errorf("%w: invalid service operation %q", protocol.ErrInvalidActionParams, params.Operation)
+		}
+		return "/usr/bin/systemctl",
+			[]string{string(params.Operation), params.UnitName},
+			fmt.Sprintf("%s service %s", verb, params.UnitName),
+			nil
+
 	default:
 		return "", nil, "", fmt.Errorf("%w: %q", protocol.ErrInvalidActionType, task.Action)
 	}

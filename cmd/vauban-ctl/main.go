@@ -247,15 +247,41 @@ func recommendForFinding(f protocol.SecurityFinding) (string, string) {
 		)
 		return rec, cmd
 	case protocol.FindingPostureDrift:
-		rec := "Update reverse-proxy TLS/header configuration and trigger signed ACTION_RELOAD_SERVICE"
-		if !validAgent {
-			return rec + " [map a valid starfort agent_id in HostExposurePolicy before signing]", ""
+		lowerRule := strings.ToLower(strings.TrimSpace(f.Rule))
+		switch {
+		case strings.HasPrefix(lowerRule, "ssh"):
+			rec := "Harden /etc/ssh/sshd_config and reload sshd via signed ACTION_MANAGE_SERVICE"
+			if !validAgent {
+				return rec + " [map a valid starfort agent_id in HostExposurePolicy before signing]", ""
+			}
+			cmd := fmt.Sprintf(
+				"vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_MANAGE_SERVICE -unit sshd.service -op reload -submit",
+				f.AgentID,
+			)
+			return rec, cmd
+		case strings.Contains(lowerRule, "firewall"):
+			rec := "Enable host firewall and restrict unintended inbound traffic via ACTION_APPLY_FIREWALL_RULE"
+			if !validAgent || !validPort {
+				return rec, ""
+			}
+			cmd := fmt.Sprintf(
+				"vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_APPLY_FIREWALL_RULE -dir inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port %d -submit",
+				f.AgentID, f.Port,
+			)
+			return rec, cmd
+		case strings.Contains(lowerRule, "update"):
+			return "Apply pending security package upgrades via signed ACTION_UPDATE_PACKAGE", ""
+		default:
+			rec := "Update reverse-proxy TLS/header/path configuration and trigger signed ACTION_RELOAD_SERVICE or ACTION_MANAGE_SERVICE"
+			if !validAgent {
+				return rec + " [map a valid starfort agent_id in HostExposurePolicy before signing]", ""
+			}
+			cmd := fmt.Sprintf(
+				"vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_RELOAD_SERVICE -unit nginx.service -submit",
+				f.AgentID,
+			)
+			return rec, cmd
 		}
-		cmd := fmt.Sprintf(
-			"vauban-ctl sign -key admin_ed25519.key -agent %s -action ACTION_RELOAD_SERVICE -unit nginx.service -submit",
-			f.AgentID,
-		)
-		return rec, cmd
 	default:
 		return "Inspect host configuration and apply an allowlisted signed remediation task", ""
 	}
@@ -380,12 +406,39 @@ func runInspect(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "Task ID:         %s\n", sanitizeTerminal(task.TaskID))
 	fmt.Fprintf(stdout, "Target Agent ID: %s\n", sanitizeTerminal(task.TargetAgentID))
 	fmt.Fprintf(stdout, "Action:          %s\n", sanitizeTerminal(string(task.Action)))
+	fmt.Fprintf(stdout, "Summary:         %s\n", sanitizeTerminal(describeTaskAction(task)))
 	fmt.Fprintf(stdout, "Parameters:      %s\n", sanitizeTerminal(string(paramsJSON)))
 	fmt.Fprintf(stdout, "Nonce:           %s\n", sanitizeTerminal(task.Nonce))
 	fmt.Fprintf(stdout, "Issued At:       %s\n", task.IssuedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Expires At:      %s\n", task.ExpiresAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Signature:       %s\n", sigStatus)
 	return nil
+}
+
+func describeTaskAction(task protocol.SignedRemediationTask) string {
+	switch task.Action {
+	case protocol.ActionReloadService:
+		if p := task.Parameters.ReloadService; p != nil {
+			return fmt.Sprintf("reload systemd unit %s", p.UnitName)
+		}
+	case protocol.ActionManageService:
+		if p := task.Parameters.ManageService; p != nil {
+			return fmt.Sprintf("%s systemd unit %s", p.Operation, p.UnitName)
+		}
+	case protocol.ActionUpdatePackage:
+		if p := task.Parameters.UpdatePackage; p != nil {
+			return fmt.Sprintf("upgrade package %s to %s", p.PackageName, p.TargetVersion)
+		}
+	case protocol.ActionApplyFirewallRule:
+		if p := task.Parameters.ApplyFirewallRule; p != nil {
+			return fmt.Sprintf("apply %s %s firewall rule for %s/%d from %s", p.Direction, p.Decision, p.Protocol, p.Port, p.SourceCIDR)
+		}
+	case protocol.ActionRevokeFirewallRule:
+		if p := task.Parameters.RevokeFirewallRule; p != nil {
+			return fmt.Sprintf("revoke %s %s firewall rule for %s/%d from %s", p.Direction, p.Decision, p.Protocol, p.Port, p.SourceCIDR)
+		}
+	}
+	return string(task.Action)
 }
 
 func runSign(args []string, stdout, stderr io.Writer) error {
@@ -399,17 +452,22 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 
 	taskID := fs.String("task-id", "", "Explicit task ID (auto-generated if omitted)")
 	agentID := fs.String("agent", "", "Target starfort agent ID (client cert CN)")
-	actionStr := fs.String("action", "", "ActionType: ACTION_RELOAD_SERVICE, ACTION_UPDATE_PACKAGE, or ACTION_APPLY_FIREWALL_RULE")
+	actionStr := fs.String("action", "", "ActionType: ACTION_RELOAD_SERVICE, ACTION_MANAGE_SERVICE, ACTION_UPDATE_PACKAGE, ACTION_APPLY_FIREWALL_RULE, or ACTION_REVOKE_FIREWALL_RULE")
 	ttl := fs.Duration("ttl", 15*time.Minute, "Task expiration TTL (max 24h)")
 
-	unitName := fs.String("unit", "", "Systemd unit for ACTION_RELOAD_SERVICE (e.g. nginx.service)")
+	unitName := fs.String("unit", "", "Systemd unit for ACTION_RELOAD_SERVICE or ACTION_MANAGE_SERVICE (e.g. nginx.service)")
+	var svcOp string
+	fs.StringVar(&svcOp, "op", "", "Service operation for ACTION_MANAGE_SERVICE: reload, restart, or stop")
+	fs.StringVar(&svcOp, "operation", "", "Alias for -op (reload, restart, or stop)")
 	pkgName := fs.String("package", "", "Package name for ACTION_UPDATE_PACKAGE")
 	pkgVersion := fs.String("version", "", "Target package version for ACTION_UPDATE_PACKAGE")
-	fwDirection := fs.String("direction", "inbound", "Firewall direction: inbound or outbound")
+	fwDirection := "inbound"
+	fs.StringVar(&fwDirection, "direction", "inbound", "Firewall direction: inbound or outbound")
+	fs.StringVar(&fwDirection, "dir", "inbound", "Alias for -direction (inbound or outbound)")
 	fwDecision := fs.String("decision", "deny", "Firewall verdict: allow or deny")
 	fwProto := fs.String("proto", "tcp", "Transport protocol: tcp or udp")
-	fwCIDR := fs.String("cidr", "", "Canonical IPv4/IPv6 CIDR for ACTION_APPLY_FIREWALL_RULE (e.g. 0.0.0.0/0)")
-	fwPort := fs.Uint("port", 0, "TCP/UDP port (1..65535) for ACTION_APPLY_FIREWALL_RULE")
+	fwCIDR := fs.String("cidr", "", "Canonical IPv4/IPv6 CIDR for ACTION_APPLY_FIREWALL_RULE or ACTION_REVOKE_FIREWALL_RULE (e.g. 0.0.0.0/0)")
+	fwPort := fs.Uint("port", 0, "TCP/UDP port (1..65535) for ACTION_APPLY_FIREWALL_RULE or ACTION_REVOKE_FIREWALL_RULE")
 
 	submitNow := fs.Bool("submit", false, "Immediately POST the signed payload to vauban-server /api/v1/admin/tasks")
 	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
@@ -450,7 +508,7 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		act := normalizeActionFlag(*actionStr)
-		params, err := buildActionParams(act, *unitName, *pkgName, *pkgVersion, *fwDirection, *fwDecision, *fwProto, *fwCIDR, *fwPort)
+		params, err := buildActionParams(act, *unitName, svcOp, *pkgName, *pkgVersion, fwDirection, *fwDecision, *fwProto, *fwCIDR, *fwPort)
 		if err != nil {
 			return err
 		}
@@ -610,10 +668,14 @@ func normalizeActionFlag(raw string) protocol.ActionType {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "reload-service", "reload_service":
 		return protocol.ActionReloadService
+	case "manage-service", "manage_service":
+		return protocol.ActionManageService
 	case "update-package", "update_package":
 		return protocol.ActionUpdatePackage
 	case "apply-firewall-rule", "apply_firewall_rule":
 		return protocol.ActionApplyFirewallRule
+	case "revoke-firewall-rule", "revoke_firewall_rule":
+		return protocol.ActionRevokeFirewallRule
 	default:
 		return protocol.ActionType(strings.TrimSpace(raw))
 	}
@@ -621,13 +683,20 @@ func normalizeActionFlag(raw string) protocol.ActionType {
 
 func buildActionParams(
 	act protocol.ActionType,
-	unit, pkg, ver, dir, dec, proto, cidr string,
+	unit, op, pkg, ver, dir, dec, proto, cidr string,
 	port uint,
 ) (protocol.ActionParameters, error) {
 	switch act {
 	case protocol.ActionReloadService:
 		return protocol.ActionParameters{
 			ReloadService: &protocol.ReloadServiceParams{UnitName: strings.TrimSpace(unit)},
+		}, nil
+	case protocol.ActionManageService:
+		return protocol.ActionParameters{
+			ManageService: &protocol.ManageServiceParams{
+				UnitName:  strings.TrimSpace(unit),
+				Operation: protocol.ServiceOperation(strings.ToLower(strings.TrimSpace(op))),
+			},
 		}, nil
 	case protocol.ActionUpdatePackage:
 		return protocol.ActionParameters{
@@ -642,6 +711,19 @@ func buildActionParams(
 		}
 		return protocol.ActionParameters{
 			ApplyFirewallRule: &protocol.ApplyFirewallRuleParams{
+				Direction:  protocol.FirewallDirection(strings.TrimSpace(dir)),
+				Decision:   protocol.FirewallDecision(strings.TrimSpace(dec)),
+				Protocol:   protocol.TransportProtocol(strings.TrimSpace(proto)),
+				SourceCIDR: strings.TrimSpace(cidr),
+				Port:       uint16(port),
+			},
+		}, nil
+	case protocol.ActionRevokeFirewallRule:
+		if port == 0 || port > 65535 {
+			return protocol.ActionParameters{}, fmt.Errorf("%w: -port must be 1..65535", protocol.ErrInvalidPort)
+		}
+		return protocol.ActionParameters{
+			RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
 				Direction:  protocol.FirewallDirection(strings.TrimSpace(dir)),
 				Decision:   protocol.FirewallDecision(strings.TrimSpace(dec)),
 				Protocol:   protocol.TransportProtocol(strings.TrimSpace(proto)),

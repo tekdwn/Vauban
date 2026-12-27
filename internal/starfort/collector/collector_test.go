@@ -173,3 +173,190 @@ func TestParseApkInstalledDB(t *testing.T) {
 		t.Fatalf("unexpected apk pkg[1]: %+v", pkgs[1])
 	}
 }
+
+func TestCollectorHardeningSSHDFirstMatchWinsMatchBlocksAndFirewallDetection(t *testing.T) {
+	newSyntheticBase := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		procRoot := filepath.Join(tmp, "proc")
+		sysRoot := filepath.Join(tmp, "sys")
+		if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o755); err != nil {
+			t.Fatalf("mkdir proc/net: %v", err)
+		}
+		if err := os.MkdirAll(sysRoot, 0o755); err != nil {
+			t.Fatalf("mkdir sys: %v", err)
+		}
+		return tmp, procRoot, sysRoot
+	}
+
+	t.Run("Include drop-ins lexical first-match-wins, Match block stop, ufw active, updates count", func(t *testing.T) {
+		tmp, procRoot, sysRoot := newSyntheticBase(t)
+		sshDir := filepath.Join(tmp, "etc", "ssh")
+		dropInDir := filepath.Join(sshDir, "sshd_config.d")
+		if err := os.MkdirAll(dropInDir, 0o755); err != nil {
+			t.Fatalf("mkdir sshd_config.d: %v", err)
+		}
+
+		// 10-hardening.conf comes lexically before 20-legacy.conf and before main sshd_config defaults after Include.
+		// Also includes a Match block whose directives must NOT leak into global posture.
+		_ = os.WriteFile(filepath.Join(dropInDir, "20-legacy.conf"), []byte(
+			"PermitRootLogin yes\nPasswordAuthentication yes\n",
+		), 0o644)
+		_ = os.WriteFile(filepath.Join(dropInDir, "10-hardening.conf"), []byte(
+			"# Hardened bastion drop-in\n"+
+				"PermitRootLogin Prohibit-Password # inline comment\n"+
+				"Match User rescue\n"+
+				"    PasswordAuthentication YES\n",
+		), 0o644)
+
+		sshdPath := filepath.Join(sshDir, "sshd_config")
+		_ = os.WriteFile(sshdPath, []byte(
+			"Include /etc/ssh/sshd_config.d/*.conf\n"+
+				"PermitRootLogin YES\n"+
+				"PasswordAuthentication=NO\n"+
+				"Match Address 10.0.0.0/8\n"+
+				"    PermitRootLogin yes\n"+
+				"    PasswordAuthentication yes\n",
+		), 0o644)
+
+		ufwPath := filepath.Join(tmp, "ufw.conf")
+		_ = os.WriteFile(ufwPath, []byte("# ufw config\nENABLED=yes\nLOGLEVEL=low\n"), 0o644)
+
+		updatesPath := filepath.Join(tmp, "updates-available")
+		_ = os.WriteFile(updatesPath, []byte(
+			"12 updates can be applied immediately.\n"+
+				"4 of these updates are standard security updates.\n",
+		), 0o644)
+
+		le := true
+		coll := New(Options{
+			ProcRoot:             procRoot,
+			SysRoot:              sysRoot,
+			OSReleasePath:        filepath.Join(tmp, "missing-os-release"),
+			SSHDConfigPath:       sshdPath,
+			UFWConfigPath:        ufwPath,
+			UpdatesAvailablePath: updatesPath,
+			HostnameFn:           func() (string, error) { return "bastion01.vauban.local", nil },
+			Runner:               &fakeCollectorRunner{},
+			LittleEndian:         &le,
+		})
+
+		inv, err := coll.Collect(context.Background(), "starfort-bastion-01")
+		if err != nil {
+			t.Fatalf("Collect() failed: %v", err)
+		}
+		if inv.Hardening == nil || inv.Hardening.SSHConfig == nil {
+			t.Fatalf("expected populated Hardening.SSHConfig, got %+v", inv.Hardening)
+		}
+		// 10-hardening.conf won PermitRootLogin ("prohibit-password") over 20-legacy.conf ("yes") and sshd_config ("yes").
+		if got := inv.Hardening.SSHConfig.PermitRootLogin; got != "prohibit-password" {
+			t.Fatalf("PermitRootLogin = %q, want %q", got, "prohibit-password")
+		}
+		// 10-hardening.conf stopped at Match User rescue, so 20-legacy.conf set PasswordAuthentication="yes" before sshd_config's "no"!
+		if got := inv.Hardening.SSHConfig.PasswordAuthentication; got != "yes" {
+			t.Fatalf("PasswordAuthentication = %q, want %q (from 20-legacy.conf first-match-wins)", got, "yes")
+		}
+		if !inv.Hardening.FirewallActive || inv.Hardening.FirewallBackendDetected != "ufw" {
+			t.Fatalf("expected FirewallActive=true backend=ufw, got %+v", inv.Hardening)
+		}
+		if inv.Hardening.PendingSecurityUpdates != 4 {
+			t.Fatalf("PendingSecurityUpdates = %d, want 4", inv.Hardening.PendingSecurityUpdates)
+		}
+		if inv.Hardening.UnexpectedSUIDCount != 0 {
+			t.Fatalf("UnexpectedSUIDCount = %d, want 0", inv.Hardening.UnexpectedSUIDCount)
+		}
+	})
+
+	t.Run("Match block in main sshd_config ignored, drop-in without Include directive, iptables proc detection", func(t *testing.T) {
+		tmp, procRoot, sysRoot := newSyntheticBase(t)
+		sshDir := filepath.Join(tmp, "ssh")
+		dropInDir := filepath.Join(sshDir, "sshd_config.d")
+		_ = os.MkdirAll(dropInDir, 0o755)
+
+		// Drop-in sets PermitRootLogin without an Include directive in main sshd_config.
+		_ = os.WriteFile(filepath.Join(dropInDir, "05-root.conf"), []byte("PermitRootLogin \"NO\"\n"), 0o644)
+		sshdPath := filepath.Join(sshDir, "sshd_config")
+		_ = os.WriteFile(sshdPath, []byte(
+			"PermitRootLogin yes\n"+
+				"Match Group wheel\n"+
+				"    PasswordAuthentication yes\n",
+		), 0o644)
+
+		// ufw disabled, /proc/net/ip_tables_names populated -> iptables active.
+		ufwPath := filepath.Join(tmp, "ufw.conf")
+		_ = os.WriteFile(ufwPath, []byte("ENABLED=no\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(procRoot, "net", "ip_tables_names"), []byte("filter\nnat\n"), 0o644)
+
+		le := true
+		coll := New(Options{
+			ProcRoot:             procRoot,
+			SysRoot:              sysRoot,
+			OSReleasePath:        filepath.Join(tmp, "missing-os-release"),
+			SSHDConfigPath:       sshdPath,
+			UFWConfigPath:        ufwPath,
+			UpdatesAvailablePath: filepath.Join(tmp, "missing-updates"),
+			HostnameFn:           func() (string, error) { return "app01.vauban.local", nil },
+			Runner:               &fakeCollectorRunner{},
+			LittleEndian:         &le,
+		})
+
+		inv, err := coll.Collect(context.Background(), "starfort-app-01")
+		if err != nil {
+			t.Fatalf("Collect() failed: %v", err)
+		}
+		if inv.Hardening == nil || inv.Hardening.SSHConfig == nil {
+			t.Fatalf("expected Hardening.SSHConfig, got %+v", inv.Hardening)
+		}
+		if inv.Hardening.SSHConfig.PermitRootLogin != "no" {
+			t.Fatalf("PermitRootLogin = %q, want \"no\"", inv.Hardening.SSHConfig.PermitRootLogin)
+		}
+		if inv.Hardening.SSHConfig.PasswordAuthentication != "" {
+			t.Fatalf("expected PasswordAuthentication inside Match block to be ignored, got %q", inv.Hardening.SSHConfig.PasswordAuthentication)
+		}
+		if !inv.Hardening.FirewallActive || inv.Hardening.FirewallBackendDetected != "iptables" {
+			t.Fatalf("expected FirewallActive=true backend=iptables, got %+v", inv.Hardening)
+		}
+	})
+
+	t.Run("missing sshd_config and no firewall modules -> SSHConfig nil and FirewallActive false", func(t *testing.T) {
+		tmp, procRoot, sysRoot := newSyntheticBase(t)
+		le := true
+		coll := New(Options{
+			ProcRoot:             procRoot,
+			SysRoot:              sysRoot,
+			OSReleasePath:        filepath.Join(tmp, "missing-os-release"),
+			SSHDConfigPath:       filepath.Join(tmp, "no-ssh", "sshd_config"),
+			UFWConfigPath:        filepath.Join(tmp, "no-ufw.conf"),
+			UpdatesAvailablePath: filepath.Join(tmp, "no-updates"),
+			HostnameFn:           func() (string, error) { return "minimal01.vauban.local", nil },
+			Runner:               &fakeCollectorRunner{},
+			LittleEndian:         &le,
+		})
+
+		inv, err := coll.Collect(context.Background(), "starfort-min-01")
+		if err != nil {
+			t.Fatalf("Collect() failed: %v", err)
+		}
+		if inv.Hardening == nil {
+			t.Fatalf("expected non-nil Hardening posture")
+		}
+		if inv.Hardening.SSHConfig != nil {
+			t.Fatalf("expected nil SSHConfig when sshd_config is missing, got %+v", inv.Hardening.SSHConfig)
+		}
+		if inv.Hardening.FirewallActive || inv.Hardening.FirewallBackendDetected != "" {
+			t.Fatalf("expected FirewallActive=false, got %+v", inv.Hardening)
+		}
+
+		// Now add /sys/module/nf_tables and confirm nftables detection.
+		if err := os.MkdirAll(filepath.Join(sysRoot, "module", "nf_tables"), 0o755); err != nil {
+			t.Fatalf("mkdir nf_tables: %v", err)
+		}
+		invNft, err := coll.Collect(context.Background(), "starfort-min-01")
+		if err != nil {
+			t.Fatalf("Collect() with nf_tables failed: %v", err)
+		}
+		if !invNft.Hardening.FirewallActive || invNft.Hardening.FirewallBackendDetected != "nftables" {
+			t.Fatalf("expected FirewallActive=true backend=nftables, got %+v", invNft.Hardening)
+		}
+	})
+}
