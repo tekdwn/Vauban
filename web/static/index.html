@@ -3,1294 +3,292 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Vauban — Security Posture Console</title>
+    <meta name="color-scheme" content="dark" />
+    <title>Vauban</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
   </head>
   <body>
-    <!-- Operator Sign-In Gate -->
-    <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
-      <div class="modal-card">
-        <div class="modal-brand">
-          <span class="brand-emblem brand-emblem-lg" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <polygon points="12 2 15.5 5.5 20.5 5.5 20.5 10.5 24 14 20.5 17.5 20.5 21.5 15.5 21.5 12 24 8.5 21.5 3.5 21.5 3.5 17.5 0 14 3.5 10.5 3.5 5.5 8.5 5.5" transform="translate(1.2, 0.5) scale(0.9)" />
-              <circle cx="12" cy="13" r="3.2" />
-            </svg>
+    <!-- Sign-in gate -->
+    <div id="auth-gate" class="gate">
+      <form id="auth-form" class="gate-card" autocomplete="off">
+        <span class="logo logo-lg" data-icon="logo"></span>
+        <h1>Sign in to Vauban</h1>
+        <p class="gate-sub">Use the admin token configured on this server.</p>
+        <label class="field" for="auth-token">
+          <span>Admin token</span>
+          <span class="input-wrap">
+            <input id="auth-token" class="input mono" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="auth-error" />
+            <button id="auth-reveal" type="button" class="icon-btn" aria-label="Show token" aria-pressed="false" data-icon="eye"></button>
           </span>
-          <div>
-            <h2 id="auth-modal-title">Sign in to Vauban</h2>
-            <p class="modal-sub">Admin control plane</p>
-          </div>
-        </div>
-
-        <div id="auth-modal-error" class="banner banner-error hidden" role="alert"></div>
-
-        <form id="auth-login-form" class="stack-form">
-          <label for="auth-token-field">
-            <span>Bearer token</span>
-          </label>
-          <div class="password-group">
-            <input
-              id="auth-token-field"
-              type="password"
-              placeholder="Enter admin bearer token"
-              autocomplete="current-password"
-              spellcheck="false"
-              required
-            />
-            <button id="auth-toggle-vis" type="button" class="btn btn-secondary btn-icon-only" title="Toggle token visibility" aria-label="Toggle token visibility">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
-            </button>
-          </div>
-          <div class="modal-actions">
-            <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block">Unlock console</button>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <!-- Port 22 SSH Lockout Safety Confirmation Modal -->
-    <div id="ssh-guard-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ssh-guard-title">
-      <div class="modal-card modal-card-warn">
-        <div class="modal-brand">
-          <span class="brand-emblem brand-emblem-lg brand-emblem-danger" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 9v4" />
-              <path d="M12 17h.01" />
-              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
-            </svg>
-          </span>
-          <div>
-            <h2 id="ssh-guard-title">Confirm TCP/22 firewall block</h2>
-            <p class="modal-sub">Potential SSH lockout hazard</p>
-          </div>
-        </div>
-        <p id="ssh-guard-desc" class="modal-warn-copy">
-          Blocking inbound TCP/22 may immediately lock out SSH access to this host unless an out-of-band console or management allow rule is active.
-        </p>
-        <div class="modal-row-actions">
-          <button id="ssh-guard-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
-          <button id="ssh-guard-confirm-btn" type="button" class="btn btn-danger">Block TCP/22 anyway</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Top Control Bar -->
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-emblem" aria-hidden="true" title="Vauban star-fort control plane">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2.5 14.8 5.3 18.8 5.3 18.8 9.2 21.5 12 18.8 14.8 18.8 18.8 14.8 18.8 12 21.5 9.2 18.8 5.3 18.8 5.3 14.8 2.5 12 5.3 9.2 5.3 5.3 9.2 5.3Z" />
-            <circle cx="12" cy="12" r="2.8" />
-          </svg>
-        </span>
-        <div class="brand-copy">
-          <div class="brand-title-row">
-            <h1>Vauban</h1>
-            <span
-              id="control-mode-badge"
-              class="mode-pill mode-pill-offline"
-              title="Air-gapped mode: sign tasks locally with vauban-ctl"
-            >
-              <span id="control-mode-icon" class="mode-pill-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="4" y="11" width="16" height="10" rx="2" />
-                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                </svg>
-              </span>
-              <span id="control-mode-text">Offline signing</span>
-            </span>
-            <span class="protocol-pill" title="Pull-only TLS 1.3 mTLS agents and Ed25519 task verification">
-              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="4" y="11" width="16" height="10" rx="2" />
-                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-              </svg>
-              <span>TLS 1.3 mTLS</span>
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <div class="topbar-actions">
-        <div class="quick-actions" id="topbar-quick-actions">
-          <button id="open-audit-sheet-btn" type="button" class="btn btn-primary" title="Queue an external perimeter audit job">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="9" />
-              <circle cx="12" cy="12" r="4.5" />
-              <path d="M12 12 18.2 5.8" />
-            </svg>
-            <span>Perimeter audit</span>
-          </button>
-          <button id="open-policy-sheet-btn" type="button" class="btn btn-secondary" title="Edit host exposure policy">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-              <path d="m9 12 2 2 4-4" />
-            </svg>
-            <span>Exposure policy</span>
-          </button>
-          <button id="open-task-sheet-btn" type="button" class="btn btn-secondary" title="Submit offline-signed remediation task JSON">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="m15 5 4 4" />
-              <path d="M13 7 6.5 13.5a2 2 0 0 0-.5.9l-.8 3.4 3.4-.8a2 2 0 0 0 .9-.5L16 10" />
-              <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L19 8l-3-3 2.5-2.5Z" />
-            </svg>
-            <span>Submit task</span>
-          </button>
-        </div>
-
-        <span class="topbar-divider" aria-hidden="true"></span>
-
-        <span id="conn-badge" class="status-chip status-neutral" title="Control plane sync state">
-          <span class="status-dot"></span>
-          <span id="conn-badge-text">Locked</span>
-        </span>
-
-        <label class="switch-inline" title="Auto-sync every 8 seconds">
-          <input id="autorefresh-toggle" type="checkbox" checked />
-          <span>Auto</span>
         </label>
+        <p id="auth-error" class="form-error" role="alert" hidden></p>
+        <button id="auth-submit" type="submit" class="btn btn-primary btn-block">Sign in</button>
+        <p class="gate-note">The token stays in this browser tab and is cleared when you close it.</p>
+      </form>
+    </div>
 
-        <button id="refresh-btn" type="button" class="icon-btn" title="Sync now (r)" aria-label="Sync now">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-            <polyline points="21 3 21 9 15 9" />
-          </svg>
-        </button>
-
-        <button id="mobile-actions-btn" type="button" class="icon-btn mobile-only" title="Toggle quick actions" aria-label="Toggle quick actions">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="4" y1="7" x2="20" y2="7" />
-            <line x1="4" y1="12" x2="20" y2="12" />
-            <line x1="4" y1="17" x2="20" y2="17" />
-          </svg>
-        </button>
-
-        <button id="lock-session-btn" type="button" class="icon-btn" title="Sign out" aria-label="Sign out">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-            <polyline points="16 17 21 12 16 7" />
-            <line x1="21" y1="12" x2="9" y2="12" />
-          </svg>
-        </button>
-      </div>
-    </header>
-
-    <main class="workspace">
-      <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
-
-      <!-- Compact Icon-Led Posture Strip -->
-      <section class="summary-strip" aria-label="Posture summary">
-        <div id="kpi-posture-card" class="summary-metric summary-metric-primary" title="Overall correlated perimeter posture">
-          <div class="metric-icon" aria-hidden="true">
-            <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
-              <circle cx="18" cy="18" r="14" stroke="currentColor" stroke-opacity="0.18" stroke-width="3" />
-              <circle id="kpi-posture-ring" cx="18" cy="18" r="14" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-dasharray="88" stroke-dashoffset="88" transform="rotate(-90 18 18)" />
-            </svg>
-          </div>
-          <div class="metric-body">
-            <span class="metric-label">Posture</span>
-            <div class="metric-row">
-              <strong id="kpi-posture" class="metric-value">Locked</strong>
-              <span id="kpi-posture-sub" class="metric-note">Sign in required</span>
-            </div>
-          </div>
+    <div id="app" class="app" inert>
+      <!-- Top bar -->
+      <header class="topbar">
+        <div class="crumbs">
+          <span class="logo" data-icon="logo"></span>
+          <span class="crumb-name">Vauban</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span class="crumb-here">fleet</span>
         </div>
 
-        <div class="summary-metric" title="Connected mTLS starfort hosts and sapper auditors">
-          <div class="metric-icon metric-icon-cyan" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="4" width="18" height="6" rx="1.5" />
-              <rect x="3" y="14" width="18" height="6" rx="1.5" />
-              <circle cx="7" cy="7" r="1" />
-              <circle cx="7" cy="17" r="1" />
-            </svg>
-          </div>
-          <div class="metric-body">
-            <span class="metric-label">Supervised fleet</span>
-            <div class="metric-row">
-              <strong id="kpi-agents" class="metric-value">0</strong>
-              <span id="kpi-agents-sub" class="metric-note">0 hosts, 0 auditors</span>
-            </div>
-          </div>
+        <nav class="tabs" aria-label="Console sections">
+          <button type="button" class="tab" data-act="view" data-view="topology">Architecture</button>
+          <button type="button" class="tab" data-act="view" data-view="findings">Findings <span id="tab-findings-count" class="count" hidden></span></button>
+          <button type="button" class="tab" data-act="view" data-view="posture">Endpoints</button>
+          <button type="button" class="tab" data-act="view" data-view="remediation">Orders <span id="tab-orders-count" class="count count-violet" hidden></span></button>
+          <button type="button" class="tab" data-act="view" data-view="access">Access</button>
+        </nav>
+
+        <div class="topbar-end">
+          <button type="button" class="search-btn" data-act="search-open" aria-label="Search the fleet" aria-keyshortcuts="/">
+            <span data-icon="search"></span><span class="search-btn-text">Search</span><kbd>/</kbd>
+          </button>
+          <button type="button" id="control-mode-badge" class="mode-pill" data-act="view" data-view="access">
+            <span id="control-mode-icon" class="mode-pill-icon"></span><span id="control-mode-text">Offline signing</span>
+          </button>
+          <button type="button" id="sync-btn" class="btn btn-ghost" data-act="sync" aria-keyshortcuts="r">
+            <span id="sync-dot" class="dot"></span><span id="sync-text">Sync</span>
+          </button>
+          <button type="button" class="btn btn-primary" data-act="audit-open" aria-label="New perimeter audit">
+            <span data-icon="plus"></span><span class="btn-text">Audit</span>
+          </button>
+          <button type="button" class="icon-btn" data-act="sign-out" aria-label="Sign out" title="Sign out" data-icon="signout"></button>
         </div>
+      </header>
 
-        <div class="summary-metric" title="Ports reachable externally outside intended policy">
-          <div id="kpi-exposures-icon" class="metric-icon metric-icon-neutral" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 9v4" />
-              <path d="M12 17h.01" />
-              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
-            </svg>
-          </div>
-          <div class="metric-body">
-            <span class="metric-label">Unexpected exposures</span>
-            <div class="metric-row">
-              <strong id="kpi-exposures" class="metric-value">0</strong>
-              <span id="kpi-exposures-sub" class="metric-note">Clear</span>
-            </div>
-          </div>
-        </div>
+      <main class="main">
+        <!-- Architecture -->
+        <section id="view-topology" class="view view-stage" aria-labelledby="topology-h">
+          <h1 id="topology-h" class="sr-only">Topology &amp; Diff Matrix</h1>
 
-        <div class="summary-metric" title="Intended public endpoints with TLS or HTTP header drift">
-          <div id="kpi-drifts-icon" class="metric-icon metric-icon-neutral" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="4" y="11" width="16" height="10" rx="2" />
-              <path d="M8 11V7a4 4 0 0 1 7.4-2" />
-            </svg>
-          </div>
-          <div class="metric-body">
-            <span class="metric-label">TLS &amp; header drift</span>
-            <div class="metric-row">
-              <strong id="kpi-drifts" class="metric-value">0</strong>
-              <span id="kpi-drifts-sub" class="metric-note">0 reports</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="summary-metric" title="Offline-signed Ed25519 tasks and automatic sapper verification">
-          <div class="metric-icon metric-icon-emerald" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M9 11l3 3L22 4" />
-              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-            </svg>
-          </div>
-          <div class="metric-body">
-            <span class="metric-label">Signed tasks</span>
-            <div class="metric-row">
-              <strong id="kpi-tasks" class="metric-value">0</strong>
-              <span id="kpi-tasks-sub" class="metric-note">0 verified</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Primary View Navigation -->
-      <nav class="view-tabs" role="tablist" aria-label="Console views">
-        <button type="button" class="tab active" data-tab="topology" role="tab" aria-selected="true">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="5" cy="12" r="2.5" />
-            <circle cx="12" cy="12" r="3" />
-            <circle cx="19" cy="7" r="2.5" />
-            <circle cx="19" cy="17" r="2.5" />
-            <line x1="7.5" y1="12" x2="9" y2="12" />
-            <line x1="14.8" y1="10.8" x2="16.7" y2="8.2" />
-            <line x1="14.8" y1="13.2" x2="16.7" y2="15.8" />
-          </svg>
-          <span>Topology &amp; Diff Matrix</span>
-          <span id="badge-tab-topology" class="tab-count">0</span>
-        </button>
-
-        <button type="button" class="tab" data-tab="posture" role="tab" aria-selected="false">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="11" width="16" height="10" rx="2" />
-            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-          </svg>
-          <span>TLS &amp; Header Posture</span>
-          <span id="badge-tab-posture" class="tab-count">0</span>
-        </button>
-
-        <button type="button" class="tab" data-tab="remediation" role="tab" aria-selected="false">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-            <path d="M12 8v4" />
-            <path d="M12 16h.01" />
-          </svg>
-          <span>Remediation Queue &amp; Audit Trail</span>
-          <span id="badge-tab-remediation" class="tab-count">0</span>
-        </button>
-
-        <button type="button" class="tab" data-tab="inventory" role="tab" aria-selected="false">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="4" width="18" height="16" rx="2" />
-            <line x1="3" y1="10" x2="21" y2="10" />
-            <line x1="9" y1="10" x2="9" y2="20" />
-          </svg>
-          <span>Host Deep Inventory</span>
-          <span id="badge-tab-inventory" class="tab-count">0</span>
-        </button>
-
-        <button type="button" class="tab" data-tab="pki" role="tab" aria-selected="false">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="8" cy="15" r="4" />
-            <path d="m10.85 12.15 8.65-8.65" />
-            <path d="m18 5 2 2" />
-            <path d="m15 8 2 2" />
-          </svg>
-          <span>PKI &amp; Revocations</span>
-          <span id="badge-tab-pki" class="tab-count">0</span>
-        </button>
-      </nav>
-
-      <!-- VIEW 1: Supervision Map & Diff Matrix -->
-      <section id="view-topology" class="view-panel">
-        <div class="toolbar-row">
-          <div class="toolbar-left">
-            <div class="segmented" id="topology-mode-switch" role="group" aria-label="Topology display mode">
-              <button type="button" class="seg-btn active" data-topo-mode="map" title="Interactive supervision graph">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="6" cy="12" r="2.5" />
-                  <circle cx="18" cy="6" r="2.5" />
-                  <circle cx="18" cy="18" r="2.5" />
-                  <path d="M8.3 11 15.7 7.2" />
-                  <path d="M8.3 13 15.7 16.8" />
-                </svg>
-                <span>Map</span>
-              </button>
-              <button type="button" class="seg-btn" data-topo-mode="matrix" title="Tabular port diff matrix">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="4" width="18" height="16" rx="2" />
-                  <line x1="3" y1="10" x2="21" y2="10" />
-                  <line x1="3" y1="15" x2="21" y2="15" />
-                  <line x1="10" y1="4" x2="10" y2="20" />
-                </svg>
-                <span>Matrix</span>
-              </button>
-            </div>
-
-            <div class="filter-group" id="topology-filter-group" role="group" aria-label="Filter port state">
-              <button type="button" class="chip active" data-port-filter="all">All</button>
-              <button type="button" class="chip chip-danger" data-port-filter="exposure" title="Reachable externally without intended_public policy">
-                <span class="chip-dot dot-danger"></span>
-                <span>Exposed</span>
-              </button>
-              <button type="button" class="chip" data-port-filter="drift" title="Intended public port with TLS or HTTP header drift">
-                <span class="chip-dot dot-warn"></span>
-                <span>Drift</span>
-              </button>
-              <button type="button" class="chip" data-port-filter="public" title="Healthy intended public ports">
-                <span class="chip-dot dot-ok"></span>
-                <span>Public</span>
-              </button>
-              <button type="button" class="chip" data-port-filter="filtered" title="Blocked or filtered at firewall">
-                <span class="chip-dot dot-cyan"></span>
-                <span>Shielded</span>
-              </button>
-              <button type="button" class="chip" data-port-filter="loopback" title="Bound strictly to 127.0.0.1 or ::1">
-                <span class="chip-dot dot-muted"></span>
-                <span>Loopback</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="toolbar-right">
-            <div class="search-box">
-              <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="7" />
-                <line x1="20" y1="20" x2="16.2" y2="16.2" />
-              </svg>
-              <input id="topology-search" type="search" placeholder="Filter host, port, process (/)" aria-label="Filter topology" />
-            </div>
-          </div>
-        </div>
-
-        <!-- Hero Interactive SVG Supervision Map -->
-        <div id="topology-map-stage" class="map-stage">
-          <div class="map-canvas-wrap" id="map-canvas-wrap">
-            <!-- Map Viewport Controls -->
-            <div class="map-controls" role="toolbar" aria-label="Map zoom and fit controls">
-              <button id="map-zoom-in-btn" type="button" class="map-ctrl-btn" title="Zoom in" aria-label="Zoom in">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="12" y1="5" x2="12" y2="19" />
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
-              </button>
-              <button id="map-zoom-out-btn" type="button" class="map-ctrl-btn" title="Zoom out" aria-label="Zoom out">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
-              </button>
-              <button id="map-fit-btn" type="button" class="map-ctrl-btn" title="Fit map and reset layout" aria-label="Fit map">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="15 3 21 3 21 9" />
-                  <polyline points="9 21 3 21 3 15" />
-                  <line x1="21" y1="3" x2="14" y2="10" />
-                  <line x1="3" y1="21" x2="10" y2="14" />
-                </svg>
-              </button>
-            </div>
-
-            <!-- Compact Map Legend -->
-            <div class="map-legend" aria-label="Map legend">
-              <span class="legend-item" title="Agents initiate outbound-only mTLS connections to vauban-server">
-                <span class="legend-line legend-line-pull"></span>
-                <span>Outbound pull</span>
-              </span>
-              <span class="legend-item" title="Supervised internal host running starfort">
-                <span class="legend-node-sample legend-node-solid"></span>
-                <span>Supervised host</span>
-              </span>
-              <span class="legend-item" title="External target without a mapped starfort host policy">
-                <span class="legend-node-sample legend-node-dashed"></span>
-                <span>Unmapped target</span>
-              </span>
-              <span class="legend-item" title="Externally reachable port outside intended_public policy">
-                <span class="chip-dot dot-danger"></span>
-                <span>Exposed port</span>
-              </span>
-              <span class="legend-item" title="Intended public port with TLS or HTTP header drift">
-                <span class="chip-dot dot-warn"></span>
-                <span>Config drift</span>
-              </span>
-              <span class="legend-item" title="Healthy intended public port">
-                <span class="chip-dot dot-ok"></span>
-                <span>Healthy</span>
-              </span>
-              <span class="legend-item" title="Blocked or filtered by host firewall">
-                <span class="chip-dot dot-cyan"></span>
-                <span>Shielded</span>
-              </span>
-              <span class="legend-item" title="Internal loopback socket (127.0.0.1 / ::1)">
-                <span class="chip-dot dot-muted"></span>
-                <span>Loopback</span>
-              </span>
-            </div>
-
-            <svg id="supervision-svg" class="supervision-svg" viewBox="0 0 1200 620" role="img" aria-label="Vauban supervision topology map">
+          <div id="stage" class="stage">
+            <svg id="supervision-svg" class="canvas" role="group" aria-label="Fleet architecture canvas">
               <defs>
-                <pattern id="map-grid" width="32" height="32" patternUnits="userSpaceOnUse">
-                  <circle cx="16" cy="16" r="1" class="map-grid-dot" />
+                <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+                  <circle class="grid-dot" cx="12" cy="12" r="1" />
                 </pattern>
-                <radialGradient id="bastion-halo" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16" />
-                  <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
-                </radialGradient>
-                <radialGradient id="exposure-halo" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stop-color="#F43F5E" stop-opacity="0.32" />
-                  <stop offset="100%" stop-color="#F43F5E" stop-opacity="0" />
-                </radialGradient>
-                <marker id="arrow-pull" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-                  <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#38BDF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                </marker>
-                <marker id="arrow-probe-danger" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-                  <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#F43F5E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                </marker>
-                <marker id="arrow-probe-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#F59E0B" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                </marker>
+                <marker id="arrow-pull" class="arrow arrow-pull" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M2 1.5 8 5 2 8.5" /></marker>
+                <marker id="arrow-exposed" class="arrow arrow-exposed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M2 1.5 8 5 2 8.5" /></marker>
+                <marker id="arrow-probe" class="arrow arrow-probe" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M2 1.5 8 5 2 8.5" /></marker>
               </defs>
-
-              <g id="map-viewport" transform="translate(0, 0) scale(1)">
-                <rect id="map-pan-bg" class="map-pan-bg" x="-4000" y="-4000" width="9200" height="9200" fill="url(#map-grid)" />
-                <g id="map-zones-layer"></g>
-                <g id="map-edges-layer"></g>
-                <g id="map-nodes-layer"></g>
+              <rect class="grid-bg" width="100%" height="100%" fill="url(#dot-grid)" />
+              <g id="map-viewport">
+                <g id="layer-edges"></g>
+                <g id="layer-nodes"></g>
+                <g id="layer-labels"></g>
               </g>
             </svg>
 
-            <div id="map-empty-overlay" class="map-empty-overlay hidden">
-              <div class="empty-state-box">
-                <p id="map-empty-title" class="empty-title">No telemetry yet</p>
-                <p id="map-empty-sub" class="empty-sub">Queue a perimeter audit or connect a starfort host.</p>
-                <div class="empty-actions">
-                  <button type="button" class="btn btn-primary" data-open-sheet="sheet-audit">Perimeter audit</button>
-                  <button type="button" class="btn btn-secondary" data-open-sheet="sheet-policy">Exposure policy</button>
-                </div>
+            <div class="toolbar" role="toolbar" aria-label="Canvas controls" aria-orientation="vertical">
+              <div class="toolbar-group">
+                <button type="button" class="tool" data-act="zoom-fit" aria-label="Fit to screen" title="Fit to screen" data-icon="fit"></button>
+              </div>
+              <div class="toolbar-group">
+                <button type="button" class="tool" data-act="zoom-in" aria-label="Zoom in" title="Zoom in (Ctrl + scroll)" data-icon="plus"></button>
+                <button type="button" class="tool" data-act="zoom-out" aria-label="Zoom out" title="Zoom out (Ctrl + scroll)" data-icon="minus"></button>
+              </div>
+              <div class="toolbar-group">
+                <button type="button" class="tool" data-act="layout-reset" aria-label="Reset layout" title="Reset layout" data-icon="layout"></button>
               </div>
             </div>
+
+            <ul class="legend" aria-label="Line meanings">
+              <li><span class="legend-line legend-pull"></span>Agent pulls from server</li>
+              <li><span class="legend-line legend-exposed"></span>Reachable from outside</li>
+              <li><span class="legend-line legend-probe"></span>Probed, select to trace</li>
+            </ul>
           </div>
 
-          <!-- Contextual Node Inspector -->
-          <aside id="node-inspector" class="node-inspector hidden" aria-label="Node inspector">
-            <div class="inspector-head">
-              <div class="inspector-title-wrap">
-                <span id="inspector-icon" class="inspector-icon" aria-hidden="true"></span>
-                <div>
-                  <h3 id="inspector-title">Node</h3>
-                  <span id="inspector-subtitle" class="inspector-sub"></span>
-                </div>
-              </div>
-              <button id="close-inspector-btn" type="button" class="icon-btn" title="Close inspector (Esc)" aria-label="Close inspector">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              </button>
-            </div>
+          <div id="arch-table" class="page" hidden></div>
 
-            <div id="inspector-body" class="inspector-body"></div>
-            <div id="inspector-actions" class="inspector-actions"></div>
+          <div id="topology-mode-switch" class="seg stage-switch" role="group" aria-label="Architecture layout">
+            <button type="button" class="seg-btn" data-act="arch-mode" data-mode="canvas"><span data-icon="canvas"></span>Canvas</button>
+            <button type="button" class="seg-btn" data-act="arch-mode" data-mode="table"><span data-icon="table"></span>Table</button>
+          </div>
+
+          <!-- Activity tray -->
+          <section id="tray" class="tray" aria-label="Recent activity">
+            <button type="button" id="tray-toggle" class="tray-toggle" data-act="tray" aria-expanded="false" aria-controls="tray-body">
+              <span data-icon="activity"></span><span>Activity</span><span id="tray-count" class="tray-count"></span><span class="tray-chevron" data-icon="chevron"></span>
+            </button>
+            <div id="tray-body" class="tray-body" hidden></div>
+          </section>
+
+          <!-- Slide-over inspector (telemetry sources: Inside · starfort / Outside · sapper) -->
+          <aside id="node-inspector" class="inspector" aria-label="Details" inert>
+            <div id="insp-head" class="insp-head"></div>
+            <div id="insp-body" class="insp-body" tabindex="-1"></div>
           </aside>
-        </div>
+        </section>
 
-        <!-- Tabular Diff Matrix (Toggled via [Map | Matrix]) -->
-        <div id="topology-matrix-wrap" class="section-stack hidden">
-          <div id="topology-matrix-root" class="section-stack"></div>
-
-          <div class="card">
-            <div class="card-head">
-              <h3>Connected mTLS fleet</h3>
-              <span class="card-caption">Outbound TLS 1.3 connections</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Agent</th>
-                    <th>Role</th>
-                    <th>Hostname</th>
-                    <th>Version</th>
-                    <th>Heartbeat</th>
-                  </tr>
-                </thead>
-                <tbody id="agents-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 2: TLS & Header Posture -->
-      <section id="view-posture" class="view-panel hidden">
-        <div class="tile-strip">
-          <div class="stat-tile">
-            <span class="tile-icon metric-icon-cyan" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="4" y="11" width="16" height="10" rx="2" />
-                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-              </svg>
-            </span>
-            <div>
-              <span class="tile-label">TLS endpoints</span>
-              <strong id="posture-stat-tls" class="tile-value">0</strong>
-            </div>
-          </div>
-
-          <div class="stat-tile">
-            <span class="tile-icon metric-icon-danger" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="9" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
-            </span>
-            <div>
-              <span class="tile-label">Certificate issues</span>
-              <strong id="posture-stat-cert-issues" class="tile-value">0</strong>
-            </div>
-          </div>
-
-          <div class="stat-tile">
-            <span class="tile-icon metric-icon-warn" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
-            </span>
-            <div>
-              <span class="tile-label">Missing headers</span>
-              <strong id="posture-stat-hdr-issues" class="tile-value">0</strong>
-            </div>
-          </div>
-
-          <div class="stat-tile">
-            <span class="tile-icon metric-icon-warn" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <line x1="7" y1="9" x2="17" y2="9" />
-                <line x1="7" y1="14" x2="13" y2="14" />
-              </svg>
-            </span>
-            <div>
-              <span class="tile-label">Banner leaks</span>
-              <strong id="posture-stat-banners" class="tile-value">0</strong>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-stack">
-          <div class="card">
-            <div class="card-head">
-              <div class="card-title-group">
-                <h3>TLS certificates</h3>
-                <span class="src-tag src-outside" title="External perimeter telemetry collected by sapper">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9" />
-                    <circle cx="12" cy="12" r="4" />
-                    <path d="M12 12 18 6" />
-                  </svg>
-                  <span>Outside · sapper</span>
-                </span>
-              </div>
-              <button type="button" class="btn btn-secondary btn-compact" data-open-sheet="sheet-audit">Perimeter audit</button>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Endpoint &amp; host</th>
-                    <th>Ownership</th>
-                    <th>Protocol</th>
-                    <th>Subject</th>
-                    <th>Chain</th>
-                    <th>Issuer</th>
-                    <th>Expiry</th>
-                  </tr>
-                </thead>
-                <tbody id="tls-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div class="card-title-group">
-                <h3>HTTP security headers</h3>
-                <span class="src-tag src-outside" title="External HTTP header probe collected by sapper">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9" />
-                    <circle cx="12" cy="12" r="4" />
-                    <path d="M12 12 18 6" />
-                  </svg>
-                  <span>Outside · sapper</span>
-                </span>
-              </div>
-              <span class="card-caption">Hover icons for raw header values</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Endpoint &amp; host</th>
-                    <th>Status</th>
-                    <th class="cell-center">HSTS</th>
-                    <th class="cell-center">CSP</th>
-                    <th class="cell-center">X-Frame</th>
-                    <th class="cell-center">Nosniff</th>
-                    <th class="cell-center">Referrer</th>
-                    <th>Server banner</th>
-                  </tr>
-                </thead>
-                <tbody id="headers-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <h3>Audit job queue</h3>
-              <span class="card-caption">Sequential 3m sapper leases</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Job</th>
-                    <th>Target</th>
-                    <th>Ports</th>
-                    <th>Checks</th>
-                    <th>Status</th>
-                    <th>Auditor</th>
-                    <th>Trigger</th>
-                  </tr>
-                </thead>
-                <tbody id="jobs-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 3: Remediation Queue & Audit Trail -->
-      <section id="view-remediation" class="view-panel hidden">
-        <div class="remediation-grid">
-          <div class="card">
-            <div class="card-head">
-              <div class="card-title-group">
-                <h3>Security findings</h3>
-                <span class="src-tag src-diff" title="Correlated inside-out findings across starfort and sapper">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="9" cy="12" r="5" />
-                    <circle cx="15" cy="12" r="5" />
-                  </svg>
-                  <span>Inside + Outside diff</span>
-                </span>
-              </div>
-              <div class="filter-group" id="finding-filter-group" role="group" aria-label="Filter findings">
-                <button type="button" class="chip active" data-finding-filter="open">Open</button>
-                <button type="button" class="chip" data-finding-filter="resolved">Resolved</button>
-                <button type="button" class="chip" data-finding-filter="all">All</button>
+        <!-- Findings -->
+        <section id="view-findings" class="view page" aria-labelledby="findings-h" hidden>
+          <header class="page-head">
+            <h1 id="findings-h">Findings</h1>
+            <div class="page-tools">
+              <label class="search-field"><span data-icon="search"></span><input id="finding-query" type="search" placeholder="Filter by machine, port or type" aria-label="Filter findings" /></label>
+              <div id="finding-filter" class="seg" role="group" aria-label="Finding status">
+                <button type="button" class="seg-btn" data-act="finding-filter" data-filter="open">Open</button>
+                <button type="button" class="seg-btn" data-act="finding-filter" data-filter="resolved">Resolved</button>
+                <button type="button" class="seg-btn" data-act="finding-filter" data-filter="all">All</button>
               </div>
             </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Issue</th>
-                    <th>Supervised machine</th>
-                    <th>Remediation path</th>
-                    <th>Status</th>
-                    <th class="cell-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="findings-tbody"></tbody>
-              </table>
-            </div>
-          </div>
+          </header>
+          <div id="findings-body"></div>
+        </section>
 
-          <!-- Dual-Mode Action Dispatcher / Offline Sign Builder -->
-          <div class="card" id="sign-builder-card">
-            <div class="card-head">
-              <div class="card-title-icon">
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="4 17 10 11 4 5" />
-                  <line x1="12" y1="19" x2="20" y2="19" />
-                </svg>
-                <h3 id="sign-builder-title">Offline sign builder</h3>
-              </div>
-              <span id="sign-builder-mode-chip" class="status-chip status-neutral" title="Private Ed25519 signing keys stay strictly on your offline workstation">Key stays offline</span>
-            </div>
+        <!-- Endpoints -->
+        <section id="view-posture" class="view page" aria-labelledby="posture-h" hidden>
+          <header class="page-head">
+            <h1 id="posture-h">TLS &amp; Header Posture</h1>
+            <div class="page-tools"><span class="src src-outside"><span data-icon="radar"></span>Outside · sapper</span></div>
+          </header>
+          <div id="posture-body"></div>
+        </section>
 
-            <!-- Visual Key: Only 3 Compiled Starfort Actions -->
-            <div class="starfort-actions-key" id="starfort-actions-key" role="group" aria-label="Compiled starfort actions">
-              <button type="button" class="action-key-tile active" data-builder-action="ACTION_APPLY_FIREWALL_RULE" title="ACTION_APPLY_FIREWALL_RULE — Apply inbound or outbound host firewall rule">
-                <span class="action-key-icon metric-icon-danger" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-                    <line x1="8.5" y1="12" x2="15.5" y2="12" />
-                  </svg>
-                </span>
-                <span class="action-key-copy">
-                  <strong>Block port</strong>
-                  <span>Firewall rule</span>
-                </span>
-              </button>
+        <!-- Orders -->
+        <section id="view-remediation" class="view page" aria-labelledby="orders-h" hidden>
+          <h1 id="orders-h" class="sr-only">Orders</h1>
+          <div class="orders">
+            <form id="sign-builder-card" class="panel builder" novalidate>
+              <header class="panel-head">
+                <h2 id="bld-title">Offline sign builder</h2>
+                <span id="bld-mode" class="badge"></span>
+              </header>
 
-              <button type="button" class="action-key-tile" data-builder-action="ACTION_RELOAD_SERVICE" title="ACTION_RELOAD_SERVICE — Reload systemd unit after updating host TLS or header config">
-                <span class="action-key-icon metric-icon-cyan" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                    <polyline points="21 3 21 9 15 9" />
-                  </svg>
-                </span>
-                <span class="action-key-copy">
-                  <strong>Reload service</strong>
-                  <span>Systemd unit</span>
-                </span>
-              </button>
-
-              <button type="button" class="action-key-tile" data-builder-action="ACTION_UPDATE_PACKAGE" title="ACTION_UPDATE_PACKAGE — Pin and upgrade an OS package">
-                <span class="action-key-icon metric-icon-emerald" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
-                    <polyline points="3.3 7 12 12 20.7 7" />
-                    <line x1="12" y1="22" x2="12" y2="12" />
-                  </svg>
-                </span>
-                <span class="action-key-copy">
-                  <strong>Update package</strong>
-                  <span>Pinned version</span>
-                </span>
-              </button>
-            </div>
-
-            <div class="builder-form">
-              <div class="form-row-2">
-                <label>
-                  <span>Target host agent</span>
-                  <input id="bld-agent" type="text" list="starfort-agents-list" placeholder="starfort-01" />
-                  <datalist id="starfort-agents-list"></datalist>
-                </label>
-                <label>
-                  <span>Compiled action (3 total)</span>
-                  <select id="bld-action">
-                    <option value="ACTION_APPLY_FIREWALL_RULE">Block port (firewall rule)</option>
-                    <option value="ACTION_RELOAD_SERVICE">Reload service (systemd)</option>
-                    <option value="ACTION_UPDATE_PACKAGE">Update package</option>
-                  </select>
-                </label>
+              <div id="starfort-actions-key" class="action-cards" role="radiogroup" aria-label="Action">
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_APPLY_FIREWALL_RULE"><span data-icon="wall"></span><b>Firewall rule</b><span>Block or allow one port</span></button>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_RELOAD_SERVICE"><span data-icon="reload"></span><b>Reload service</b><span>Apply changed config</span></button>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_UPDATE_PACKAGE"><span data-icon="box"></span><b>Update package</b><span>Move to one version</span></button>
               </div>
 
-              <div id="bld-host-caps" class="host-caps-bar" aria-live="polite"></div>
+              <label class="field" for="bld-agent"><span>Machine</span><select id="bld-agent" class="input"></select></label>
+              <div id="bld-host-caps" class="caps" aria-live="polite"></div>
 
-              <!-- Firewall rule parameters -->
-              <div id="bld-params-firewall" class="builder-params">
-                <div class="form-row-3">
-                  <label>
-                    <span>Direction</span>
-                    <select id="bld-fw-dir">
-                      <option value="inbound">Inbound</option>
-                      <option value="outbound">Outbound</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span>Decision</span>
-                    <select id="bld-fw-dec">
-                      <option value="deny">Deny</option>
-                      <option value="allow">Allow</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span>Protocol</span>
-                    <select id="bld-fw-proto">
-                      <option value="tcp">TCP</option>
-                      <option value="udp">UDP</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="form-row-2">
-                  <label>
-                    <span>Source CIDR</span>
-                    <input id="bld-fw-cidr" type="text" value="0.0.0.0/0" placeholder="0.0.0.0/0" />
-                  </label>
-                  <label>
-                    <span>Port</span>
-                    <input id="bld-fw-port" type="text" value="5432" placeholder="1-65535" />
-                  </label>
-                </div>
+              <div id="bld-firewall" class="form-grid">
+                <label class="field" for="bld-decision"><span>Verdict</span><select id="bld-decision" class="input"><option value="deny">Block</option><option value="allow">Allow</option></select></label>
+                <label class="field" for="bld-port"><span>Port</span><input id="bld-port" class="input mono" inputmode="numeric" maxlength="5" placeholder="8080" /></label>
+                <label class="field" for="bld-proto"><span>Protocol</span><select id="bld-proto" class="input"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+                <label class="field" for="bld-dir"><span>Direction</span><select id="bld-dir" class="input"><option value="inbound">Inbound</option><option value="outbound">Outbound</option></select></label>
+                <label class="field span-2" for="bld-cidr"><span>Source range</span><input id="bld-cidr" class="input mono" value="0.0.0.0/0" spellcheck="false" /></label>
+              </div>
+              <div id="bld-service" class="form-grid" hidden>
+                <label class="field span-2" for="bld-unit"><span>systemd unit</span><input id="bld-unit" class="input mono" placeholder="nginx.service" spellcheck="false" autocapitalize="off" /></label>
+              </div>
+              <div id="bld-package" class="form-grid" hidden>
+                <label class="field" for="bld-pkg"><span>Package</span><input id="bld-pkg" class="input mono" placeholder="openssl" spellcheck="false" autocapitalize="off" /></label>
+                <label class="field" for="bld-ver"><span>Target version</span><input id="bld-ver" class="input mono" placeholder="3.0.15-1" spellcheck="false" autocapitalize="off" /></label>
+              </div>
+              <div class="form-grid">
+                <label class="field" for="bld-ttl"><span>Expires after</span><select id="bld-ttl" class="input"><option value="60">1 minute</option><option value="300" selected>5 minutes</option><option value="900">15 minutes</option></select></label>
+                <label id="bld-key-field" class="field" for="bld-key"><span>Signing key path</span><input id="bld-key" class="input mono" value="admin_ed25519.key" spellcheck="false" autocapitalize="off" /></label>
               </div>
 
-              <!-- Reload service parameters -->
-              <div id="bld-params-service" class="builder-params hidden">
-                <label>
-                  <span>Systemd unit</span>
-                  <input id="bld-svc-unit" type="text" value="nginx.service" placeholder="nginx.service" />
-                </label>
-              </div>
+              <p id="bld-note" class="note" role="status" hidden></p>
+              <pre id="bld-preview" class="code" tabindex="0" aria-label="vauban-ctl command"></pre>
 
-              <!-- Update package parameters -->
-              <div id="bld-params-package" class="builder-params hidden">
-                <div class="form-row-2">
-                  <label>
-                    <span>Package</span>
-                    <input id="bld-pkg-name" type="text" placeholder="openssl" />
-                  </label>
-                  <label>
-                    <span>Target version</span>
-                    <input id="bld-pkg-ver" type="text" placeholder="3.0.15-1" />
-                  </label>
-                </div>
-              </div>
-
-              <div id="bld-offline-opts" class="form-row-2">
-                <label>
-                  <span>Key file</span>
-                  <input id="bld-key-path" type="text" value="admin_ed25519.key" />
-                </label>
-                <label>
-                  <span>Delivery</span>
-                  <select id="bld-delivery">
-                    <option value="submit">Direct submit (-submit)</option>
-                    <option value="json">Write signed-task.json</option>
-                  </select>
-                </label>
-              </div>
-
-              <pre id="bld-preview" class="code-preview"></pre>
-
-              <div class="builder-actions">
-                <button id="bld-dispatch-btn" type="button" class="btn btn-primary hidden">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z" />
-                  </svg>
-                  <span>Sign &amp; queue for starfort</span>
-                </button>
-                <button id="bld-copy-btn" type="button" class="btn btn-primary">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="9" y="9" width="13" height="13" rx="2" />
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                  </svg>
-                  <span id="bld-copy-label">Copy command</span>
-                </button>
-                <button id="bld-paste-json-btn" type="button" class="btn btn-secondary" data-open-sheet="sheet-task">Paste signed JSON</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>Signed tasks &amp; verification trail</h3>
-            <button type="button" class="btn btn-secondary btn-compact" data-open-sheet="sheet-task">Submit task</button>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Task</th>
-                  <th>Target agent</th>
-                  <th>Action</th>
-                  <th>Parameters</th>
-                  <th>Signature</th>
-                  <th>Execution</th>
-                  <th>Auto re-audit</th>
-                </tr>
-              </thead>
-              <tbody id="tasks-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 4: Host Deep Inventory -->
-      <section id="view-inventory" class="view-panel hidden">
-        <div class="toolbar-row">
-          <div class="toolbar-left">
-            <label class="inline-picker">
-              <span>Host</span>
-              <select id="inventory-host-select"></select>
-            </label>
-
-            <div class="segmented" id="inventory-subtabs" role="group" aria-label="Inventory category">
-              <button type="button" class="seg-btn active" data-inv-tab="sockets">
-                <span>Sockets</span>
-                <span id="inv-count-sockets" class="seg-count">0</span>
-              </button>
-              <button type="button" class="seg-btn" data-inv-tab="services">
-                <span>Services</span>
-                <span id="inv-count-services" class="seg-count">0</span>
-              </button>
-              <button type="button" class="seg-btn" data-inv-tab="packages">
-                <span>Packages</span>
-                <span id="inv-count-packages" class="seg-count">0</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="toolbar-right">
-            <div class="search-box">
-              <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="7" />
-                <line x1="20" y1="20" x2="16.2" y2="16.2" />
-              </svg>
-              <input id="inventory-pkg-filter" type="search" placeholder="Search sockets, services, packages (/)" aria-label="Search inventory" />
-            </div>
-          </div>
-        </div>
-
-        <div id="inventory-host-summary" class="tile-strip"></div>
-
-        <div id="inv-panel-sockets" class="card">
-          <div class="card-head">
-            <div class="card-title-group">
-              <h3>Listening sockets</h3>
-              <span class="src-tag src-inside" title="Internal host socket telemetry collected by starfort from /proc/net">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="3" y="4" width="18" height="6" rx="1.5" />
-                  <rect x="3" y="14" width="18" height="6" rx="1.5" />
-                </svg>
-                <span>Inside · starfort</span>
-              </span>
-            </div>
-            <span class="card-caption">/proc/net TCP &amp; UDP</span>
-          </div>
-          <div class="table-wrap table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Protocol</th>
-                  <th>Bind address</th>
-                  <th>Port</th>
-                  <th>Scope</th>
-                  <th>Process</th>
-                </tr>
-              </thead>
-              <tbody id="inv-sockets-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="inv-panel-services" class="card hidden">
-          <div class="card-head">
-            <div class="card-title-group">
-              <h3>Services &amp; containers</h3>
-              <span class="src-tag src-inside" title="Internal service and container telemetry collected by starfort">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="3" y="4" width="18" height="6" rx="1.5" />
-                  <rect x="3" y="14" width="18" height="6" rx="1.5" />
-                </svg>
-                <span>Inside · starfort</span>
-              </span>
-            </div>
-            <span class="card-caption">Systemd units and container runtimes</span>
-          </div>
-          <div class="table-wrap table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Unit / container</th>
-                  <th>State</th>
-                  <th>Detail</th>
-                  <th>Runtime</th>
-                </tr>
-              </thead>
-              <tbody id="inv-services-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="inv-panel-packages" class="card hidden">
-          <div class="card-head">
-            <div class="card-title-group">
-              <h3>Installed packages</h3>
-              <span class="src-tag src-inside" title="Internal OS package inventory collected by starfort">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="3" y="4" width="18" height="6" rx="1.5" />
-                  <rect x="3" y="14" width="18" height="6" rx="1.5" />
-                </svg>
-                <span>Inside · starfort</span>
-              </span>
-            </div>
-            <span class="card-caption">Host package inventory</span>
-          </div>
-          <div class="table-wrap table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Package</th>
-                  <th>Version</th>
-                  <th>Architecture</th>
-                  <th>Manager</th>
-                </tr>
-              </thead>
-              <tbody id="inv-packages-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 5: PKI & Revocations -->
-      <section id="view-pki" class="view-panel hidden">
-        <!-- Visual 2-Tier Trust Chain -->
-        <div class="card pki-chain-card">
-          <div class="card-head">
-            <h3>Two-tier mTLS trust hierarchy</h3>
-            <span class="card-caption">ECDSA P-256 strict OU role separation</span>
-          </div>
-          <div class="pki-chain">
-            <div class="pki-tier">
-              <div class="pki-tier-icon metric-icon-neutral" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="11" width="18" height="10" rx="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg>
-              </div>
-              <div>
-                <strong>Offline Root CA</strong>
-                <span>Air-gapped trust anchor</span>
-              </div>
-            </div>
-
-            <div class="pki-connector" aria-hidden="true">
-              <svg viewBox="0 0 48 16" width="44" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="2" y1="8" x2="42" y2="8" />
-                <polyline points="36 3 43 8 36 13" />
-              </svg>
-            </div>
-
-            <div class="pki-tier">
-              <div class="pki-tier-icon metric-icon-cyan" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-                  <circle cx="12" cy="11" r="2.5" />
-                </svg>
-              </div>
-              <div>
-                <strong>Issuing Intermediate CA</strong>
-                <span>90-day rotation &amp; hot renewal</span>
-              </div>
-            </div>
-
-            <div class="pki-connector" aria-hidden="true">
-              <svg viewBox="0 0 48 16" width="44" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="2" y1="8" x2="42" y2="8" />
-                <polyline points="36 3 43 8 36 13" />
-              </svg>
-            </div>
-
-            <div class="pki-tier">
-              <div class="pki-tier-icon metric-icon-emerald" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-                  <path d="m9 12 2 2 4-4" />
-                </svg>
-              </div>
-              <div>
-                <strong>Short-lived Agent Leaves</strong>
-                <span>24-hour TTL (starfort / sapper)</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>Registered agent identities</h3>
-            <span id="pki-agents-count" class="card-caption">0 agents</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Common name</th>
-                  <th>Certificate role</th>
-                  <th>Hostname</th>
-                  <th>Version</th>
-                  <th>Registered</th>
-                  <th>Last seen</th>
-                </tr>
-              </thead>
-              <tbody id="pki-agents-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="two-col-grid">
-          <div class="card">
-            <div class="card-head">
-              <h3>Revoke certificate serial</h3>
-              <span class="card-caption">Immediate mTLS rejection</span>
-            </div>
-            <form id="revoke-cert-form" class="stack-form">
-              <label>
-                <span>Serial number (hex)</span>
-                <input id="revoke-serial-input" type="text" placeholder="5489d44feada0e44a150d5f1aa44222a" required />
-              </label>
-              <label>
-                <span>Reason</span>
-                <input id="revoke-reason-input" type="text" placeholder="Host decommissioned or key rotated" />
-              </label>
-              <label class="checkbox-row">
-                <input id="revoke-confirm-check" type="checkbox" required />
-                <span>Confirm immediate revocation on all mTLS listeners</span>
-              </label>
-              <div>
-                <button type="submit" class="btn btn-danger">Revoke serial</button>
+              <div class="actions">
+                <button type="submit" id="bld-dispatch-btn" class="btn btn-primary" hidden><span data-icon="send"></span>Send order</button>
+                <button type="button" id="bld-copy-btn" class="btn" data-act="bld-copy"><span data-icon="copy"></span>Copy CLI</button>
+                <button type="button" class="btn" data-act="task-open"><span data-icon="upload"></span>Submit signed JSON</button>
               </div>
             </form>
+
+            <section class="panel trail" aria-labelledby="trail-h">
+              <header class="panel-head"><h2 id="trail-h">Remediation Queue &amp; Audit Trail</h2></header>
+              <div id="trail-body"></div>
+            </section>
           </div>
+        </section>
 
-          <div class="card">
-            <div class="card-head">
-              <h3>Revoked serials (CRL)</h3>
-              <span id="pki-crl-count" class="card-caption">0 revoked</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Serial</th>
-                    <th>Reason</th>
-                    <th>Revoked at</th>
-                  </tr>
-                </thead>
-                <tbody id="revocations-tbody"></tbody>
-              </table>
-            </div>
+        <!-- Access -->
+        <section id="view-access" class="view page" aria-labelledby="access-h" hidden>
+          <header class="page-head"><h1 id="access-h">Access</h1></header>
+          <div id="mode-cards" class="mode-cards"></div>
+          <section class="panel" aria-labelledby="agents-h">
+            <header class="panel-head"><h2 id="agents-h">Enrolled agents</h2></header>
+            <div id="agents-body"></div>
+          </section>
+          <div class="access-grid">
+            <form id="revoke-form" class="panel" novalidate>
+              <header class="panel-head"><h2>Revoke a certificate</h2></header>
+              <label class="field" for="rev-serial"><span>Certificate serial (hex)</span><input id="rev-serial" class="input mono" spellcheck="false" autocapitalize="off" /></label>
+              <p class="hint">Read it on the host with <code>openssl x509 -noout -serial -in client.crt</code></p>
+              <label class="field" for="rev-reason"><span>Reason</span><input id="rev-reason" class="input" maxlength="200" placeholder="Host decommissioned" /></label>
+              <label class="check"><input id="rev-confirm" type="checkbox" /><span>I understand this agent is locked out at once and cannot be restored with the same certificate.</span></label>
+              <div class="actions"><button id="rev-submit" type="submit" class="btn btn-danger" disabled>Revoke certificate</button></div>
+            </form>
+            <section class="panel" aria-labelledby="crl-h">
+              <header class="panel-head"><h2 id="crl-h">Revoked certificates</h2></header>
+              <div id="crl-body"></div>
+            </section>
           </div>
-        </div>
-      </section>
-    </main>
+        </section>
+      </main>
+    </div>
 
-    <!-- Slide-Over Action Sheets -->
-    <div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true"></div>
+    <!-- Fleet search -->
+    <dialog id="search-dialog" class="palette" aria-label="Search the fleet">
+      <label class="palette-field"><span data-icon="search"></span><input id="search-input" type="text" role="combobox" aria-expanded="true" aria-controls="search-results" aria-autocomplete="list" placeholder="Machine, port, process or finding" autocomplete="off" spellcheck="false" /></label>
+      <div id="search-results" class="palette-results" role="listbox" aria-label="Results"></div>
+    </dialog>
 
-    <aside id="sheet-audit" class="slide-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-audit-title">
-      <div class="sheet-head">
-        <div>
-          <h2 id="sheet-audit-title">Perimeter audit</h2>
-          <p class="sheet-sub">Queue an external probe for sapper</p>
-        </div>
-        <button type="button" class="icon-btn" data-close-sheet="sheet-audit" aria-label="Close">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-      </div>
-      <form id="enqueue-job-form" class="stack-form">
-        <label>
-          <span>Target domain or IP</span>
-          <input id="job-target" type="text" placeholder="edge.example.com or 198.51.100.20" required />
-        </label>
-        <label>
-          <span>TCP ports (comma-separated)</span>
-          <input id="job-ports" type="text" value="80,443,5432,8080,8444" required />
-        </label>
-        <label class="checkbox-row">
-          <input id="job-tls" type="checkbox" checked />
-          <span>Inspect TLS protocol and certificate chain</span>
-        </label>
-        <label class="checkbox-row">
-          <input id="job-http" type="checkbox" checked />
-          <span>Inspect HTTP security headers and server banner</span>
-        </label>
-        <div class="sheet-actions">
-          <button type="submit" class="btn btn-primary">Queue audit</button>
-          <button type="button" class="btn btn-ghost" data-close-sheet="sheet-audit">Cancel</button>
-        </div>
+    <!-- Audit sheet -->
+    <dialog id="sheet-audit" class="sheet" aria-labelledby="sheet-audit-h">
+      <form id="audit-form" novalidate>
+        <header class="sheet-head"><h2 id="sheet-audit-h">New perimeter audit</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
+        <p class="hint">The next sapper to check in probes this target from outside. It must be on the sapper's own allowed list.</p>
+        <label class="field" for="audit-target"><span>Target host or IP</span><input id="audit-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
+        <datalist id="audit-targets"></datalist>
+        <label class="field" for="audit-ports"><span>Ports, up to 64</span><input id="audit-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
+        <label class="check"><input id="audit-tls" type="checkbox" checked /><span>Check TLS version and certificate</span></label>
+        <label class="check"><input id="audit-http" type="checkbox" checked /><span>Check HTTP security headers</span></label>
+        <p class="form-error" role="alert" hidden></p>
+        <div class="actions"><button type="submit" class="btn btn-primary">Queue audit</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
       </form>
-    </aside>
+    </dialog>
 
-    <aside id="sheet-policy" class="slide-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-policy-title">
-      <div class="sheet-head">
-        <div>
-          <h2 id="sheet-policy-title">Exposure policy</h2>
-          <p class="sheet-sub">Map external targets and intended public ports</p>
-        </div>
-        <button type="button" class="icon-btn" data-close-sheet="sheet-policy" aria-label="Close">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-      </div>
-      <form id="upsert-policy-form" class="stack-form">
-        <label>
-          <span>Starfort agent ID</span>
-          <input id="pol-agent" type="text" list="starfort-agents-list" placeholder="starfort-01" required />
-        </label>
-        <label>
-          <span>External targets (comma-separated)</span>
-          <input id="pol-targets" type="text" placeholder="edge.example.com" />
-        </label>
-        <label>
-          <span>Intended public ports (comma-separated)</span>
-          <input id="pol-ports" type="text" placeholder="80,443" />
-        </label>
-        <div class="sheet-actions">
-          <button type="submit" class="btn btn-primary">Save policy</button>
-          <button type="button" class="btn btn-ghost" data-close-sheet="sheet-policy">Cancel</button>
-        </div>
+    <!-- Policy sheet -->
+    <dialog id="sheet-policy" class="sheet" aria-labelledby="sheet-policy-h">
+      <form id="policy-form" novalidate>
+        <header class="sheet-head"><h2 id="sheet-policy-h">Map target to a machine</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
+        <label class="field" for="policy-agent"><span>Machine</span><select id="policy-agent" class="input"></select></label>
+        <label class="field" for="policy-targets"><span>External targets</span><input id="policy-targets" class="input mono" spellcheck="false" autocapitalize="off" /></label>
+        <label class="field" for="policy-ports"><span>Ports allowed to be public</span><input id="policy-ports" class="input mono" placeholder="80, 443" spellcheck="false" /></label>
+        <p class="form-error" role="alert" hidden></p>
+        <div class="actions"><button type="submit" class="btn btn-primary">Save policy</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
       </form>
-    </aside>
+    </dialog>
 
-    <aside id="sheet-task" class="slide-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-task-title">
-      <div class="sheet-head">
-        <div>
-          <h2 id="sheet-task-title">Submit signed task</h2>
-          <p class="sheet-sub">Paste Ed25519 task JSON signed offline with vauban-ctl</p>
-        </div>
-        <button type="button" class="icon-btn" data-close-sheet="sheet-task" aria-label="Close">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-      </div>
-      <form id="submit-signed-task-form" class="stack-form">
-        <label>
-          <span>Signed task payload</span>
-          <textarea
-            id="signed-task-json"
-            rows="9"
-            placeholder='{"task_id":"task-...","target_agent_id":"starfort-01","nonce":"...","action":"ACTION_APPLY_FIREWALL_RULE","parameters":{...},"issued_at":"...","expires_at":"...","signature":"..."}'
-            required
-          ></textarea>
-        </label>
-        <div class="sheet-actions">
-          <button type="submit" class="btn btn-primary">Verify &amp; queue task</button>
-          <button type="button" class="btn btn-ghost" data-close-sheet="sheet-task">Cancel</button>
-        </div>
+    <!-- Signed task sheet -->
+    <dialog id="sheet-task" class="sheet" aria-labelledby="sheet-task-h">
+      <form id="task-form" novalidate>
+        <header class="sheet-head"><h2 id="sheet-task-h">Submit signed JSON</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
+        <p class="hint">Paste the output of <code>vauban-ctl sign -out signed-task.json</code>. Never paste a private key here.</p>
+        <label class="field" for="task-json"><span>Signed task</span><textarea id="task-json" class="input mono" rows="12" spellcheck="false" autocapitalize="off"></textarea></label>
+        <label class="field" for="task-file"><span>Or choose the file</span><input id="task-file" class="input" type="file" accept=".json,application/json" /></label>
+        <p class="form-error" role="alert" hidden></p>
+        <div class="actions"><button type="submit" class="btn btn-primary">Submit order</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
       </form>
-    </aside>
+    </dialog>
 
-    <!-- Bottom-Right Toast Stack -->
-    <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+    <!-- SSH lockout guard -->
+    <dialog id="ssh-guard-modal" class="modal" role="alertdialog" aria-labelledby="ssh-guard-h" aria-describedby="ssh-guard-desc">
+      <span class="modal-icon" data-icon="alert"></span>
+      <h2 id="ssh-guard-h">Block SSH on this machine?</h2>
+      <p id="ssh-guard-desc"></p>
+      <div class="actions"><button type="button" class="btn" data-act="close-dialog" autofocus>Keep SSH open</button><button type="button" class="btn btn-danger" data-act="ssh-confirm">Block SSH anyway</button></div>
+    </dialog>
 
-    <script src="/app.js"></script>
+    <svg id="tip-layer" class="tip-layer" aria-hidden="true"><foreignObject id="tip-box" width="320" height="260"><div id="tip-text" class="tip"></div></foreignObject></svg>
+    <div id="toast-stack" class="toasts" role="status" aria-live="polite"></div>
   </body>
 </html>
