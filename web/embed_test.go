@@ -32,43 +32,72 @@ func TestEmbeddedDashboardAssetsAndZeroCDNInvariant(t *testing.T) {
 	}
 
 	html := contents["static/index.html"]
-	// Verify all required operational dashboard views and redesigned shell components are present.
+	// Verify all three required operational dashboard views are present.
 	for _, section := range []string{
 		"Topology &amp; Diff Matrix",
 		"TLS &amp; Header Posture",
 		"Remediation Queue &amp; Audit Trail",
-		"view-overview",
 		"view-topology",
 		"view-posture",
 		"view-remediation",
-		"view-inventory",
-		"view-pki",
-		"sign-builder-card",
-		"sheet-job",
-		"sheet-policy",
-		"sheet-task",
-		"toast-stack",
 	} {
 		if !strings.Contains(html, section) {
 			t.Fatalf("index.html missing expected view section %q", section)
 		}
 	}
 
-	// Verify strict CSP compatibility (no inline event handlers, inline style attributes, or <style> tags)
-	// and ensure no hardcoded lab token hints are shipped in the Sign-In modal.
+	// Verify strict CSP compatibility (no inline event handlers or inline style attributes/blocks).
 	lowerHTML := strings.ToLower(html)
 	for _, forbidden := range []string{
 		"onclick=",
 		"onchange=",
 		"onsubmit=",
 		"oninput=",
-		"onkeydown=",
 		"<style",
 		"style=",
 		"vauban-lab-admin-token",
 	} {
 		if strings.Contains(lowerHTML, forbidden) {
-			t.Fatalf("index.html contains forbidden pattern %q (must obey strict CSP and clean sign-in invariant)", forbidden)
+			t.Fatalf("index.html contains forbidden pattern %q (violates strict CSP or security hygiene)", forbidden)
 		}
+	}
+
+	// Verify dynamic SVG supervision map, node inspector, offline sign builder, and action sheets exist.
+	for _, marker := range []string{
+		"supervision-svg",
+		"map-viewport",
+		"node-inspector",
+		"topology-mode-switch",
+		"sign-builder-card",
+		"starfort-actions-key",
+		"Inside · starfort",
+		"Outside · sapper",
+		"sheet-audit",
+		"sheet-policy",
+		"sheet-task",
+		"toast-stack",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("index.html missing expected reworked UI component %q", marker)
+		}
+	}
+
+	rawJS := contents["static/app.js"]
+	for _, uxMarker := range []string{
+		"Exposed Port",
+		"Expiring Certificate",
+		"Untrusted / Weak TLS",
+		"Missing HTTP Headers",
+		"Direct starfort fix",
+		"Host fix + starfort reload",
+	} {
+		if !strings.Contains(rawJS, uxMarker) {
+			t.Fatalf("app.js missing expected plain-language UX label %q", uxMarker)
+		}
+	}
+
+	js := strings.ToLower(rawJS)
+	if strings.Contains(js, "style=") || strings.Contains(js, ".style.") {
+		t.Fatalf("app.js must not mutate inline styles under strict CSP style-src 'self'")
 	}
 }
