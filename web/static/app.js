@@ -59,11 +59,16 @@
       '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>',
     stepChevron:
       '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>',
+    bolt:
+      '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z"/></svg>',
   };
 
   const state = {
     token: "",
     authenticated: false,
+    controlMode: "offline",
+    canDispatch: false,
+    pendingSSHBlock: null,
     activeTab: "topology",
     topoMode: "map",
     invTab: "sockets",
@@ -152,6 +157,239 @@
 
   function isLoopbackAddr(addr) {
     return addr === "127.0.0.1" || addr === "::1" || (addr && addr.indexOf("127.") === 0);
+  }
+
+  function getHostCapabilities(agentId) {
+    if (!agentId) {
+      return null;
+    }
+    const inv = state.inventories.find(function (i) {
+      return i.agent_id === agentId;
+    });
+    if (!inv || !inv.remediation || typeof inv.remediation !== "object") {
+      return null;
+    }
+    const rem = inv.remediation;
+    return {
+      read_only: Boolean(rem.read_only),
+      allowed_services: Array.isArray(rem.allowed_services) ? rem.allowed_services : [],
+      allowed_packages: Array.isArray(rem.allowed_packages) ? rem.allowed_packages : [],
+      allowed_firewall_ports: Array.isArray(rem.allowed_firewall_ports)
+        ? rem.allowed_firewall_ports.map(function (p) {
+            return Number(p);
+          })
+        : [],
+      firewall_backend: rem.firewall_backend || "",
+      package_manager: rem.package_manager || "",
+    };
+  }
+
+  function getPreferredServiceUnit(agentId) {
+    const caps = getHostCapabilities(agentId);
+    if (caps && caps.allowed_services.length > 0 && SAFE_UNIT_RE.test(caps.allowed_services[0])) {
+      return caps.allowed_services[0];
+    }
+    return "nginx.service";
+  }
+
+  function allowPolicyButtonHTML(agentId, port, hostLabel, fallbackTarget) {
+    return (
+      '<button type="button" class="btn btn-secondary btn-compact allow-policy-btn" data-agent="' +
+      esc(agentId) +
+      '" data-port="' +
+      esc(port) +
+      '" data-host="' +
+      esc(hostLabel || agentId) +
+      '" data-target="' +
+      esc(fallbackTarget || "") +
+      '" title="Mark TCP port ' +
+      esc(port) +
+      " intended public on " +
+      esc(hostLabel || agentId) +
+      '">' +
+      ICONS.shieldOk +
+      "<span>Allow in policy</span></button>"
+    );
+  }
+
+  function exposureRemediationButtonsHTML(agentId, portNum, hostLabel, fallbackTarget, signCmd, includeBuilderFallback) {
+    const caps = getHostCapabilities(agentId);
+    const port = Number(portNum);
+    const inAllowlist = Boolean(
+      caps && !caps.read_only && caps.allowed_firewall_ports.indexOf(port) !== -1
+    );
+    const parts = [];
+
+    if (state.canDispatch && inAllowlist) {
+      parts.push(
+        '<button type="button" class="btn btn-primary btn-compact dispatch-block-port-btn" data-agent="' +
+          esc(agentId) +
+          '" data-port="' +
+          esc(port) +
+          '" data-host="' +
+          esc(hostLabel || agentId) +
+          '" title="Sign and queue inbound TCP/' +
+          esc(port) +
+          " deny order for " +
+          esc(agentId) +
+          '">' +
+          ICONS.firewall +
+          "<span>Block port now</span></button>"
+      );
+    } else if (caps && caps.read_only) {
+      parts.push(
+        '<span class="status-chip status-neutral" title="Start starfort with -read-only=false to allow fixes">Host is read-only</span>'
+      );
+    } else if (caps && !caps.read_only && !inAllowlist) {
+      parts.push(
+        '<span class="status-chip status-warn" title="Add port to allowlist in /etc/vauban/starfort.json">Not in host allowlist</span>'
+      );
+    } else if (includeBuilderFallback) {
+      parts.push(
+        '<button type="button" class="btn btn-secondary btn-compact open-builder-btn" data-agent="' +
+          esc(agentId) +
+          '" data-port="' +
+          esc(port) +
+          '" data-action="ACTION_APPLY_FIREWALL_RULE" title="Open pre-filled firewall block order">' +
+          ICONS.firewall +
+          "<span>Block port</span></button>"
+      );
+    }
+
+    parts.push(allowPolicyButtonHTML(agentId, port, hostLabel, fallbackTarget));
+
+    if (!state.canDispatch && signCmd) {
+      parts.push(
+        '<button type="button" class="icon-btn copy-cmd-btn" data-cmd="' +
+          esc(signCmd) +
+          '" title="Copy vauban-ctl sign command" aria-label="Copy command">' +
+          ICONS.copy +
+          "</button>"
+      );
+    }
+
+    return parts.join("");
+  }
+
+  function reloadRemediationButtonsHTML(agentId, portNum, hostLabel, signCmd) {
+    const caps = getHostCapabilities(agentId);
+    const firstUnit =
+      caps && !caps.read_only && caps.allowed_services.length > 0 ? caps.allowed_services[0] : "";
+    const parts = [];
+
+    if (state.canDispatch && firstUnit && SAFE_UNIT_RE.test(firstUnit)) {
+      parts.push(
+        '<button type="button" class="btn btn-primary btn-compact dispatch-reload-unit-btn" data-agent="' +
+          esc(agentId) +
+          '" data-unit="' +
+          esc(firstUnit) +
+          '" data-host="' +
+          esc(hostLabel || agentId) +
+          '" title="Sign and queue ACTION_RELOAD_SERVICE for ' +
+          esc(firstUnit) +
+          " on " +
+          esc(agentId) +
+          '">' +
+          ICONS.reload +
+          "<span>Reload " +
+          esc(trunc(firstUnit, 22)) +
+          "</span></button>"
+      );
+    } else if (caps && caps.read_only) {
+      parts.push(
+        '<span class="status-chip status-neutral" title="Start starfort with -read-only=false to allow fixes">Host is read-only</span>'
+      );
+    } else {
+      parts.push(
+        '<button type="button" class="btn btn-secondary btn-compact open-builder-btn" data-agent="' +
+          esc(agentId) +
+          '" data-port="' +
+          esc(portNum || "") +
+          '" data-unit="' +
+          esc(getPreferredServiceUnit(agentId)) +
+          '" data-action="ACTION_RELOAD_SERVICE" title="Open service reload builder">' +
+          ICONS.reload +
+          "<span>Sign reload</span></button>"
+      );
+    }
+
+    if (!state.canDispatch && signCmd) {
+      parts.push(
+        '<button type="button" class="icon-btn copy-cmd-btn" data-cmd="' +
+          esc(signCmd) +
+          '" title="Copy vauban-ctl sign command" aria-label="Copy command">' +
+          ICONS.copy +
+          "</button>"
+      );
+    }
+
+    return parts.join("");
+  }
+
+  function renderControlModeUI() {
+    const badge = $("control-mode-badge");
+    const iconEl = $("control-mode-icon");
+    const textEl = $("control-mode-text");
+    if (badge && iconEl && textEl) {
+      if (state.canDispatch) {
+        badge.className = "mode-pill mode-pill-active";
+        badge.setAttribute(
+          "title",
+          "Server signs typed orders; starfort pulls & executes locally allowlisted actions"
+        );
+        iconEl.innerHTML = ICONS.bolt;
+        textEl.textContent = "Active control";
+      } else {
+        badge.className = "mode-pill mode-pill-offline";
+        badge.setAttribute("title", "Air-gapped mode: sign tasks locally with vauban-ctl");
+        iconEl.innerHTML = ICONS.lock;
+        textEl.textContent = "Offline signing";
+      }
+    }
+
+    const bldTitle = $("sign-builder-title");
+    const bldChip = $("sign-builder-mode-chip");
+    const dispatchBtn = $("bld-dispatch-btn");
+    const copyBtn = $("bld-copy-btn");
+    const copyLabel = $("bld-copy-label");
+    const pasteBtn = $("bld-paste-json-btn");
+    const offlineOpts = $("bld-offline-opts");
+
+    if (bldTitle) {
+      bldTitle.textContent = state.canDispatch ? "Action dispatcher" : "Offline sign builder";
+    }
+    if (bldChip) {
+      if (state.canDispatch) {
+        bldChip.className = "status-chip status-ok";
+        bldChip.textContent = "Active pull dispatch";
+        bldChip.setAttribute(
+          "title",
+          "Server signs typed orders; starfort pulls & executes locally allowlisted actions"
+        );
+      } else {
+        bldChip.className = "status-chip status-neutral";
+        bldChip.textContent = "Key stays offline";
+        bldChip.setAttribute(
+          "title",
+          "Private Ed25519 signing keys stay strictly on your offline workstation"
+        );
+      }
+    }
+    if (dispatchBtn) {
+      dispatchBtn.classList.toggle("hidden", !state.canDispatch);
+    }
+    if (copyBtn) {
+      copyBtn.className = state.canDispatch ? "btn btn-secondary" : "btn btn-primary";
+    }
+    if (copyLabel) {
+      copyLabel.textContent = state.canDispatch ? "Copy CLI command" : "Copy command";
+    }
+    if (pasteBtn) {
+      pasteBtn.className = state.canDispatch ? "btn btn-ghost" : "btn btn-secondary";
+    }
+    if (offlineOpts) {
+      offlineOpts.classList.toggle("hidden", state.canDispatch);
+    }
   }
 
   function sourceTagHTML(kind) {
@@ -476,7 +714,10 @@
     }
 
     try {
-      const [agentsRes, invRes, polRes, jobsRes, repRes, findRes, tasksRes, revRes] = await Promise.all([
+      const [statusRes, agentsRes, invRes, polRes, jobsRes, repRes, findRes, tasksRes, revRes] = await Promise.all([
+        apiFetch("/api/v1/admin/status", { overrideToken: candidateToken }).catch(function () {
+          return { control_mode: "offline", can_dispatch_remediations: false };
+        }),
         apiFetch("/api/v1/admin/agents", { overrideToken: candidateToken }),
         apiFetch("/api/v1/admin/inventories", { overrideToken: candidateToken }),
         apiFetch("/api/v1/admin/policies", { overrideToken: candidateToken }),
@@ -490,6 +731,10 @@
       state.token = candidateToken;
       state.authenticated = true;
       window.sessionStorage.setItem(TOKEN_STORAGE_KEY, candidateToken);
+
+      state.canDispatch = Boolean(statusRes && statusRes.can_dispatch_remediations === true);
+      state.controlMode =
+        state.canDispatch || (statusRes && statusRes.control_mode === "active") ? "active" : "offline";
 
       state.agents = agentsRes.agents || [];
       state.inventories = invRes.inventories || [];
@@ -561,6 +806,10 @@
     const bldAgent = $("bld-agent");
     if (bldAgent && !bldAgent.value && arr.length > 0) {
       bldAgent.value = arr[0];
+      const svcInput = $("bld-svc-unit");
+      if (svcInput && (!svcInput.value || svcInput.value === "nginx.service")) {
+        svcInput.value = getPreferredServiceUnit(arr[0]);
+      }
       updateBuilderPreview();
     }
   }
@@ -1886,6 +2135,56 @@
     return '<div class="kv-row"><span class="kv-key">' + esc(key) + '</span><span class="kv-val">' + valHTML + "</span></div>";
   }
 
+  function hostInspectorAllowlistHTML(caps) {
+    if (!caps) {
+      return (
+        '<div class="inspector-section-box">' +
+        '<div class="inspector-caps-head"><span>Local allowlist</span><span class="cap-empty">Not reported</span></div>' +
+        "</div>"
+      );
+    }
+    const metaParts = [caps.firewall_backend, caps.package_manager].filter(Boolean);
+    const portsHTML = caps.allowed_firewall_ports.length
+      ? caps.allowed_firewall_ports
+          .map(function (p) {
+            return '<span class="cap-chip-static">:' + esc(p) + "</span>";
+          })
+          .join("")
+      : '<span class="cap-empty">No ports</span>';
+    const svcsHTML = caps.allowed_services.length
+      ? caps.allowed_services
+          .map(function (u) {
+            return '<span class="cap-chip-static" title="' + esc(u) + '">' + esc(trunc(u, 26)) + "</span>";
+          })
+          .join("")
+      : '<span class="cap-empty">No services</span>';
+    const pkgsHTML = caps.allowed_packages.length
+      ? '<div class="caps-group"><span class="caps-label">Packages</span>' +
+        caps.allowed_packages
+          .map(function (pk) {
+            return '<span class="cap-chip-static">' + esc(pk) + "</span>";
+          })
+          .join("") +
+        "</div>"
+      : "";
+
+    return (
+      '<div class="inspector-section-box">' +
+      '<div class="inspector-caps-head"><span>Local allowlist</span>' +
+      (metaParts.length ? '<span class="mono cap-empty">' + esc(metaParts.join(" · ")) + "</span>" : "") +
+      "</div>" +
+      '<div class="inspector-caps-list">' +
+      '<div class="caps-group"><span class="caps-label">Ports</span>' +
+      portsHTML +
+      "</div>" +
+      '<div class="caps-group"><span class="caps-label">Services</span>' +
+      svcsHTML +
+      "</div>" +
+      pkgsHTML +
+      "</div></div>"
+    );
+  }
+
   function closeNodeInspector() {
     state.selectedNodeId = "";
     $("node-inspector").classList.add("hidden");
@@ -1924,7 +2223,12 @@
         '<div class="kv-list">' +
         kvRowHTML("Agent transport", '<span class="status-chip status-cyan">TLS 1.3 mTLS</span>') +
         kvRowHTML("Connection model", "Outbound pull-only") +
-        kvRowHTML("Task signing", "Offline Ed25519") +
+        kvRowHTML(
+          "Control mode",
+          state.canDispatch
+            ? '<span class="status-chip status-ok">Active control</span>'
+            : '<span class="status-chip status-neutral">Offline signing</span>'
+        ) +
         kvRowHTML("Host policies", "<strong>" + esc(state.policies.length) + "</strong>") +
         kvRowHTML("Connected fleet", "<strong>" + esc(state.agents.length) + "</strong>") +
         kvRowHTML("Revoked serials", "<strong>" + esc(state.revocations.length) + "</strong>") +
@@ -2034,10 +2338,23 @@
         ? "diff"
         : "inside";
 
+      const hostCaps = host.unmapped ? null : getHostCapabilities(host.agentId);
+      const agentModeRow = host.unmapped
+        ? ""
+        : kvRowHTML(
+            "Agent mode",
+            !hostCaps
+              ? '<span class="status-chip status-neutral">Not reported</span>'
+              : hostCaps.read_only
+              ? '<span class="status-chip status-neutral" title="Start starfort with -read-only=false to allow fixes">Read-only</span>'
+              : '<span class="status-chip status-ok" title="starfort pulls and executes signed allowlisted orders">Active remediation</span>'
+          );
+
       bodyEl.innerHTML =
         '<div class="kv-list">' +
         kvRowHTML("Attribution", machinePillHTML(hostAttr, "")) +
         kvRowHTML("Telemetry", sourceTagHTML(hostSourceKind)) +
+        agentModeRow +
         kvRowHTML(
           "Posture",
           host.exposuresCount > 0
@@ -2057,6 +2374,7 @@
             : '<span class="card-caption">None</span>'
         ) +
         "</div>" +
+        (host.unmapped ? "" : hostInspectorAllowlistHTML(hostCaps)) +
         portPills;
 
       let btns = "";
@@ -2086,7 +2404,9 @@
           '">Edit policy</button>' +
           '<button type="button" class="btn btn-secondary btn-compact open-builder-btn" data-agent="' +
           esc(host.agentId) +
-          '">Open builder</button>' +
+          '">' +
+          (state.canDispatch ? "Open dispatcher" : "Open builder") +
+          "</button>" +
           '<button type="button" class="btn btn-ghost btn-compact jump-inventory-btn" data-agent="' +
           esc(host.agentId) +
           '">View inventory</button>';
@@ -2202,6 +2522,7 @@
           ? "outside"
           : "inside";
 
+      const preferredUnit = !host.unmapped ? getPreferredServiceUnit(host.agentId) : "nginx.service";
       const signCmd =
         !host.unmapped && SAFE_IDENT_RE.test(host.agentId)
           ? portObj.kind === "exposure"
@@ -2213,7 +2534,9 @@
             : portObj.kind === "drift"
             ? "vauban-ctl sign -key admin_ed25519.key -agent " +
               host.agentId +
-              " -action ACTION_RELOAD_SERVICE -unit nginx.service -submit"
+              " -action ACTION_RELOAD_SERVICE -unit " +
+              preferredUnit +
+              " -submit"
             : ""
           : "";
 
@@ -2263,35 +2586,36 @@
         kvRowHTML("Policy", portObj.isIntended ? "<code>intended_public</code>" : "<code>internal_only</code>") +
         "</div>" +
         remBoxHTML +
-        (signCmd ? '<pre class="code-preview">' + esc(signCmd) + "</pre>" : "");
+        (!state.canDispatch && signCmd ? '<pre class="code-preview">' + esc(signCmd) + "</pre>" : "");
 
       let actHTML = "";
-      if (signCmd) {
+      const fallbackExtTarget =
+        (portObj.external && portObj.external.targetHost) ||
+        (host.externalTargets.length ? host.externalTargets[0] : "");
+      if (!host.unmapped && SAFE_IDENT_RE.test(host.agentId)) {
+        if (portObj.kind === "exposure") {
+          actHTML += exposureRemediationButtonsHTML(
+            host.agentId,
+            portObj.port,
+            host.hostname,
+            fallbackExtTarget,
+            signCmd,
+            true
+          );
+        } else if (portObj.kind === "drift") {
+          actHTML += reloadRemediationButtonsHTML(host.agentId, portObj.port, host.hostname, signCmd);
+        } else {
+          actHTML +=
+            '<button type="button" class="btn btn-secondary btn-compact open-builder-btn" data-agent="' +
+            esc(host.agentId) +
+            '" data-port="' +
+            esc(portObj.port) +
+            '">' +
+            (state.canDispatch ? "Open dispatcher" : "Open builder") +
+            "</button>";
+        }
         actHTML +=
-          '<button type="button" class="btn btn-primary btn-compact copy-cmd-btn" data-cmd="' +
-          esc(signCmd) +
-          '">' +
-          ICONS.copy +
-          "<span>" +
-          (portObj.kind === "exposure" ? "Copy block cmd" : "Copy reload cmd") +
-          "</span></button>";
-      }
-      if (!host.unmapped) {
-        actHTML +=
-          '<button type="button" class="btn btn-secondary btn-compact open-builder-btn" data-agent="' +
-          esc(host.agentId) +
-          '" data-port="' +
-          esc(portObj.port) +
-          '" data-action="' +
-          esc(portObj.kind === "drift" ? "ACTION_RELOAD_SERVICE" : "ACTION_APPLY_FIREWALL_RULE") +
-          '">' +
-          (portObj.kind === "exposure"
-            ? "Block port"
-            : portObj.kind === "drift"
-            ? "Sign reload"
-            : "Open builder") +
-          "</button>" +
-          '<button type="button" class="btn btn-secondary btn-compact edit-host-policy-btn" data-agent="' +
+          '<button type="button" class="btn btn-ghost btn-compact edit-host-policy-btn" data-agent="' +
           esc(host.agentId) +
           '" data-targets="' +
           esc(host.externalTargets.join(",")) +
@@ -2374,12 +2698,20 @@
                   " -action ACTION_APPLY_FIREWALL_RULE -direction inbound -decision deny -proto tcp -cidr 0.0.0.0/0 -port " +
                   p.port +
                   " -submit";
+                const extTargetHint =
+                  (p.external && p.external.targetHost) ||
+                  (host.externalTargets.length ? host.externalTargets[0] : "");
                 actionBtn =
-                  '<button type="button" class="btn btn-danger btn-compact copy-cmd-btn" data-cmd="' +
-                  esc(cmd) +
-                  '" title="Copy offline firewall block command">' +
-                  ICONS.copy +
-                  "<span>Copy command</span></button>";
+                  '<div class="row-actions">' +
+                  exposureRemediationButtonsHTML(
+                    host.agentId,
+                    p.port,
+                    host.hostname,
+                    extTargetHint,
+                    cmd,
+                    false
+                  ) +
+                  "</div>";
               }
 
               return (
@@ -2783,10 +3115,13 @@
         " -submit"
       );
     }
+    const unit = getPreferredServiceUnit(f.agent_id);
     return (
       "vauban-ctl sign -key admin_ed25519.key -agent " +
       f.agent_id +
-      " -action ACTION_RELOAD_SERVICE -unit nginx.service -submit"
+      " -action ACTION_RELOAD_SERVICE -unit " +
+      unit +
+      " -submit"
     );
   }
 
@@ -2837,6 +3172,113 @@
     return "vauban-ctl sign -key " + keyPath + " -agent " + agent + " -action " + action + flags + tail;
   }
 
+  function renderBuilderHostCaps() {
+    const box = $("bld-host-caps");
+    if (!box) {
+      return;
+    }
+    const agent = ($("bld-agent").value || "").trim();
+    if (!agent) {
+      box.innerHTML = '<span class="cap-empty">Select a starfort host to inspect its local allowlist.</span>';
+      return;
+    }
+    const inv = state.inventories.find(function (i) {
+      return i.agent_id === agent;
+    });
+    if (!inv) {
+      box.innerHTML =
+        '<span class="cap-empty">No inventory received yet for <code>' + esc(agent) + "</code>.</span>";
+      return;
+    }
+    const caps = getHostCapabilities(agent);
+    if (!caps) {
+      box.innerHTML =
+        '<span class="status-chip status-neutral">Allowlist not reported</span>' +
+        '<span class="cap-empty">Agent has not reported local remediation capabilities yet.</span>';
+      return;
+    }
+
+    const activeAction = $("bld-action").value;
+    const activePort = Number(($("bld-fw-port").value || "").trim());
+    const activeUnit = ($("bld-svc-unit").value || "").trim();
+    const activePkg = ($("bld-pkg-name").value || "").trim();
+
+    const modeBadge = caps.read_only
+      ? '<span class="status-chip status-neutral" title="Start starfort with -read-only=false to allow fixes">Host is read-only</span>'
+      : '<span class="status-chip status-ok" title="starfort executes locally allowlisted signed orders">Active remediation' +
+        (caps.firewall_backend ? " · " + esc(caps.firewall_backend) : "") +
+        "</span>";
+
+    const portsHTML = caps.allowed_firewall_ports.length
+      ? caps.allowed_firewall_ports
+          .map(function (p) {
+            const isSel = activeAction === "ACTION_APPLY_FIREWALL_RULE" && activePort === p;
+            return (
+              '<button type="button" class="cap-chip' +
+              (isSel ? " is-active" : "") +
+              '" data-fill-port="' +
+              esc(p) +
+              '" title="Click to populate port ' +
+              esc(p) +
+              '">:' +
+              esc(p) +
+              "</button>"
+            );
+          })
+          .join("")
+      : '<span class="cap-empty">none</span>';
+
+    const svcsHTML = caps.allowed_services.length
+      ? caps.allowed_services
+          .map(function (u) {
+            const isSel = activeAction === "ACTION_RELOAD_SERVICE" && activeUnit === u;
+            return (
+              '<button type="button" class="cap-chip' +
+              (isSel ? " is-active" : "") +
+              '" data-fill-unit="' +
+              esc(u) +
+              '" title="Click to populate unit ' +
+              esc(u) +
+              '">' +
+              esc(u) +
+              "</button>"
+            );
+          })
+          .join("")
+      : '<span class="cap-empty">none</span>';
+
+    const pkgsHTML = caps.allowed_packages.length
+      ? caps.allowed_packages
+          .map(function (pk) {
+            const isSel = activeAction === "ACTION_UPDATE_PACKAGE" && activePkg === pk;
+            return (
+              '<button type="button" class="cap-chip' +
+              (isSel ? " is-active" : "") +
+              '" data-fill-pkg="' +
+              esc(pk) +
+              '" title="Click to populate package ' +
+              esc(pk) +
+              '">' +
+              esc(pk) +
+              "</button>"
+            );
+          })
+          .join("")
+      : '<span class="cap-empty">none</span>';
+
+    box.innerHTML =
+      modeBadge +
+      '<span class="caps-group"><span class="caps-label">Ports</span>' +
+      portsHTML +
+      "</span>" +
+      '<span class="caps-group"><span class="caps-label">Services</span>' +
+      svcsHTML +
+      "</span>" +
+      '<span class="caps-group"><span class="caps-label">Packages</span>' +
+      pkgsHTML +
+      "</span>";
+  }
+
   function updateBuilderPreview() {
     const action = $("bld-action").value;
     $("bld-params-firewall").classList.toggle("hidden", action !== "ACTION_APPLY_FIREWALL_RULE");
@@ -2845,12 +3287,17 @@
     document.querySelectorAll("[data-builder-action]").forEach(function (tile) {
       tile.classList.toggle("active", tile.getAttribute("data-builder-action") === action);
     });
+    renderBuilderHostCaps();
     $("bld-preview").textContent = computeBuilderCommand();
   }
 
   function loadIntoBuilder(opts) {
     if (opts.agent && SAFE_IDENT_RE.test(opts.agent)) {
       $("bld-agent").value = opts.agent;
+      const svcInput = $("bld-svc-unit");
+      if (!opts.unit && svcInput && (!svcInput.value || svcInput.value === "nginx.service")) {
+        svcInput.value = getPreferredServiceUnit(opts.agent);
+      }
     }
     if (opts.action) {
       $("bld-action").value = opts.action;
@@ -2858,9 +3305,16 @@
     if (opts.port) {
       $("bld-fw-port").value = String(opts.port);
     }
+    if (opts.unit && SAFE_UNIT_RE.test(opts.unit)) {
+      $("bld-svc-unit").value = opts.unit;
+    }
     updateBuilderPreview();
     switchTab("remediation");
-    $("bld-copy-btn").focus();
+    if (state.canDispatch && $("bld-dispatch-btn")) {
+      $("bld-dispatch-btn").focus();
+    } else {
+      $("bld-copy-btn").focus();
+    }
   }
 
   function renderRemediationView() {
@@ -2889,31 +3343,28 @@
 
           const findingForCmd = Object.assign({}, f, { agent_id: attr.agentId });
           const cmd = buildFindingCommand(findingForCmd);
-          const suggestedAction = desc.directFix ? "ACTION_APPLY_FIREWALL_RULE" : "ACTION_RELOAD_SERVICE";
-          const primaryBtnLabel = desc.directFix ? "Block port" : "Sign reload";
 
           let actionsHTML = "";
           if (f.status === "open") {
-            if (cmd && attr.mapped) {
-              actionsHTML =
-                '<div class="row-actions">' +
-                '<button type="button" class="btn btn-secondary btn-compact open-builder-btn" data-agent="' +
-                esc(attr.agentId) +
-                '" data-port="' +
-                esc(f.port) +
-                '" data-action="' +
-                esc(suggestedAction) +
-                '" title="Open pre-filled offline vauban-ctl sign builder">' +
-                (desc.directFix ? ICONS.firewall : ICONS.reload) +
-                "<span>" +
-                esc(primaryBtnLabel) +
-                "</span></button>" +
-                '<button type="button" class="icon-btn copy-cmd-btn" data-cmd="' +
-                esc(cmd) +
-                '" title="Copy vauban-ctl sign command" aria-label="Copy command">' +
-                ICONS.copy +
-                "</button>" +
-                "</div>";
+            if (attr.mapped && SAFE_IDENT_RE.test(attr.agentId)) {
+              if (desc.directFix) {
+                actionsHTML =
+                  '<div class="row-actions">' +
+                  exposureRemediationButtonsHTML(
+                    attr.agentId,
+                    f.port,
+                    attr.hostname,
+                    f.target_host,
+                    cmd,
+                    true
+                  ) +
+                  "</div>";
+              } else {
+                actionsHTML =
+                  '<div class="row-actions">' +
+                  reloadRemediationButtonsHTML(attr.agentId, f.port, attr.hostname, cmd) +
+                  "</div>";
+              }
             } else {
               actionsHTML =
                 '<button type="button" class="btn btn-ghost btn-compact" data-open-sheet="sheet-policy">Map policy</button>';
@@ -3365,12 +3816,224 @@
   }
 
   function renderAllViews() {
+    renderControlModeUI();
     renderKPIs();
     renderTopologyView();
     renderPostureView();
     renderRemediationView();
     renderInventoryView();
     renderPKIView();
+  }
+
+  /* =========================================================================
+   * 1-Click Policy Approval, Active Remediation Dispatch & SSH Port 22 Guard
+   * ========================================================================= */
+
+  async function allowPortInPolicy(agentId, portRaw, hostLabel, fallbackTarget) {
+    const port = Number(portRaw);
+    if (!SAFE_IDENT_RE.test(String(agentId || "")) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      pushToast("Valid host agent and TCP port required", "error");
+      return;
+    }
+    const existing = state.policies.find(function (p) {
+      return p.agent_id === agentId;
+    });
+    const externalTargets = existing
+      ? (existing.external_targets || []).slice()
+      : fallbackTarget
+      ? [String(fallbackTarget).trim()]
+      : [];
+    const portSet = new Set(
+      ((existing && existing.intended_public_ports) || []).map(function (n) {
+        return Number(n);
+      })
+    );
+    portSet.add(port);
+    const mergedPorts = Array.from(portSet)
+      .filter(function (n) {
+        return Number.isInteger(n) && n >= 1 && n <= 65535;
+      })
+      .sort(function (a, b) {
+        return a - b;
+      });
+
+    try {
+      await apiFetch("/api/v1/admin/policies", {
+        method: "PUT",
+        body: {
+          agent_id: agentId,
+          external_targets: externalTargets,
+          intended_public_ports: mergedPorts,
+        },
+      });
+      pushToast("Marked port " + port + " intended public on " + (hostLabel || agentId));
+      await refreshAll();
+    } catch (err) {
+      pushToast(err.message, "error");
+    }
+  }
+
+  function openSSHGuardModal(payload, hostLabel, toastPrefix) {
+    state.pendingSSHBlock = {
+      payload: payload,
+      toastPrefix: toastPrefix || "Queued block order",
+    };
+    const fw = (payload.parameters && payload.parameters.apply_firewall_rule) || {};
+    const protoLabel = String(fw.protocol || "tcp").toUpperCase();
+    const dirLabel = String(fw.direction || "inbound");
+    const descEl = $("ssh-guard-desc");
+    if (descEl) {
+      descEl.textContent =
+        "Blocking " +
+        dirLabel +
+        " " +
+        protoLabel +
+        "/22 on " +
+        (hostLabel || payload.target_agent_id) +
+        " may immediately lock out SSH access unless an out-of-band console or management allow rule is active.";
+    }
+    const modal = $("ssh-guard-modal");
+    if (modal) {
+      modal.classList.remove("hidden");
+    }
+    const cancelBtn = $("ssh-guard-cancel-btn");
+    if (cancelBtn) {
+      cancelBtn.focus();
+    }
+  }
+
+  function closeSSHGuardModal() {
+    state.pendingSSHBlock = null;
+    const modal = $("ssh-guard-modal");
+    if (modal) {
+      modal.classList.add("hidden");
+    }
+  }
+
+  async function executeRemediationDispatch(payload, toastPrefix) {
+    try {
+      const res = await apiFetch("/api/v1/admin/remediations/dispatch", {
+        method: "POST",
+        body: payload,
+      });
+      const taskId = res.task_id || (res.task && res.task.task_id) || "signed-order";
+      pushToast((toastPrefix || "Queued order") + " " + taskId + " for " + payload.target_agent_id);
+      await refreshAll();
+      return true;
+    } catch (err) {
+      pushToast(err.message, "error");
+      return false;
+    }
+  }
+
+  function dispatchRemediationWithGuards(payload, hostLabel, toastPrefix) {
+    if (!state.canDispatch) {
+      pushToast("Control plane is in offline signing mode", "error");
+      return;
+    }
+    const fw = payload && payload.parameters && payload.parameters.apply_firewall_rule;
+    if (
+      payload.action === "ACTION_APPLY_FIREWALL_RULE" &&
+      fw &&
+      fw.decision === "deny" &&
+      Number(fw.port) === 22
+    ) {
+      openSSHGuardModal(payload, hostLabel, toastPrefix);
+      return;
+    }
+    executeRemediationDispatch(payload, toastPrefix);
+  }
+
+  function dispatchFromBuilder() {
+    const agent = ($("bld-agent").value || "").trim();
+    const action = $("bld-action").value;
+
+    if (!SAFE_IDENT_RE.test(agent)) {
+      pushToast("Enter a valid target starfort agent ID", "error");
+      return;
+    }
+
+    if (action === "ACTION_APPLY_FIREWALL_RULE") {
+      const dir = $("bld-fw-dir").value === "outbound" ? "outbound" : "inbound";
+      const dec = $("bld-fw-dec").value === "allow" ? "allow" : "deny";
+      const proto = $("bld-fw-proto").value === "udp" ? "udp" : "tcp";
+      const cidr = ($("bld-fw-cidr").value || "").trim();
+      const port = parseInt(($("bld-fw-port").value || "").trim(), 10);
+      if (!SAFE_CIDR_RE.test(cidr)) {
+        pushToast("Enter a valid canonical IPv4 or IPv6 CIDR", "error");
+        return;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        pushToast("Enter a valid TCP/UDP port (1-65535)", "error");
+        return;
+      }
+      dispatchRemediationWithGuards(
+        {
+          target_agent_id: agent,
+          action: "ACTION_APPLY_FIREWALL_RULE",
+          parameters: {
+            apply_firewall_rule: {
+              direction: dir,
+              decision: dec,
+              protocol: proto,
+              source_cidr: cidr,
+              port: port,
+            },
+          },
+          ttl_seconds: 300,
+        },
+        agent,
+        dec === "deny" ? "Queued block order" : "Queued firewall order"
+      );
+      return;
+    }
+
+    if (action === "ACTION_RELOAD_SERVICE") {
+      const unit = ($("bld-svc-unit").value || "").trim();
+      if (!SAFE_UNIT_RE.test(unit)) {
+        pushToast("Enter a valid systemd unit name", "error");
+        return;
+      }
+      dispatchRemediationWithGuards(
+        {
+          target_agent_id: agent,
+          action: "ACTION_RELOAD_SERVICE",
+          parameters: {
+            reload_service: {
+              unit_name: unit,
+            },
+          },
+          ttl_seconds: 300,
+        },
+        agent,
+        "Queued reload order"
+      );
+      return;
+    }
+
+    if (action === "ACTION_UPDATE_PACKAGE") {
+      const pkg = ($("bld-pkg-name").value || "").trim();
+      const ver = ($("bld-pkg-ver").value || "").trim();
+      if (!SAFE_IDENT_RE.test(pkg) || !SAFE_PKG_VER_RE.test(ver)) {
+        pushToast("Enter a valid package name and target version", "error");
+        return;
+      }
+      dispatchRemediationWithGuards(
+        {
+          target_agent_id: agent,
+          action: "ACTION_UPDATE_PACKAGE",
+          parameters: {
+            update_package: {
+              package_name: pkg,
+              target_version: ver,
+            },
+          },
+          ttl_seconds: 300,
+        },
+        agent,
+        "Queued package order"
+      );
+    }
   }
 
   /* =========================================================================
@@ -3684,6 +4347,8 @@
       window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
       state.token = "";
       state.authenticated = false;
+      state.controlMode = "offline";
+      state.canDispatch = false;
       state.agents = [];
       state.inventories = [];
       state.policies = [];
@@ -3692,6 +4357,7 @@
       state.findings = [];
       state.tasks = [];
       state.revocations = [];
+      closeSSHGuardModal();
       closeNodeInspector();
       closeAllSheets();
       $("conn-badge").className = "status-chip status-neutral";
@@ -3794,8 +4460,64 @@
       }
     });
 
+    $("bld-agent").addEventListener("change", function () {
+      const ag = ($("bld-agent").value || "").trim();
+      const caps = getHostCapabilities(ag);
+      const svcInput = $("bld-svc-unit");
+      if (
+        caps &&
+        caps.allowed_services.length > 0 &&
+        svcInput &&
+        (!svcInput.value ||
+          svcInput.value === "nginx.service" ||
+          caps.allowed_services.indexOf(svcInput.value) === -1)
+      ) {
+        svcInput.value = caps.allowed_services[0];
+      }
+      updateBuilderPreview();
+    });
+
     $("bld-copy-btn").addEventListener("click", function () {
       copyCommandToClipboard(computeBuilderCommand());
+    });
+
+    $("bld-dispatch-btn").addEventListener("click", function () {
+      dispatchFromBuilder();
+    });
+
+    $("bld-host-caps").addEventListener("click", function (ev) {
+      const portChip = ev.target.closest("[data-fill-port]");
+      if (portChip) {
+        $("bld-action").value = "ACTION_APPLY_FIREWALL_RULE";
+        $("bld-fw-port").value = portChip.getAttribute("data-fill-port") || "";
+        updateBuilderPreview();
+        return;
+      }
+      const unitChip = ev.target.closest("[data-fill-unit]");
+      if (unitChip) {
+        $("bld-action").value = "ACTION_RELOAD_SERVICE";
+        $("bld-svc-unit").value = unitChip.getAttribute("data-fill-unit") || "";
+        updateBuilderPreview();
+        return;
+      }
+      const pkgChip = ev.target.closest("[data-fill-pkg]");
+      if (pkgChip) {
+        $("bld-action").value = "ACTION_UPDATE_PACKAGE";
+        $("bld-pkg-name").value = pkgChip.getAttribute("data-fill-pkg") || "";
+        updateBuilderPreview();
+      }
+    });
+
+    $("ssh-guard-cancel-btn").addEventListener("click", function () {
+      closeSSHGuardModal();
+    });
+
+    $("ssh-guard-confirm-btn").addEventListener("click", function () {
+      const pending = state.pendingSSHBlock;
+      closeSSHGuardModal();
+      if (pending && pending.payload) {
+        executeRemediationDispatch(pending.payload, pending.toastPrefix);
+      }
     });
 
     // 3-Action Starfort Allowlist visual key tiles
@@ -3873,8 +4595,76 @@
         loadIntoBuilder({
           agent: builderBtn.getAttribute("data-agent") || "",
           port: builderBtn.getAttribute("data-port") || "",
+          unit: builderBtn.getAttribute("data-unit") || "",
           action: builderBtn.getAttribute("data-action") || "",
         });
+        return;
+      }
+
+      const allowPolBtn = ev.target.closest(".allow-policy-btn");
+      if (allowPolBtn) {
+        await allowPortInPolicy(
+          allowPolBtn.getAttribute("data-agent") || "",
+          allowPolBtn.getAttribute("data-port") || "",
+          allowPolBtn.getAttribute("data-host") || "",
+          allowPolBtn.getAttribute("data-target") || ""
+        );
+        return;
+      }
+
+      const blockNowBtn = ev.target.closest(".dispatch-block-port-btn");
+      if (blockNowBtn) {
+        const agentId = blockNowBtn.getAttribute("data-agent") || "";
+        const port = parseInt(blockNowBtn.getAttribute("data-port") || "", 10);
+        const hostLabel = blockNowBtn.getAttribute("data-host") || agentId;
+        if (!SAFE_IDENT_RE.test(agentId) || !Number.isInteger(port) || port < 1 || port > 65535) {
+          pushToast("Invalid target agent or port", "error");
+          return;
+        }
+        dispatchRemediationWithGuards(
+          {
+            target_agent_id: agentId,
+            action: "ACTION_APPLY_FIREWALL_RULE",
+            parameters: {
+              apply_firewall_rule: {
+                direction: "inbound",
+                decision: "deny",
+                protocol: "tcp",
+                source_cidr: "0.0.0.0/0",
+                port: port,
+              },
+            },
+            ttl_seconds: 300,
+          },
+          hostLabel,
+          "Queued block order"
+        );
+        return;
+      }
+
+      const reloadNowBtn = ev.target.closest(".dispatch-reload-unit-btn");
+      if (reloadNowBtn) {
+        const agentId = reloadNowBtn.getAttribute("data-agent") || "";
+        const unitName = reloadNowBtn.getAttribute("data-unit") || "";
+        const hostLabel = reloadNowBtn.getAttribute("data-host") || agentId;
+        if (!SAFE_IDENT_RE.test(agentId) || !SAFE_UNIT_RE.test(unitName)) {
+          pushToast("Invalid target agent or systemd unit", "error");
+          return;
+        }
+        dispatchRemediationWithGuards(
+          {
+            target_agent_id: agentId,
+            action: "ACTION_RELOAD_SERVICE",
+            parameters: {
+              reload_service: {
+                unit_name: unitName,
+              },
+            },
+            ttl_seconds: 300,
+          },
+          hostLabel,
+          "Queued reload order"
+        );
         return;
       }
 
@@ -4034,6 +4824,10 @@
       const inEditable = tag === "input" || tag === "textarea" || tag === "select";
 
       if (ev.key === "Escape") {
+        if (state.pendingSSHBlock) {
+          closeSSHGuardModal();
+          return;
+        }
         if (state.activeSheet) {
           closeAllSheets();
           return;

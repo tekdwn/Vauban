@@ -76,6 +76,10 @@ func TestEmbeddedDashboardAssetsAndZeroCDNInvariant(t *testing.T) {
 		"sheet-policy",
 		"sheet-task",
 		"toast-stack",
+		"control-mode-badge",
+		"ssh-guard-modal",
+		"bld-host-caps",
+		"bld-dispatch-btn",
 	} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("index.html missing expected reworked UI component %q", marker)
@@ -90,6 +94,15 @@ func TestEmbeddedDashboardAssetsAndZeroCDNInvariant(t *testing.T) {
 		"Missing HTTP Headers",
 		"Direct starfort fix",
 		"Host fix + starfort reload",
+		"Active control",
+		"Offline signing",
+		"Action dispatcher",
+		"Allow in policy",
+		"Block port now",
+		"Host is read-only",
+		"Not in host allowlist",
+		"/api/v1/admin/status",
+		"/api/v1/admin/remediations/dispatch",
 	} {
 		if !strings.Contains(rawJS, uxMarker) {
 			t.Fatalf("app.js missing expected plain-language UX label %q", uxMarker)

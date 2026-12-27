@@ -52,6 +52,32 @@
       </div>
     </div>
 
+    <!-- Port 22 SSH Lockout Safety Confirmation Modal -->
+    <div id="ssh-guard-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ssh-guard-title">
+      <div class="modal-card modal-card-warn">
+        <div class="modal-brand">
+          <span class="brand-emblem brand-emblem-lg brand-emblem-danger" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 9v4" />
+              <path d="M12 17h.01" />
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+            </svg>
+          </span>
+          <div>
+            <h2 id="ssh-guard-title">Confirm TCP/22 firewall block</h2>
+            <p class="modal-sub">Potential SSH lockout hazard</p>
+          </div>
+        </div>
+        <p id="ssh-guard-desc" class="modal-warn-copy">
+          Blocking inbound TCP/22 may immediately lock out SSH access to this host unless an out-of-band console or management allow rule is active.
+        </p>
+        <div class="modal-row-actions">
+          <button id="ssh-guard-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
+          <button id="ssh-guard-confirm-btn" type="button" class="btn btn-danger">Block TCP/22 anyway</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Top Control Bar -->
     <header class="topbar">
       <div class="brand">
@@ -64,7 +90,20 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <h1>Vauban</h1>
-            <span class="protocol-pill" title="Pull-only TLS 1.3 mTLS agents and offline Ed25519 task signing">
+            <span
+              id="control-mode-badge"
+              class="mode-pill mode-pill-offline"
+              title="Air-gapped mode: sign tasks locally with vauban-ctl"
+            >
+              <span id="control-mode-icon" class="mode-pill-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+              </span>
+              <span id="control-mode-text">Offline signing</span>
+            </span>
+            <span class="protocol-pill" title="Pull-only TLS 1.3 mTLS agents and Ed25519 task verification">
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="4" y="11" width="16" height="10" rx="2" />
                 <path d="M8 11V7a4 4 0 0 1 8 0v4" />
@@ -692,7 +731,7 @@
             </div>
           </div>
 
-          <!-- Offline vauban-ctl sign Command Builder -->
+          <!-- Dual-Mode Action Dispatcher / Offline Sign Builder -->
           <div class="card" id="sign-builder-card">
             <div class="card-head">
               <div class="card-title-icon">
@@ -700,9 +739,9 @@
                   <polyline points="4 17 10 11 4 5" />
                   <line x1="12" y1="19" x2="20" y2="19" />
                 </svg>
-                <h3>Offline sign builder</h3>
+                <h3 id="sign-builder-title">Offline sign builder</h3>
               </div>
-              <span class="status-chip status-neutral" title="Private Ed25519 signing keys stay strictly on your offline workstation">Key stays offline</span>
+              <span id="sign-builder-mode-chip" class="status-chip status-neutral" title="Private Ed25519 signing keys stay strictly on your offline workstation">Key stays offline</span>
             </div>
 
             <!-- Visual Key: Only 3 Compiled Starfort Actions -->
@@ -765,6 +804,8 @@
                 </label>
               </div>
 
+              <div id="bld-host-caps" class="host-caps-bar" aria-live="polite"></div>
+
               <!-- Firewall rule parameters -->
               <div id="bld-params-firewall" class="builder-params">
                 <div class="form-row-3">
@@ -824,7 +865,7 @@
                 </div>
               </div>
 
-              <div class="form-row-2">
+              <div id="bld-offline-opts" class="form-row-2">
                 <label>
                   <span>Key file</span>
                   <input id="bld-key-path" type="text" value="admin_ed25519.key" />
@@ -841,14 +882,20 @@
               <pre id="bld-preview" class="code-preview"></pre>
 
               <div class="builder-actions">
+                <button id="bld-dispatch-btn" type="button" class="btn btn-primary hidden">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z" />
+                  </svg>
+                  <span>Sign &amp; queue for starfort</span>
+                </button>
                 <button id="bld-copy-btn" type="button" class="btn btn-primary">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" />
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                   </svg>
-                  <span>Copy command</span>
+                  <span id="bld-copy-label">Copy command</span>
                 </button>
-                <button type="button" class="btn btn-secondary" data-open-sheet="sheet-task">Paste signed JSON</button>
+                <button id="bld-paste-json-btn" type="button" class="btn btn-secondary" data-open-sheet="sheet-task">Paste signed JSON</button>
               </div>
             </div>
           </div>
