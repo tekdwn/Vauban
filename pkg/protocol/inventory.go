@@ -18,6 +18,22 @@ type HostInventory struct {
 	Containers       []ContainerSummary           `json:"containers,omitempty"`
 	Packages         []InstalledPackage           `json:"packages,omitempty"`
 	Remediation      *HostRemediationCapabilities `json:"remediation,omitempty"`
+	Hardening        *HostHardeningPosture        `json:"hardening,omitempty"`
+}
+
+// SSHHardeningCheck captures effective sshd security directives reported by starfort.
+type SSHHardeningCheck struct {
+	PermitRootLogin        string `json:"permit_root_login,omitempty"`
+	PasswordAuthentication string `json:"password_authentication,omitempty"`
+}
+
+// HostHardeningPosture summarizes read-only local host hardening observations collected by starfort.
+type HostHardeningPosture struct {
+	SSHConfig               *SSHHardeningCheck `json:"ssh_config,omitempty"`
+	PendingSecurityUpdates  int                `json:"pending_security_updates,omitempty"`
+	FirewallActive          bool               `json:"firewall_active"`
+	FirewallBackendDetected string             `json:"firewall_backend_detected,omitempty"`
+	UnexpectedSUIDCount     int                `json:"unexpected_suid_count,omitempty"`
 }
 
 // HostRemediationCapabilities summarizes what a starfort host permits locally
@@ -149,6 +165,25 @@ func (inv *HostInventory) Validate() error {
 		}
 		if ContainsShellMetacharacters(inv.Remediation.PackageManager) {
 			return fmt.Errorf("%w in remediation.package_manager", ErrShellMetacharDetected)
+		}
+	}
+	if inv.Hardening != nil {
+		if inv.Hardening.PendingSecurityUpdates < 0 {
+			return fmt.Errorf("protocol: hardening.pending_security_updates cannot be negative")
+		}
+		if inv.Hardening.UnexpectedSUIDCount < 0 {
+			return fmt.Errorf("protocol: hardening.unexpected_suid_count cannot be negative")
+		}
+		if ContainsShellMetacharacters(inv.Hardening.FirewallBackendDetected) {
+			return fmt.Errorf("%w in hardening.firewall_backend_detected", ErrShellMetacharDetected)
+		}
+		if inv.Hardening.SSHConfig != nil {
+			if ContainsShellMetacharacters(inv.Hardening.SSHConfig.PermitRootLogin) {
+				return fmt.Errorf("%w in hardening.ssh_config.permit_root_login", ErrShellMetacharDetected)
+			}
+			if ContainsShellMetacharacters(inv.Hardening.SSHConfig.PasswordAuthentication) {
+				return fmt.Errorf("%w in hardening.ssh_config.password_authentication", ErrShellMetacharDetected)
+			}
 		}
 	}
 	return nil

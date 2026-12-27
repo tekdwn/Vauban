@@ -74,6 +74,16 @@ func TestHostInventoryValidate(t *testing.T) {
 				FirewallBackend:      "iptables",
 				PackageManager:       "apt",
 			},
+			Hardening: &HostHardeningPosture{
+				SSHConfig: &SSHHardeningCheck{
+					PermitRootLogin:        "no",
+					PasswordAuthentication: "no",
+				},
+				PendingSecurityUpdates:  2,
+				FirewallActive:          true,
+				FirewallBackendDetected: "iptables",
+				UnexpectedSUIDCount:     0,
+			},
 		}
 	}
 
@@ -164,6 +174,27 @@ func TestHostInventoryValidate(t *testing.T) {
 			},
 			wantErr: ErrShellMetacharDetected,
 		},
+		{
+			name: "shell metacharacter in hardening ssh permit_root_login",
+			mutate: func(inv *HostInventory) {
+				inv.Hardening.SSHConfig.PermitRootLogin = "no;id"
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "shell metacharacter in hardening firewall_backend_detected",
+			mutate: func(inv *HostInventory) {
+				inv.Hardening.FirewallBackendDetected = "nft|sh"
+			},
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "negative hardening pending_security_updates",
+			mutate: func(inv *HostInventory) {
+				inv.Hardening.PendingSecurityUpdates = -1
+			},
+			wantErr: errors.New("negative"),
+		},
 	}
 
 	for _, tc := range tests {
@@ -188,7 +219,7 @@ func TestHostInventoryValidate(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || !errors.Is(err, tc.wantErr) {
+			if err == nil || (!errors.Is(err, tc.wantErr) && !strings.Contains(err.Error(), tc.wantErr.Error())) {
 				t.Fatalf("Validate() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
 			}
 		})
@@ -211,6 +242,8 @@ func TestPerimeterAuditModelsValidate(t *testing.T) {
 				Ports:            []uint16{80, 443, 8443},
 				CheckTLS:         true,
 				CheckHTTPHeaders: true,
+				CheckHTTPPaths:   true,
+				CheckSSH:         true,
 				CreatedAt:        now,
 			},
 			wantErr: nil,
@@ -326,21 +359,51 @@ func TestPerimeterAuditModelsValidate(t *testing.T) {
 		},
 		HTTPFindings: []HTTPSecurityHeaderFindings{
 			{
-				Port:                443,
-				StatusCode:          200,
-				HSTS:                HeaderCheck{Present: true, Value: "max-age=63072000; includeSubDomains"},
-				CSP:                 HeaderCheck{Present: true, Value: "default-src 'self'"},
-				XFrameOptions:       HeaderCheck{Present: true, Value: "DENY"},
-				XContentTypeOptions: HeaderCheck{Present: true, Value: "nosniff"},
-				ReferrerPolicy:      HeaderCheck{Present: true, Value: "no-referrer"},
-				ServerBannerExposed: true,
-				ServerBanner:        "nginx/1.26.2",
+				Port:                    443,
+				StatusCode:              200,
+				HSTS:                    HeaderCheck{Present: true, Value: "max-age=63072000; includeSubDomains"},
+				CSP:                     HeaderCheck{Present: true, Value: "default-src 'self'"},
+				XFrameOptions:           HeaderCheck{Present: true, Value: "DENY"},
+				XContentTypeOptions:     HeaderCheck{Present: true, Value: "nosniff"},
+				ReferrerPolicy:          HeaderCheck{Present: true, Value: "no-referrer"},
+				ServerBannerExposed:     true,
+				ServerBanner:            "nginx/1.26.2",
+				CORSWildcardCredentials: true,
+				InsecureCookies:         []string{"sessionid"},
+				ExposedPaths: []ExposedPathFinding{
+					{Path: "/metrics", StatusCode: 200, Evidence: "# HELP process_cpu_seconds_total"},
+				},
+			},
+		},
+		SSHFindings: []SSHBannerMetadata{
+			{
+				Port:            22,
+				Banner:          "SSH-2.0-OpenSSH_10.0p2 Debian-7",
+				ProtocolVersion: "2.0",
 			},
 		},
 	}
 
 	if err := validReport.Validate(); err != nil {
 		t.Fatalf("valid PerimeterAuditReport failed Validate(): %v", err)
+	}
+
+	badPathReport := validReport
+	badPathReport.HTTPFindings = []HTTPSecurityHeaderFindings{
+		{
+			Port:         443,
+			StatusCode:   200,
+			ExposedPaths: []ExposedPathFinding{{Path: "metrics", StatusCode: 200}},
+		},
+	}
+	if err := badPathReport.Validate(); err == nil {
+		t.Fatalf("expected error for exposed path missing leading slash")
+	}
+
+	badSSHReport := validReport
+	badSSHReport.SSHFindings = []SSHBannerMetadata{{Port: 22, Banner: ""}}
+	if err := badSSHReport.Validate(); err == nil {
+		t.Fatalf("expected error for empty SSH banner")
 	}
 
 	badReport := validReport
@@ -421,6 +484,62 @@ func TestSignedRemediationTaskValidation(t *testing.T) {
 				},
 			}),
 			wantErr: nil,
+		},
+		{
+			name: "valid ACTION_REVOKE_FIREWALL_RULE IPv4",
+			task: baseTask(ActionRevokeFirewallRule, ActionParameters{
+				RevokeFirewallRule: &ApplyFirewallRuleParams{
+					Direction:  FirewallDirectionInbound,
+					Decision:   FirewallDecisionDeny,
+					Protocol:   ProtocolTCP,
+					SourceCIDR: "0.0.0.0/0",
+					Port:       9090,
+				},
+			}),
+			wantErr: nil,
+		},
+		{
+			name: "valid ACTION_MANAGE_SERVICE restart",
+			task: baseTask(ActionManageService, ActionParameters{
+				ManageService: &ManageServiceParams{
+					UnitName:  "vauban-demo-app.service",
+					Operation: ServiceOpRestart,
+				},
+			}),
+			wantErr: nil,
+		},
+		{
+			name: "rejects invalid ACTION_MANAGE_SERVICE operation",
+			task: baseTask(ActionManageService, ActionParameters{
+				ManageService: &ManageServiceParams{
+					UnitName:  "nginx.service",
+					Operation: ServiceOperation("enable"),
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
+		},
+		{
+			name: "rejects shell metacharacter in ACTION_MANAGE_SERVICE unit_name",
+			task: baseTask(ActionManageService, ActionParameters{
+				ManageService: &ManageServiceParams{
+					UnitName:  "nginx.service;id",
+					Operation: ServiceOpStop,
+				},
+			}),
+			wantErr: ErrShellMetacharDetected,
+		},
+		{
+			name: "rejects mismatched revoke_firewall_rule for apply action",
+			task: baseTask(ActionApplyFirewallRule, ActionParameters{
+				RevokeFirewallRule: &ApplyFirewallRuleParams{
+					Direction:  FirewallDirectionInbound,
+					Decision:   FirewallDecisionDeny,
+					Protocol:   ProtocolTCP,
+					SourceCIDR: "0.0.0.0/0",
+					Port:       9090,
+				},
+			}),
+			wantErr: ErrInvalidActionParams,
 		},
 		{
 			name: "rejects unknown uncompiled ActionType",
@@ -703,5 +822,76 @@ func TestControlModeAndDispatchRemediationRequestValidate(t *testing.T) {
 				t.Fatalf("DispatchRemediationRequest.Validate() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestPurpleTeamControlModelsValidate(t *testing.T) {
+	now := time.Date(2026, 12, 27, 21, 0, 0, 0, time.UTC)
+
+	sched := AuditSchedule{
+		ScheduleID:       "sched-01",
+		TargetHost:       "edge.vauban.example.com",
+		Ports:            []uint16{22, 80, 443},
+		IntervalSeconds:  300,
+		CheckTLS:         true,
+		CheckHTTPHeaders: true,
+		CheckHTTPPaths:   true,
+		CheckSSH:         true,
+		Enabled:          true,
+		CreatedAt:        now,
+	}
+	if err := sched.Validate(); err != nil {
+		t.Fatalf("valid AuditSchedule failed Validate(): %v", err)
+	}
+	badSched := sched
+	badSched.IntervalSeconds = 30
+	if err := badSched.Validate(); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp for short interval, got %v", err)
+	}
+	badSched = sched
+	badSched.IntervalSeconds = 90000
+	if err := badSched.Validate(); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp for >86400s interval, got %v", err)
+	}
+
+	wh := AlertWebhook{
+		WebhookID: "wh-01",
+		Name:      "Ops Discord",
+		URL:       "https://hooks.example.com/vauban",
+		Events:    []string{WebhookEventFindingOpened, WebhookEventCampaignCompleted},
+		Enabled:   true,
+		CreatedAt: now,
+	}
+	if err := wh.Validate(); err != nil {
+		t.Fatalf("valid AlertWebhook failed Validate(): %v", err)
+	}
+	badWH := wh
+	badWH.URL = "ftp://hooks.example.com/vauban"
+	if err := badWH.Validate(); err == nil {
+		t.Fatalf("expected error for non-http(s) webhook url")
+	}
+	badWH = wh
+	badWH.Events = []string{"unknown_event"}
+	if err := badWH.Validate(); err == nil {
+		t.Fatalf("expected error for invalid webhook event")
+	}
+	badWH = wh
+	badWH.Events = []string{WebhookEventFindingOpened, WebhookEventFindingOpened}
+	if err := badWH.Validate(); err == nil {
+		t.Fatalf("expected error for duplicate webhook event")
+	}
+
+	for _, tmpl := range []CampaignTemplate{
+		CampaignPerimeterExposureDrill,
+		CampaignTLSHardening,
+		CampaignSSHBastionAudit,
+		CampaignFullPurpleBaseline,
+	} {
+		if !tmpl.IsValid() {
+			t.Fatalf("expected template %q to be valid", tmpl)
+		}
+	}
+	if CampaignTemplate("bogus").IsValid() {
+		t.Fatalf("expected bogus campaign template to be invalid")
 	}
 }

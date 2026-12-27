@@ -16,6 +16,8 @@ type PerimeterAuditJob struct {
 	Ports            []uint16  `json:"ports"`
 	CheckTLS         bool      `json:"check_tls"`
 	CheckHTTPHeaders bool      `json:"check_http_headers"`
+	CheckHTTPPaths   bool      `json:"check_http_paths,omitempty"`
+	CheckSSH         bool      `json:"check_ssh,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 }
 
@@ -64,6 +66,21 @@ type PerimeterAuditReport struct {
 	PortResults       []PortReachability           `json:"port_results"`
 	TLSFindings       []TLSCertificateMetadata     `json:"tls_findings,omitempty"`
 	HTTPFindings      []HTTPSecurityHeaderFindings `json:"http_findings,omitempty"`
+	SSHFindings       []SSHBannerMetadata          `json:"ssh_findings,omitempty"`
+}
+
+// ExposedPathFinding records a passively discovered sensitive HTTP path on a reachable service.
+type ExposedPathFinding struct {
+	Path       string `json:"path"`
+	StatusCode int    `json:"status_code"`
+	Evidence   string `json:"evidence,omitempty"`
+}
+
+// SSHBannerMetadata records the server identification banner read during a passive SSH probe.
+type SSHBannerMetadata struct {
+	Port            uint16 `json:"port"`
+	Banner          string `json:"banner"`
+	ProtocolVersion string `json:"protocol_version,omitempty"`
 }
 
 // PortReachability records whether a TCP port on TargetHost accepted an external connection.
@@ -98,15 +115,18 @@ type HeaderCheck struct {
 // HTTPSecurityHeaderFindings captures passive HTTP response security header observations
 // and Server banner exposure for a reachable HTTP/HTTPS service.
 type HTTPSecurityHeaderFindings struct {
-	Port                uint16      `json:"port"`
-	StatusCode          int         `json:"status_code"`
-	HSTS                HeaderCheck `json:"hsts"`
-	CSP                 HeaderCheck `json:"csp"`
-	XFrameOptions       HeaderCheck `json:"x_frame_options"`
-	XContentTypeOptions HeaderCheck `json:"x_content_type_options"`
-	ReferrerPolicy      HeaderCheck `json:"referrer_policy"`
-	ServerBannerExposed bool        `json:"server_banner_exposed"`
-	ServerBanner        string      `json:"server_banner,omitempty"`
+	Port                    uint16               `json:"port"`
+	StatusCode              int                  `json:"status_code"`
+	HSTS                    HeaderCheck          `json:"hsts"`
+	CSP                     HeaderCheck          `json:"csp"`
+	XFrameOptions           HeaderCheck          `json:"x_frame_options"`
+	XContentTypeOptions     HeaderCheck          `json:"x_content_type_options"`
+	ReferrerPolicy          HeaderCheck          `json:"referrer_policy"`
+	ServerBannerExposed     bool                 `json:"server_banner_exposed"`
+	ServerBanner            string               `json:"server_banner,omitempty"`
+	CORSWildcardCredentials bool                 `json:"cors_wildcard_credentials,omitempty"`
+	InsecureCookies         []string             `json:"insecure_cookies,omitempty"`
+	ExposedPaths            []ExposedPathFinding `json:"exposed_paths,omitempty"`
 }
 
 // Validate verifies structural integrity of a PerimeterAuditReport.
@@ -154,6 +174,27 @@ func (r *PerimeterAuditReport) Validate() error {
 		}
 		if hf.ServerBannerExposed && hf.ServerBanner == "" {
 			return fmt.Errorf("protocol: http_findings[%d].server_banner required when server_banner_exposed is true", i)
+		}
+		for j, name := range hf.InsecureCookies {
+			if name == "" {
+				return fmt.Errorf("protocol: http_findings[%d].insecure_cookies[%d] cannot be empty", i, j)
+			}
+		}
+		for j, ep := range hf.ExposedPaths {
+			if ep.Path == "" || ep.Path[0] != '/' {
+				return fmt.Errorf("protocol: http_findings[%d].exposed_paths[%d].path=%q must start with '/'", i, j, ep.Path)
+			}
+			if ep.StatusCode < 100 || ep.StatusCode > 599 {
+				return fmt.Errorf("protocol: http_findings[%d].exposed_paths[%d].status_code=%d out of range", i, j, ep.StatusCode)
+			}
+		}
+	}
+	for i, sf := range r.SSHFindings {
+		if sf.Port == 0 {
+			return fmt.Errorf("%w: ssh_findings[%d].port=0", ErrInvalidPort, i)
+		}
+		if sf.Banner == "" {
+			return fmt.Errorf("protocol: ssh_findings[%d].banner is required", i)
 		}
 	}
 	return nil

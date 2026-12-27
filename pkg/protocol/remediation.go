@@ -13,15 +13,36 @@ import (
 type ActionType string
 
 const (
-	ActionReloadService     ActionType = "ACTION_RELOAD_SERVICE"
-	ActionUpdatePackage     ActionType = "ACTION_UPDATE_PACKAGE"
-	ActionApplyFirewallRule ActionType = "ACTION_APPLY_FIREWALL_RULE"
+	ActionReloadService      ActionType = "ACTION_RELOAD_SERVICE"
+	ActionUpdatePackage      ActionType = "ACTION_UPDATE_PACKAGE"
+	ActionApplyFirewallRule  ActionType = "ACTION_APPLY_FIREWALL_RULE"
+	ActionRevokeFirewallRule ActionType = "ACTION_REVOKE_FIREWALL_RULE"
+	ActionManageService      ActionType = "ACTION_MANAGE_SERVICE"
 )
 
 // IsValid reports whether a belongs to the compiled allowlist of starfort actions.
 func (a ActionType) IsValid() bool {
 	switch a {
-	case ActionReloadService, ActionUpdatePackage, ActionApplyFirewallRule:
+	case ActionReloadService, ActionUpdatePackage, ActionApplyFirewallRule, ActionRevokeFirewallRule, ActionManageService:
+		return true
+	default:
+		return false
+	}
+}
+
+// ServiceOperation enumerates allowed lifecycle operations for ACTION_MANAGE_SERVICE.
+type ServiceOperation string
+
+const (
+	ServiceOpReload  ServiceOperation = "reload"
+	ServiceOpRestart ServiceOperation = "restart"
+	ServiceOpStop    ServiceOperation = "stop"
+)
+
+// IsValid reports whether o is a supported ServiceOperation.
+func (o ServiceOperation) IsValid() bool {
+	switch o {
+	case ServiceOpReload, ServiceOpRestart, ServiceOpStop:
 		return true
 	default:
 		return false
@@ -138,31 +159,66 @@ func (p *ApplyFirewallRuleParams) Validate() error {
 	return nil
 }
 
+// ManageServiceParams holds strictly validated parameters for ACTION_MANAGE_SERVICE.
+type ManageServiceParams struct {
+	UnitName  string           `json:"unit_name"`
+	Operation ServiceOperation `json:"operation"`
+}
+
+// Validate enforces strict systemd unit naming and a closed service operation enum.
+func (p *ManageServiceParams) Validate() error {
+	if p == nil {
+		return fmt.Errorf("%w: manage_service parameters required", ErrInvalidActionParams)
+	}
+	if ContainsShellMetacharacters(p.UnitName) {
+		return fmt.Errorf("%w in manage_service.unit_name", ErrShellMetacharDetected)
+	}
+	if !reSystemdUnit.MatchString(p.UnitName) {
+		return fmt.Errorf("%w: invalid unit_name %q", ErrInvalidActionParams, p.UnitName)
+	}
+	if !p.Operation.IsValid() {
+		return fmt.Errorf("%w: invalid service operation %q", ErrInvalidActionParams, p.Operation)
+	}
+	return nil
+}
+
 // ActionParameters is a tagged parameter union matching exactly one ActionType.
 type ActionParameters struct {
-	ReloadService     *ReloadServiceParams     `json:"reload_service,omitempty"`
-	UpdatePackage     *UpdatePackageParams     `json:"update_package,omitempty"`
-	ApplyFirewallRule *ApplyFirewallRuleParams `json:"apply_firewall_rule,omitempty"`
+	ReloadService      *ReloadServiceParams     `json:"reload_service,omitempty"`
+	UpdatePackage      *UpdatePackageParams     `json:"update_package,omitempty"`
+	ApplyFirewallRule  *ApplyFirewallRuleParams `json:"apply_firewall_rule,omitempty"`
+	RevokeFirewallRule *ApplyFirewallRuleParams `json:"revoke_firewall_rule,omitempty"`
+	ManageService      *ManageServiceParams     `json:"manage_service,omitempty"`
 }
 
 // ValidateFor verifies that exactly the parameter struct corresponding to action is populated and valid.
 func (ap ActionParameters) ValidateFor(action ActionType) error {
 	switch action {
 	case ActionReloadService:
-		if ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil {
+		if ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil || ap.RevokeFirewallRule != nil || ap.ManageService != nil {
 			return fmt.Errorf("%w: unexpected non-reload_service fields populated", ErrInvalidActionParams)
 		}
 		return ap.ReloadService.Validate()
 	case ActionUpdatePackage:
-		if ap.ReloadService != nil || ap.ApplyFirewallRule != nil {
+		if ap.ReloadService != nil || ap.ApplyFirewallRule != nil || ap.RevokeFirewallRule != nil || ap.ManageService != nil {
 			return fmt.Errorf("%w: unexpected non-update_package fields populated", ErrInvalidActionParams)
 		}
 		return ap.UpdatePackage.Validate()
 	case ActionApplyFirewallRule:
-		if ap.ReloadService != nil || ap.UpdatePackage != nil {
+		if ap.ReloadService != nil || ap.UpdatePackage != nil || ap.RevokeFirewallRule != nil || ap.ManageService != nil {
 			return fmt.Errorf("%w: unexpected non-apply_firewall_rule fields populated", ErrInvalidActionParams)
 		}
 		return ap.ApplyFirewallRule.Validate()
+	case ActionRevokeFirewallRule:
+		if ap.ReloadService != nil || ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil || ap.ManageService != nil {
+			return fmt.Errorf("%w: unexpected non-revoke_firewall_rule fields populated", ErrInvalidActionParams)
+		}
+		return ap.RevokeFirewallRule.Validate()
+	case ActionManageService:
+		if ap.ReloadService != nil || ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil || ap.RevokeFirewallRule != nil {
+			return fmt.Errorf("%w: unexpected non-manage_service fields populated", ErrInvalidActionParams)
+		}
+		return ap.ManageService.Validate()
 	default:
 		return fmt.Errorf("%w: %q", ErrInvalidActionType, action)
 	}

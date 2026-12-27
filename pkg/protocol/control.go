@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -228,4 +230,190 @@ func (r *DispatchRemediationRequest) Validate() error {
 		return fmt.Errorf("%w: ttl_seconds must be between 60 and 900 (got %d)", ErrInvalidTimestamp, r.TTLSeconds)
 	}
 	return nil
+}
+
+// AuditSchedule defines a recurring sapper perimeter audit executed by vauban-server.
+type AuditSchedule struct {
+	ScheduleID       string     `json:"schedule_id"`
+	TargetHost       string     `json:"target_host"`
+	Ports            []uint16   `json:"ports"`
+	IntervalSeconds  int        `json:"interval_seconds"`
+	CheckTLS         bool       `json:"check_tls"`
+	CheckHTTPHeaders bool       `json:"check_http_headers"`
+	CheckHTTPPaths   bool       `json:"check_http_paths,omitempty"`
+	CheckSSH         bool       `json:"check_ssh,omitempty"`
+	Enabled          bool       `json:"enabled"`
+	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+// Validate checks identifiers, target host, port list, interval bounds (60..86400s), and timestamps.
+func (s *AuditSchedule) Validate() error {
+	if s == nil {
+		return fmt.Errorf("%w: nil AuditSchedule", ErrInvalidIdentifier)
+	}
+	if err := validateIdentifier("schedule_id", s.ScheduleID); err != nil {
+		return err
+	}
+	if err := validateTargetHost(s.TargetHost); err != nil {
+		return err
+	}
+	if len(s.Ports) == 0 {
+		return fmt.Errorf("%w: at least one port is required", ErrInvalidPort)
+	}
+	if len(s.Ports) > MaxPortsPerAuditJob {
+		return fmt.Errorf("%w: ports count %d exceeds maximum %d", ErrInvalidPort, len(s.Ports), MaxPortsPerAuditJob)
+	}
+	seen := make(map[uint16]struct{}, len(s.Ports))
+	for i, port := range s.Ports {
+		if port == 0 {
+			return fmt.Errorf("%w: ports[%d]=0", ErrInvalidPort, i)
+		}
+		if _, dup := seen[port]; dup {
+			return fmt.Errorf("%w: duplicate port %d", ErrInvalidPort, port)
+		}
+		seen[port] = struct{}{}
+	}
+	if s.IntervalSeconds < 60 || s.IntervalSeconds > 86400 {
+		return fmt.Errorf("%w: interval_seconds must be between 60 and 86400 (got %d)", ErrInvalidTimestamp, s.IntervalSeconds)
+	}
+	if s.CreatedAt.IsZero() {
+		return fmt.Errorf("%w: created_at is required", ErrInvalidTimestamp)
+	}
+	return nil
+}
+
+// Supported AlertWebhook event names.
+const (
+	WebhookEventFindingOpened        = "finding_opened"
+	WebhookEventFindingResolved      = "finding_resolved"
+	WebhookEventRemediationCompleted = "remediation_completed"
+	WebhookEventCampaignCompleted    = "campaign_completed"
+)
+
+// IsValidWebhookEvent reports whether event belongs to the supported alert webhook event set.
+func IsValidWebhookEvent(event string) bool {
+	switch event {
+	case WebhookEventFindingOpened, WebhookEventFindingResolved, WebhookEventRemediationCompleted, WebhookEventCampaignCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
+// AlertWebhook configures an outbound webhook endpoint for security lifecycle events.
+// Secret is accepted on write and never serialized back on read; HasSecret indicates configuration.
+type AlertWebhook struct {
+	WebhookID  string     `json:"webhook_id"`
+	Name       string     `json:"name"`
+	URL        string     `json:"url"`
+	Secret     string     `json:"secret,omitempty"`
+	HasSecret  bool       `json:"has_secret"`
+	Events     []string   `json:"events"`
+	Enabled    bool       `json:"enabled"`
+	LastStatus string     `json:"last_status,omitempty"`
+	LastSentAt *time.Time `json:"last_sent_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// Validate checks webhook identifier, name, HTTP/HTTPS URL, subscribed events, and timestamp.
+func (w *AlertWebhook) Validate() error {
+	if w == nil {
+		return fmt.Errorf("%w: nil AlertWebhook", ErrInvalidIdentifier)
+	}
+	if err := validateIdentifier("webhook_id", w.WebhookID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(w.Name) == "" || len(w.Name) > 128 {
+		return fmt.Errorf("%w: webhook name must be 1..128 bytes", ErrInvalidIdentifier)
+	}
+	for i := 0; i < len(w.Name); i++ {
+		if w.Name[i] < 0x20 || w.Name[i] == 0x7f {
+			return fmt.Errorf("%w in webhook name", ErrShellMetacharDetected)
+		}
+	}
+	if w.URL == "" || strings.ContainsAny(w.URL, " \t\r\n") {
+		return fmt.Errorf("protocol: invalid webhook url")
+	}
+	u, err := url.Parse(w.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("protocol: webhook url must be a valid http or https URL")
+	}
+	if len(w.Events) == 0 {
+		return fmt.Errorf("protocol: at least one webhook event is required")
+	}
+	seen := make(map[string]struct{}, len(w.Events))
+	for i, ev := range w.Events {
+		if !IsValidWebhookEvent(ev) {
+			return fmt.Errorf("protocol: events[%d]=%q is not a valid webhook event", i, ev)
+		}
+		if _, dup := seen[ev]; dup {
+			return fmt.Errorf("protocol: duplicate webhook event %q", ev)
+		}
+		seen[ev] = struct{}{}
+	}
+	if w.CreatedAt.IsZero() {
+		return fmt.Errorf("%w: created_at is required", ErrInvalidTimestamp)
+	}
+	return nil
+}
+
+// CampaignTemplate enumerates repeatable Purple Team exercise playbooks.
+type CampaignTemplate string
+
+const (
+	CampaignPerimeterExposureDrill CampaignTemplate = "perimeter_exposure_drill"
+	CampaignTLSHardening           CampaignTemplate = "tls_http_hardening"
+	CampaignSSHBastionAudit        CampaignTemplate = "ssh_bastion_audit"
+	CampaignFullPurpleBaseline     CampaignTemplate = "full_purple_baseline"
+)
+
+// IsValid reports whether t is a supported CampaignTemplate.
+func (t CampaignTemplate) IsValid() bool {
+	switch t {
+	case CampaignPerimeterExposureDrill, CampaignTLSHardening, CampaignSSHBastionAudit, CampaignFullPurpleBaseline:
+		return true
+	default:
+		return false
+	}
+}
+
+// CampaignCheckItem records one Red or Blue evaluation check inside a PurpleCampaign scorecard.
+type CampaignCheckItem struct {
+	ID       string `json:"id"`
+	Team     string `json:"team"` // "red" or "blue"
+	Name     string `json:"name"`
+	Passed   bool   `json:"passed"`
+	Severity string `json:"severity,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// PurpleCampaign tracks a scoped Red-vs-Blue exercise run and its correlated scorecard.
+type PurpleCampaign struct {
+	CampaignID  string              `json:"campaign_id"`
+	Name        string              `json:"name"`
+	Template    CampaignTemplate    `json:"template"`
+	TargetHost  string              `json:"target_host"`
+	AgentID     string              `json:"agent_id,omitempty"`
+	Ports       []uint16            `json:"ports,omitempty"`
+	JobID       string              `json:"job_id,omitempty"`
+	Status      string              `json:"status"` // "running", "completed", "failed"
+	Score       int                 `json:"score"`
+	Checks      []CampaignCheckItem `json:"checks,omitempty"`
+	StartedAt   time.Time           `json:"started_at"`
+	CompletedAt *time.Time          `json:"completed_at,omitempty"`
+}
+
+// ControlPlaneEvent is broadcast over the admin SSE stream (GET /api/v1/admin/events)
+// to drive real-time UI updates and topology animations.
+type ControlPlaneEvent struct {
+	Type       string    `json:"type"`
+	Timestamp  time.Time `json:"timestamp"`
+	AgentID    string    `json:"agent_id,omitempty"`
+	TargetHost string    `json:"target_host,omitempty"`
+	TaskID     string    `json:"task_id,omitempty"`
+	JobID      string    `json:"job_id,omitempty"`
+	CampaignID string    `json:"campaign_id,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
 }
