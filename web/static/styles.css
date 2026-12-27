@@ -1678,7 +1678,7 @@ textarea:focus {
 
 .remediation-grid {
   display: grid;
-  grid-template-columns: 1.35fr 1fr;
+  grid-template-columns: 1fr;
   gap: 28px;
   margin-bottom: 28px;
   align-items: start;

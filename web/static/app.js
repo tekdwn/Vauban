@@ -1175,7 +1175,7 @@
           summaryPorts: null,
           label: ":" + lp.port + " local",
           dx: 0,
-          dy: 82 + idx * 25,
+          dy: 94 + idx * 26,
         };
       });
       if (hiddenLoopCount > 0) {
@@ -1187,7 +1187,7 @@
           summaryPorts: entry.loopbackPorts,
           label: "+" + hiddenLoopCount + " loopback",
           dx: 0,
-          dy: 82 + shownLoops.length * 25,
+          dy: 94 + shownLoops.length * 26,
         });
       }
 
@@ -1210,7 +1210,7 @@
   }
 
   function pullSapperCurveD(sapper, bastion) {
-    const sx = sapper.x + 68;
+    const sx = sapper.x + 104;
     const sy = sapper.y;
     const tx = bastion.x - 58;
     const ty = bastion.y;
@@ -1335,8 +1335,8 @@
     let maxY = graph.bastion.y + 100;
 
     graph.sappers.forEach(function (s) {
-      minX = Math.min(minX, s.x - 85);
-      maxX = Math.max(maxX, s.x + 85);
+      minX = Math.min(minX, s.x - 122);
+      maxX = Math.max(maxX, s.x + 122);
       minY = Math.min(minY, s.y - 75);
       maxY = Math.max(maxY, s.y + 85);
     });
@@ -1441,7 +1441,7 @@
       const d = pullSapperCurveD(sap, graph.bastion);
       const cls = sap.placeholder ? "edge-pull-idle" : "edge-pull";
       const marker = sap.placeholder ? "" : ' marker-end="url(#arrow-pull)"';
-      const midX = ((sap.x + 68 + graph.bastion.x - 58) / 2).toFixed(1);
+      const midX = ((sap.x + 104 + graph.bastion.x - 58) / 2).toFixed(1);
       const midY = ((sap.y + graph.bastion.y) / 2).toFixed(1);
 
       edgeParts.push(
@@ -1572,19 +1572,19 @@
           "<title>" +
           esc(sap.agentId) +
           " — External perimeter auditor (drag to move, click to inspect)</title>" +
-          '<rect class="node-shell" x="-68" y="-28" width="136" height="56" rx="28" />' +
-          '<g transform="translate(-52, -11)" stroke="#38BDF8" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round">' +
+          '<rect class="node-shell" x="-104" y="-28" width="208" height="56" rx="28" />' +
+          '<g transform="translate(-88, -11)" stroke="#38BDF8" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round">' +
           '<circle cx="11" cy="11" r="8.5" /><circle cx="11" cy="11" r="4" /><path d="M11 11 16.8 5.2" />' +
           "</g>" +
-          '<text class="node-title" x="14" y="-3" text-anchor="middle">' +
-          esc(trunc(sap.agentId, 13)) +
+          '<text class="node-title" x="-56" y="-3" text-anchor="start">' +
+          esc(trunc(sap.agentId, 18)) +
           "</text>" +
-          '<text class="node-caption" x="14" y="13" text-anchor="middle">' +
+          '<text class="node-caption" x="-56" y="13" text-anchor="start">' +
           esc(subText) +
           "</text>" +
           '<circle class="' +
           hbClass +
-          '" cx="54" cy="-18" r="4.8" />' +
+          '" cx="88" cy="-18" r="4.8" />' +
           "</g>"
       );
     });
@@ -1831,7 +1831,7 @@
       }
       const tagEl = $("tag-pull-" + sap.id);
       if (tagEl) {
-        const mx = ((sap.x + 68 + graph.bastion.x - 58) / 2).toFixed(1);
+        const mx = ((sap.x + 104 + graph.bastion.x - 58) / 2).toFixed(1);
         const my = ((sap.y + graph.bastion.y) / 2).toFixed(1);
         tagEl.setAttribute("transform", "translate(" + mx + ", " + my + ")");
       }
