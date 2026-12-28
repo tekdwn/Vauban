@@ -459,6 +459,29 @@ func TestMergedPerPortReportsHistorySchedulesWebhooksAndCampaigns(t *testing.T) 
 		t.Fatalf("expected ErrNotFound deleting missing schedule, got %v", err)
 	}
 
+	// Dynamic sync_from_inventory schedule with empty Ports round-trips cleanly.
+	schedDyn := protocol.AuditSchedule{
+		ScheduleID:        "sched-dyn-1",
+		AgentID:           "starfort-app-01",
+		SyncFromInventory: true,
+		TargetHost:        "purple.vauban.example.com",
+		Ports:             nil,
+		IntervalSeconds:   300,
+		CheckTLS:          true,
+		Enabled:           true,
+		CreatedAt:         base,
+	}
+	if err := st.UpsertAuditSchedule(ctx, schedDyn); err != nil {
+		t.Fatalf("UpsertAuditSchedule schedDyn: %v", err)
+	}
+	gotDyn, err := st.GetAuditSchedule(ctx, "sched-dyn-1")
+	if err != nil {
+		t.Fatalf("GetAuditSchedule schedDyn: %v", err)
+	}
+	if gotDyn.AgentID != "starfort-app-01" || !gotDyn.SyncFromInventory || len(gotDyn.Ports) != 0 {
+		t.Fatalf("unexpected dynamic schedule round-trip: %+v", gotDyn)
+	}
+
 	// 3. AlertWebhooks secret redaction invariants.
 	wh := protocol.AlertWebhook{
 		WebhookID: "wh-sec-1",

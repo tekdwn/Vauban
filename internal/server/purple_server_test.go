@@ -333,6 +333,87 @@ func TestSchedulesCRUDAndBackgroundSchedulerTick(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("DELETE /api/v1/admin/schedules/{id} got %d: %s", status, string(body))
 	}
+
+	// 5. Dynamic sync_from_inventory schedule tracks newly opened ports automatically.
+	now := time.Now().UTC()
+	status, body = doJSONRequest(t, h.adminHTTP, http.MethodPut, h.adminBaseURL+"/api/v1/admin/policies", h.adminToken, protocol.HostExposurePolicy{
+		AgentID:             "starfort-01",
+		ExternalTargets:     []string{"dyn.vauban.example.com"},
+		IntendedPublicPorts: []uint16{443},
+		UpdatedAt:           now,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PUT /api/v1/admin/policies got %d: %s", status, string(body))
+	}
+	status, body = doJSONRequest(t, h.starfortHTTP, http.MethodPost, h.agentBaseURL+"/api/v1/starfort/inventory", "", protocol.HostInventory{
+		AgentID:     "starfort-01",
+		Hostname:    "dyn-01.internal",
+		CollectedAt: now,
+		OS:          protocol.OSMetadata{Family: "linux", Architecture: "amd64"},
+		ListeningSockets: []protocol.ListeningSocket{
+			{Protocol: protocol.ProtocolTCP, LocalAddress: "0.0.0.0", Port: 22},
+			{Protocol: protocol.ProtocolTCP, LocalAddress: "127.0.0.1", Port: 5432},
+			{Protocol: protocol.ProtocolTCP, LocalAddress: "::", Port: 6379},
+		},
+	})
+	if status != http.StatusAccepted && status != http.StatusOK {
+		t.Fatalf("POST /api/v1/starfort/inventory got %d: %s", status, string(body))
+	}
+	past := now.Add(-1 * time.Second)
+	status, body = doJSONRequest(t, h.adminHTTP, http.MethodPost, h.adminBaseURL+"/api/v1/admin/schedules", h.adminToken, map[string]any{
+		"agent_id":            "starfort-01",
+		"sync_from_inventory": true,
+		"ports":               []int{8443}, // extra pinned port
+		"interval_seconds":    300,
+		"check_tls":           true,
+		"check_http_headers":  true,
+		"enabled":             true,
+		"next_run_at":         past.Format(time.RFC3339Nano),
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST dynamic schedule got %d: %s", status, string(body))
+	}
+	var dynSched protocol.AuditSchedule
+	if err := json.Unmarshal(body, &dynSched); err != nil {
+		t.Fatalf("unmarshal dynamic schedule: %v", err)
+	}
+	if dynSched.TargetHost != "dyn.vauban.example.com" || !dynSched.SyncFromInventory {
+		t.Fatalf("unexpected dynamic schedule: %+v", dynSched)
+	}
+	var dynJob *store.PerimeterJobRecord
+	dynDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dynDeadline) {
+		stCode, jobsBody := doJSONRequest(t, h.adminHTTP, http.MethodGet, h.adminBaseURL+"/api/v1/admin/jobs", h.adminToken, nil)
+		if stCode == http.StatusOK {
+			var resp struct {
+				Jobs []store.PerimeterJobRecord `json:"jobs"`
+			}
+			_ = json.Unmarshal(jobsBody, &resp)
+			for i := range resp.Jobs {
+				if resp.Jobs[i].Job.TargetHost == "dyn.vauban.example.com" {
+					dynJob = &resp.Jobs[i]
+					break
+				}
+			}
+		}
+		if dynJob != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if dynJob == nil {
+		t.Fatalf("expected dynamic schedule job to be enqueued")
+	}
+	// Expect union of non-loopback sockets (22, 6379) + policy (443) + pinned (8443), excluding loopback 5432.
+	wantPorts := []uint16{22, 443, 6379, 8443}
+	if len(dynJob.Job.Ports) != len(wantPorts) {
+		t.Fatalf("dynamic job ports = %v, want %v", dynJob.Job.Ports, wantPorts)
+	}
+	for i := range wantPorts {
+		if dynJob.Job.Ports[i] != wantPorts[i] {
+			t.Fatalf("dynamic job ports = %v, want %v", dynJob.Job.Ports, wantPorts)
+		}
+	}
 }
 
 func TestWebhooksSecretRedactionHMACAndCampaignScorecardExport(t *testing.T) {

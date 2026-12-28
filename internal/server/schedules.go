@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -15,18 +16,20 @@ import (
 const defaultSchedulerInterval = 15 * time.Second
 
 type scheduleWriteRequest struct {
-	ScheduleID       string     `json:"schedule_id,omitempty"`
-	TargetHost       string     `json:"target_host"`
-	Ports            []uint16   `json:"ports"`
-	IntervalSeconds  int        `json:"interval_seconds"`
-	CheckTLS         bool       `json:"check_tls"`
-	CheckHTTPHeaders bool       `json:"check_http_headers"`
-	CheckHTTPPaths   bool       `json:"check_http_paths,omitempty"`
-	CheckSSH         bool       `json:"check_ssh,omitempty"`
-	Enabled          *bool      `json:"enabled,omitempty"`
-	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
-	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at,omitempty"`
+	ScheduleID        string     `json:"schedule_id,omitempty"`
+	AgentID           string     `json:"agent_id,omitempty"`
+	SyncFromInventory *bool      `json:"sync_from_inventory,omitempty"`
+	TargetHost        string     `json:"target_host"`
+	Ports             []uint16   `json:"ports"`
+	IntervalSeconds   int        `json:"interval_seconds"`
+	CheckTLS          bool       `json:"check_tls"`
+	CheckHTTPHeaders  bool       `json:"check_http_headers"`
+	CheckHTTPPaths    bool       `json:"check_http_paths,omitempty"`
+	CheckSSH          bool       `json:"check_ssh,omitempty"`
+	Enabled           *bool      `json:"enabled,omitempty"`
+	LastRunAt         *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt         *time.Time `json:"next_run_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at,omitempty"`
 }
 
 func (cp *ControlPlane) startScheduler(ctx context.Context) {
@@ -70,10 +73,14 @@ func (cp *ControlPlane) RunSchedulerTick(ctx context.Context) (int, error) {
 		if err != nil {
 			return triggered, err
 		}
+		ports := slices.Clone(sched.Ports)
+		if sched.SyncFromInventory {
+			ports = cp.resolveDynamicSchedulePorts(ctx, sched)
+		}
 		job := protocol.PerimeterAuditJob{
 			JobID:            jobID,
 			TargetHost:       sched.TargetHost,
-			Ports:            slices.Clone(sched.Ports),
+			Ports:            ports,
 			CheckTLS:         sched.CheckTLS,
 			CheckHTTPHeaders: sched.CheckHTTPHeaders,
 			CheckHTTPPaths:   sched.CheckHTTPPaths,
@@ -96,12 +103,61 @@ func (cp *ControlPlane) RunSchedulerTick(ctx context.Context) (int, error) {
 		cp.publishEvent(protocol.ControlPlaneEvent{
 			Type:       EventScheduleTriggered,
 			Timestamp:  now,
+			AgentID:    sched.AgentID,
 			TargetHost: sched.TargetHost,
 			JobID:      job.JobID,
 			Detail:     sched.ScheduleID,
 		})
 	}
 	return triggered, nil
+}
+
+func (cp *ControlPlane) resolveDynamicSchedulePorts(ctx context.Context, sched protocol.AuditSchedule) []uint16 {
+	portSet := make(map[uint16]struct{})
+	for _, p := range sched.Ports {
+		if p != 0 {
+			portSet[p] = struct{}{}
+		}
+	}
+	if sched.AgentID != "" {
+		if inv, err := cp.store.GetHostInventory(ctx, sched.AgentID); err == nil && inv != nil {
+			for _, sock := range inv.ListeningSockets {
+				if sock.Protocol != protocol.ProtocolTCP || sock.Port == 0 {
+					continue
+				}
+				if addr, pErr := netip.ParseAddr(sock.LocalAddress); pErr == nil && addr.IsLoopback() {
+					continue
+				}
+				portSet[sock.Port] = struct{}{}
+			}
+		}
+		if policies, err := cp.store.ListHostPolicies(ctx); err == nil {
+			for _, pol := range policies {
+				if pol.AgentID == sched.AgentID {
+					for _, p := range pol.IntendedPublicPorts {
+						if p != 0 {
+							portSet[p] = struct{}{}
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	if len(portSet) == 0 {
+		portSet[22] = struct{}{}
+		portSet[80] = struct{}{}
+		portSet[443] = struct{}{}
+	}
+	ports := make([]uint16, 0, len(portSet))
+	for p := range portSet {
+		ports = append(ports, p)
+	}
+	slices.Sort(ports)
+	if len(ports) > protocol.MaxPortsPerAuditJob {
+		ports = ports[:protocol.MaxPortsPerAuditJob]
+	}
+	return ports
 }
 
 func (cp *ControlPlane) handleAdminListSchedules(w http.ResponseWriter, r *http.Request) {
@@ -148,19 +204,42 @@ func (cp *ControlPlane) handleAdminCreateSchedule(w http.ResponseWriter, r *http
 		nextRunAt = &t
 	}
 
+	agentID := strings.TrimSpace(req.AgentID)
+	syncFromInv := false
+	if req.SyncFromInventory != nil {
+		syncFromInv = *req.SyncFromInventory
+	}
+	targetHost := strings.TrimSpace(req.TargetHost)
+	if targetHost == "" && agentID != "" {
+		if policies, err := cp.store.ListHostPolicies(r.Context()); err == nil {
+			for _, pol := range policies {
+				if pol.AgentID == agentID && len(pol.ExternalTargets) > 0 {
+					targetHost = strings.TrimSpace(pol.ExternalTargets[0])
+					break
+				}
+			}
+		}
+	}
+	ports := req.Ports
+	if ports == nil {
+		ports = []uint16{}
+	}
+
 	sched := protocol.AuditSchedule{
-		ScheduleID:       schedID,
-		TargetHost:       strings.TrimSpace(req.TargetHost),
-		Ports:            req.Ports,
-		IntervalSeconds:  req.IntervalSeconds,
-		CheckTLS:         req.CheckTLS,
-		CheckHTTPHeaders: req.CheckHTTPHeaders,
-		CheckHTTPPaths:   req.CheckHTTPPaths,
-		CheckSSH:         req.CheckSSH,
-		Enabled:          enabled,
-		LastRunAt:        req.LastRunAt,
-		NextRunAt:        nextRunAt,
-		CreatedAt:        createdAt,
+		ScheduleID:        schedID,
+		AgentID:           agentID,
+		SyncFromInventory: syncFromInv,
+		TargetHost:        targetHost,
+		Ports:             ports,
+		IntervalSeconds:   req.IntervalSeconds,
+		CheckTLS:          req.CheckTLS,
+		CheckHTTPHeaders:  req.CheckHTTPHeaders,
+		CheckHTTPPaths:    req.CheckHTTPPaths,
+		CheckSSH:          req.CheckSSH,
+		Enabled:           enabled,
+		LastRunAt:         req.LastRunAt,
+		NextRunAt:         nextRunAt,
+		CreatedAt:         createdAt,
 	}
 	if err := sched.Validate(); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -224,14 +303,25 @@ func (cp *ControlPlane) handleAdminUpdateSchedule(w http.ResponseWriter, r *http
 	}
 	nextRunAt := req.NextRunAt
 	targetHost := strings.TrimSpace(req.TargetHost)
+	agentID := strings.TrimSpace(req.AgentID)
 	ports := req.Ports
 	intervalSeconds := req.IntervalSeconds
-	isPartialToggle := targetHost == "" && len(ports) == 0 && intervalSeconds == 0
+	isPartialToggle := targetHost == "" && len(ports) == 0 && intervalSeconds == 0 && agentID == "" && req.SyncFromInventory == nil
+	if agentID == "" && isPartialToggle {
+		agentID = existing.AgentID
+	}
+	syncFromInv := existing.SyncFromInventory
+	if req.SyncFromInventory != nil {
+		syncFromInv = *req.SyncFromInventory
+	}
 	if targetHost == "" {
 		targetHost = existing.TargetHost
 	}
-	if len(ports) == 0 {
+	if len(ports) == 0 && (isPartialToggle || !syncFromInv) {
 		ports = existing.Ports
+	}
+	if ports == nil {
+		ports = []uint16{}
 	}
 	if intervalSeconds == 0 {
 		intervalSeconds = existing.IntervalSeconds
@@ -252,18 +342,20 @@ func (cp *ControlPlane) handleAdminUpdateSchedule(w http.ResponseWriter, r *http
 	}
 
 	sched := protocol.AuditSchedule{
-		ScheduleID:       id,
-		TargetHost:       targetHost,
-		Ports:            ports,
-		IntervalSeconds:  intervalSeconds,
-		CheckTLS:         checkTLS,
-		CheckHTTPHeaders: checkHTTPHeaders,
-		CheckHTTPPaths:   checkHTTPPaths,
-		CheckSSH:         checkSSH,
-		Enabled:          enabled,
-		LastRunAt:        lastRunAt,
-		NextRunAt:        nextRunAt,
-		CreatedAt:        createdAt,
+		ScheduleID:        id,
+		AgentID:           agentID,
+		SyncFromInventory: syncFromInv,
+		TargetHost:        targetHost,
+		Ports:             ports,
+		IntervalSeconds:   intervalSeconds,
+		CheckTLS:          checkTLS,
+		CheckHTTPHeaders:  checkHTTPHeaders,
+		CheckHTTPPaths:    checkHTTPPaths,
+		CheckSSH:          checkSSH,
+		Enabled:           enabled,
+		LastRunAt:         lastRunAt,
+		NextRunAt:         nextRunAt,
+		CreatedAt:         createdAt,
 	}
 	if err := sched.Validate(); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())

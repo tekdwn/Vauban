@@ -233,19 +233,24 @@ func (r *DispatchRemediationRequest) Validate() error {
 }
 
 // AuditSchedule defines a recurring sapper perimeter audit executed by vauban-server.
+// When SyncFromInventory is true, AgentID must be set and the scheduler dynamically merges
+// all non-loopback listening TCP ports reported by that starfort agent (plus policy and any
+// extra pinned Ports) every time the schedule fires.
 type AuditSchedule struct {
-	ScheduleID       string     `json:"schedule_id"`
-	TargetHost       string     `json:"target_host"`
-	Ports            []uint16   `json:"ports"`
-	IntervalSeconds  int        `json:"interval_seconds"`
-	CheckTLS         bool       `json:"check_tls"`
-	CheckHTTPHeaders bool       `json:"check_http_headers"`
-	CheckHTTPPaths   bool       `json:"check_http_paths,omitempty"`
-	CheckSSH         bool       `json:"check_ssh,omitempty"`
-	Enabled          bool       `json:"enabled"`
-	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
-	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
+	ScheduleID        string     `json:"schedule_id"`
+	AgentID           string     `json:"agent_id,omitempty"`
+	SyncFromInventory bool       `json:"sync_from_inventory,omitempty"`
+	TargetHost        string     `json:"target_host"`
+	Ports             []uint16   `json:"ports"`
+	IntervalSeconds   int        `json:"interval_seconds"`
+	CheckTLS          bool       `json:"check_tls"`
+	CheckHTTPHeaders  bool       `json:"check_http_headers"`
+	CheckHTTPPaths    bool       `json:"check_http_paths,omitempty"`
+	CheckSSH          bool       `json:"check_ssh,omitempty"`
+	Enabled           bool       `json:"enabled"`
+	LastRunAt         *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt         *time.Time `json:"next_run_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 // Validate checks identifiers, target host, port list, interval bounds (60..86400s), and timestamps.
@@ -256,10 +261,18 @@ func (s *AuditSchedule) Validate() error {
 	if err := validateIdentifier("schedule_id", s.ScheduleID); err != nil {
 		return err
 	}
+	if s.AgentID != "" {
+		if err := validateIdentifier("agent_id", s.AgentID); err != nil {
+			return err
+		}
+	}
+	if s.SyncFromInventory && s.AgentID == "" {
+		return fmt.Errorf("%w: agent_id is required when sync_from_inventory is true", ErrInvalidIdentifier)
+	}
 	if err := validateTargetHost(s.TargetHost); err != nil {
 		return err
 	}
-	if len(s.Ports) == 0 {
+	if !s.SyncFromInventory && len(s.Ports) == 0 {
 		return fmt.Errorf("%w: at least one port is required", ErrInvalidPort)
 	}
 	if len(s.Ports) > MaxPortsPerAuditJob {

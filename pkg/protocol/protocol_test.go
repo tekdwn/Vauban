@@ -894,4 +894,28 @@ func TestPurpleTeamControlModelsValidate(t *testing.T) {
 	if CampaignTemplate("bogus").IsValid() {
 		t.Fatalf("expected bogus campaign template to be invalid")
 	}
+
+	dynSched := AuditSchedule{
+		ScheduleID:        "sched-dyn-01",
+		AgentID:           "starfort-web-01",
+		SyncFromInventory: true,
+		TargetHost:        "edge.vauban.example.com",
+		Ports:             nil,
+		IntervalSeconds:   300,
+		Enabled:           true,
+		CreatedAt:         now,
+	}
+	if err := dynSched.Validate(); err != nil {
+		t.Fatalf("valid dynamic AuditSchedule failed Validate(): %v", err)
+	}
+	badDyn := dynSched
+	badDyn.AgentID = ""
+	if err := badDyn.Validate(); !errors.Is(err, ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier when sync_from_inventory lacks agent_id, got %v", err)
+	}
+	badStatic := dynSched
+	badStatic.SyncFromInventory = false
+	if err := badStatic.Validate(); !errors.Is(err, ErrInvalidPort) {
+		t.Fatalf("expected ErrInvalidPort when static schedule has empty ports, got %v", err)
+	}
 }

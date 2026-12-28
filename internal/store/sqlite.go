@@ -244,18 +244,20 @@ CREATE TABLE IF NOT EXISTS revoked_certificates (
 );
 
 CREATE TABLE IF NOT EXISTS audit_schedules (
-	schedule_id        TEXT PRIMARY KEY,
-	target_host        TEXT NOT NULL,
-	ports_json         TEXT NOT NULL,
-	interval_seconds   INTEGER NOT NULL,
-	check_tls          INTEGER NOT NULL DEFAULT 0,
-	check_http_headers INTEGER NOT NULL DEFAULT 0,
-	check_http_paths   INTEGER NOT NULL DEFAULT 0,
-	check_ssh          INTEGER NOT NULL DEFAULT 0,
-	enabled            INTEGER NOT NULL DEFAULT 1,
-	last_run_at        TEXT NOT NULL DEFAULT '',
-	next_run_at        TEXT NOT NULL DEFAULT '',
-	created_at         TEXT NOT NULL
+	schedule_id         TEXT PRIMARY KEY,
+	agent_id            TEXT NOT NULL DEFAULT '',
+	sync_from_inventory INTEGER NOT NULL DEFAULT 0,
+	target_host         TEXT NOT NULL,
+	ports_json          TEXT NOT NULL,
+	interval_seconds    INTEGER NOT NULL,
+	check_tls           INTEGER NOT NULL DEFAULT 0,
+	check_http_headers  INTEGER NOT NULL DEFAULT 0,
+	check_http_paths    INTEGER NOT NULL DEFAULT 0,
+	check_ssh           INTEGER NOT NULL DEFAULT 0,
+	enabled             INTEGER NOT NULL DEFAULT 1,
+	last_run_at         TEXT NOT NULL DEFAULT '',
+	next_run_at         TEXT NOT NULL DEFAULT '',
+	created_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_schedules_due
 	ON audit_schedules(enabled, next_run_at);
@@ -291,6 +293,51 @@ CREATE INDEX IF NOT EXISTS idx_purple_campaigns_job_status
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
+	}
+	if err := s.migrateAuditSchedulesSchema(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) migrateAuditSchedulesSchema(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(audit_schedules)`)
+	if err != nil {
+		return fmt.Errorf("store: inspect audit_schedules schema: %w", err)
+	}
+	var hasAgentID, hasSyncFromInv bool
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: scan audit_schedules column info: %w", err)
+		}
+		switch name {
+		case "agent_id":
+			hasAgentID = true
+		case "sync_from_inventory":
+			hasSyncFromInv = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if !hasAgentID {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE audit_schedules ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("store: add audit_schedules.agent_id: %w", err)
+		}
+	}
+	if !hasSyncFromInv {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE audit_schedules ADD COLUMN sync_from_inventory INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("store: add audit_schedules.sync_from_inventory: %w", err)
+		}
 	}
 	return nil
 }
@@ -1489,7 +1536,11 @@ func (s *Store) UpsertAuditSchedule(ctx context.Context, sched protocol.AuditSch
 	if err := sched.Validate(); err != nil {
 		return err
 	}
-	portsJSON, err := json.Marshal(sched.Ports)
+	ports := sched.Ports
+	if ports == nil {
+		ports = []uint16{}
+	}
+	portsJSON, err := json.Marshal(ports)
 	if err != nil {
 		return fmt.Errorf("store: marshal schedule ports: %w", err)
 	}
@@ -1504,22 +1555,26 @@ func (s *Store) UpsertAuditSchedule(ctx context.Context, sched protocol.AuditSch
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO audit_schedules (
-			schedule_id, target_host, ports_json, interval_seconds,
+			schedule_id, agent_id, sync_from_inventory, target_host, ports_json, interval_seconds,
 			check_tls, check_http_headers, check_http_paths, check_ssh,
 			enabled, last_run_at, next_run_at, created_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(schedule_id) DO UPDATE SET
-		   target_host        = excluded.target_host,
-		   ports_json         = excluded.ports_json,
-		   interval_seconds   = excluded.interval_seconds,
-		   check_tls          = excluded.check_tls,
-		   check_http_headers = excluded.check_http_headers,
-		   check_http_paths   = excluded.check_http_paths,
-		   check_ssh          = excluded.check_ssh,
-		   enabled            = excluded.enabled,
-		   last_run_at        = excluded.last_run_at,
-		   next_run_at        = excluded.next_run_at`,
+		   agent_id            = excluded.agent_id,
+		   sync_from_inventory = excluded.sync_from_inventory,
+		   target_host         = excluded.target_host,
+		   ports_json          = excluded.ports_json,
+		   interval_seconds    = excluded.interval_seconds,
+		   check_tls           = excluded.check_tls,
+		   check_http_headers  = excluded.check_http_headers,
+		   check_http_paths    = excluded.check_http_paths,
+		   check_ssh           = excluded.check_ssh,
+		   enabled             = excluded.enabled,
+		   last_run_at         = excluded.last_run_at,
+		   next_run_at         = excluded.next_run_at`,
 		sched.ScheduleID,
+		sched.AgentID,
+		boolToInt(sched.SyncFromInventory),
 		sched.TargetHost,
 		string(portsJSON),
 		sched.IntervalSeconds,
@@ -1541,7 +1596,7 @@ func (s *Store) UpsertAuditSchedule(ctx context.Context, sched protocol.AuditSch
 // GetAuditSchedule retrieves a single AuditSchedule by scheduleID.
 func (s *Store) GetAuditSchedule(ctx context.Context, scheduleID string) (*protocol.AuditSchedule, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT schedule_id, target_host, ports_json, interval_seconds,
+		`SELECT schedule_id, agent_id, sync_from_inventory, target_host, ports_json, interval_seconds,
 		        check_tls, check_http_headers, check_http_paths, check_ssh,
 		        enabled, last_run_at, next_run_at, created_at
 		 FROM audit_schedules WHERE schedule_id = ?`,
@@ -1560,7 +1615,7 @@ func (s *Store) GetAuditSchedule(ctx context.Context, scheduleID string) (*proto
 // ListAuditSchedules returns all stored AuditSchedules ordered newest first.
 func (s *Store) ListAuditSchedules(ctx context.Context) ([]protocol.AuditSchedule, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT schedule_id, target_host, ports_json, interval_seconds,
+		`SELECT schedule_id, agent_id, sync_from_inventory, target_host, ports_json, interval_seconds,
 		        check_tls, check_http_headers, check_http_paths, check_ssh,
 		        enabled, last_run_at, next_run_at, created_at
 		 FROM audit_schedules ORDER BY created_at DESC, schedule_id ASC`,
@@ -1586,7 +1641,7 @@ func (s *Store) ListAuditSchedules(ctx context.Context) ([]protocol.AuditSchedul
 // (where '.' < 'Z' can invert fractional-second vs whole-second timestamps).
 func (s *Store) ListDueAuditSchedules(ctx context.Context, now time.Time) ([]protocol.AuditSchedule, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT schedule_id, target_host, ports_json, interval_seconds,
+		`SELECT schedule_id, agent_id, sync_from_inventory, target_host, ports_json, interval_seconds,
 		        check_tls, check_http_headers, check_http_paths, check_ssh,
 		        enabled, last_run_at, next_run_at, created_at
 		 FROM audit_schedules WHERE enabled = 1 ORDER BY created_at ASC, schedule_id ASC`,
@@ -1633,9 +1688,11 @@ type rowScanner interface {
 func scanAuditSchedule(sc rowScanner) (protocol.AuditSchedule, error) {
 	var sched protocol.AuditSchedule
 	var portsRaw, lastStr, nextStr, createdStr string
-	var chkTLS, chkHTTP, chkPaths, chkSSH, enabled int
+	var syncFromInv, chkTLS, chkHTTP, chkPaths, chkSSH, enabled int
 	if err := sc.Scan(
 		&sched.ScheduleID,
+		&sched.AgentID,
+		&syncFromInv,
 		&sched.TargetHost,
 		&portsRaw,
 		&sched.IntervalSeconds,
@@ -1653,6 +1710,10 @@ func scanAuditSchedule(sc rowScanner) (protocol.AuditSchedule, error) {
 	if err := json.Unmarshal([]byte(portsRaw), &sched.Ports); err != nil {
 		return protocol.AuditSchedule{}, fmt.Errorf("store: unmarshal schedule ports: %w", err)
 	}
+	if sched.Ports == nil {
+		sched.Ports = []uint16{}
+	}
+	sched.SyncFromInventory = syncFromInv != 0
 	sched.CheckTLS = chkTLS != 0
 	sched.CheckHTTPHeaders = chkHTTP != 0
 	sched.CheckHTTPPaths = chkPaths != 0
