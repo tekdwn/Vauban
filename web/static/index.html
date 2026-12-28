@@ -65,6 +65,7 @@
             <button type="button" class="tab" data-act="view" data-view="posture"><span data-icon="globe"></span><span class="tab-label">Endpoints</span></button>
             <button type="button" class="tab" data-act="view" data-view="remediation"><span data-icon="activity"></span><span class="tab-label">Orders</span><span id="tab-orders-count" class="count count-violet" hidden></span></button>
             <button type="button" class="tab" data-act="view" data-view="automation"><span data-icon="repeat"></span><span class="tab-label">Automation</span></button>
+            <button type="button" class="tab" data-act="view" data-view="enroll"><span data-icon="enroll"></span><span class="tab-label">Enroll</span></button>
             <button type="button" class="tab" data-act="view" data-view="access"><span data-icon="shield"></span><span class="tab-label">Access</span></button>
           </nav>
         </aside>
@@ -208,12 +209,17 @@
                 <span id="bld-mode" class="badge"></span>
               </header>
 
-              <div id="starfort-actions-key" class="action-cards action-cards-5" role="radiogroup" aria-label="Action">
+              <div id="starfort-actions-key" class="action-cards action-cards-8" role="radiogroup" aria-label="Action">
+                <span class="action-group">Host</span>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_APPLY_FIREWALL_RULE"><span data-icon="wall"></span><b>Firewall rule</b><span>Block or allow one port</span></button>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_REVOKE_FIREWALL_RULE"><span data-icon="undo"></span><b>Rollback firewall rule</b><span>Remove a rule Vauban applied</span></button>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_RELOAD_SERVICE"><span data-icon="reload"></span><b>Reload service</b><span>Apply changed config</span></button>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_MANAGE_SERVICE"><span data-icon="power"></span><b>Manage service</b><span>Reload, restart or stop</span></button>
                 <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_UPDATE_PACKAGE"><span data-icon="box"></span><b>Update package</b><span>Move to one version</span></button>
+                <span class="action-group">Kubernetes</span>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_K8S_ROLLOUT_RESTART"><span data-icon="repeat"></span><b>Rollout restart</b><span>Replace pods in turn</span></button>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_K8S_SCALE_WORKLOAD"><span data-icon="scale"></span><b>Scale / Isolate</b><span>Set replicas, or stop at 0</span></button>
+                <button type="button" class="action-card" role="radio" data-act="bld-action" data-action="ACTION_K8S_APPLY_NETWORK_POLICY"><span data-icon="shield"></span><b>NetworkPolicy</b><span>Cut traffic to pods</span></button>
               </div>
 
               <label class="field" for="bld-agent"><span>Machine</span><select id="bld-agent" class="input"></select></label>
@@ -242,6 +248,25 @@
                 <label class="field" for="bld-pkg"><span>Package</span><input id="bld-pkg" class="input mono" placeholder="openssl" spellcheck="false" autocapitalize="off" /></label>
                 <label class="field" for="bld-ver"><span>Target version</span><input id="bld-ver" class="input mono" placeholder="3.0.15-1" spellcheck="false" autocapitalize="off" /></label>
                 <div id="bld-pkg-chips" class="suggest span-2" role="group" aria-label="Packages this machine may update"></div>
+              </div>
+              <div id="bld-k8s" class="form-grid" hidden>
+                <div id="bld-wl-chips" class="suggest span-2" role="group" aria-label="Workloads in this cluster"></div>
+                <label id="bld-ns-field" class="field" for="bld-ns"><span>Namespace</span><input id="bld-ns" class="input mono" maxlength="63" placeholder="shop" spellcheck="false" autocapitalize="off" /></label>
+                <label class="field" for="bld-kind" data-k8s="workload"><span>Kind</span><select id="bld-kind" class="input"><option value="Deployment">Deployment</option><option value="StatefulSet">StatefulSet</option><option value="DaemonSet">DaemonSet</option></select></label>
+                <label id="bld-wl-field" class="field" for="bld-wl" data-k8s="workload"><span>Workload name</span><input id="bld-wl" class="input mono" maxlength="63" placeholder="web" spellcheck="false" autocapitalize="off" /></label>
+                <div class="field" data-k8s="scale">
+                  <label for="bld-replicas">Replicas, 0 to 100</label>
+                  <div class="with-presets"><input id="bld-replicas" class="input mono" inputmode="numeric" maxlength="3" value="0" />
+                    <div class="chips"><button type="button" class="chip chip-pick" data-act="bld-fill" data-field="replicas" data-value="0">0 (Isolate)</button><button type="button" class="chip chip-pick" data-act="bld-fill" data-field="replicas" data-value="1">1</button><button type="button" class="chip chip-pick" data-act="bld-fill" data-field="replicas" data-value="3">3</button></div></div>
+                </div>
+                <label class="field" for="bld-np" data-k8s="policy"><span>Policy name</span><input id="bld-np" class="input mono" maxlength="63" placeholder="vauban-isolate-web" spellcheck="false" autocapitalize="off" /></label>
+                <label class="field" for="bld-selkey" data-k8s="policy"><span>Pod label</span><input id="bld-selkey" class="input mono" maxlength="128" value="app" spellcheck="false" autocapitalize="off" /></label>
+                <label class="field" for="bld-selval" data-k8s="policy"><span>Label value</span><input id="bld-selval" class="input mono" maxlength="63" placeholder="web" spellcheck="false" autocapitalize="off" /></label>
+                <div class="span-2 np-denies" data-k8s="policy">
+                  <label class="check"><input id="bld-deny-in" type="checkbox" checked /><span>Deny ingress<small>Nothing can connect to these pods</small></span></label>
+                  <label class="check"><input id="bld-deny-out" type="checkbox" /><span>Deny egress<small>These pods cannot connect out, not even to DNS</small></span></label>
+                </div>
+                <p id="bld-np-hint" class="hint span-2" data-k8s="policy"></p>
               </div>
               <div class="form-grid">
                 <label class="field" for="bld-ttl"><span>Expires after</span><select id="bld-ttl" class="input"><option value="60">1 minute</option><option value="300" selected>5 minutes</option><option value="900">15 minutes</option></select></label>
@@ -281,6 +306,77 @@
               <button type="button" id="webhook-new" class="btn btn-sm" data-act="webhook-open"><span data-icon="plus"></span>New webhook</button>
             </header>
             <div id="webhooks-body"></div>
+          </section>
+        </section>
+
+        <!-- Enroll -->
+        <section id="view-enroll" class="view page" aria-labelledby="enroll-h" hidden>
+          <header class="page-head"><h1 id="enroll-h">Enroll</h1></header>
+          <div id="enroll-off" class="panel" hidden></div>
+
+          <form id="enroll-form" class="panel launcher" autocomplete="off" novalidate>
+            <header class="panel-head"><h2>Connect a machine with one command</h2></header>
+            <div class="field">
+              <span id="enr-platform-h">Where does it run?</span>
+              <div class="pick-cards pick-cards-3" role="radiogroup" aria-labelledby="enr-platform-h">
+                <button type="button" class="action-card" role="radio" data-act="enr-platform" data-platform="linux"><span data-icon="server"></span><b>Linux Server</b><span>A systemd service on one machine or a fleet</span></button>
+                <button type="button" class="action-card" role="radio" data-act="enr-platform" data-platform="kubernetes"><span data-icon="helm"></span><b>Kubernetes Cluster</b><span>A DaemonSet, one agent on every node</span></button>
+                <button type="button" class="action-card" role="radio" data-act="enr-platform" data-platform="docker"><span data-icon="box"></span><b>Docker</b><span>One container on a Docker host</span></button>
+              </div>
+            </div>
+            <div class="field">
+              <span id="enr-role-h">What should it do?</span>
+              <div class="pick-cards pick-cards-2" role="radiogroup" aria-labelledby="enr-role-h">
+                <button type="button" class="action-card" role="radio" data-act="enr-role" data-role="role:starfort"><span data-icon="shieldcheck"></span><b>starfort</b><span id="enr-starfort-sub">Defends a host from the inside</span></button>
+                <button type="button" class="action-card" role="radio" data-act="enr-role" data-role="role:sapper"><span data-icon="radar"></span><b>sapper</b><span id="enr-sapper-sub">Audits your perimeter from the outside</span></button>
+              </div>
+            </div>
+            <div class="launch-grid">
+              <label id="enr-cluster-field" class="field" for="enr-cluster" hidden><span>Cluster name, optional</span><input id="enr-cluster" class="input mono" maxlength="63" placeholder="prod-east" spellcheck="false" autocapitalize="off" /></label>
+              <label class="field" for="enr-prefix"><span>Agent ID prefix, optional</span><input id="enr-prefix" class="input mono" maxlength="64" placeholder="web" spellcheck="false" autocapitalize="off" /></label>
+              <label class="field" for="enr-ttl"><span>Token expires after</span><select id="enr-ttl" class="input"><option value="900">15 minutes</option><option value="3600" selected>1 hour</option><option value="21600">6 hours</option><option value="86400">24 hours</option></select></label>
+              <label class="field" for="enr-uses"><span>Can be used</span><select id="enr-uses" class="input"><option value="1" selected>Once · 1 machine</option><option value="10">10 times · small fleet</option><option value="25">25 times · medium fleet</option><option value="100">100 times · large fleet</option></select></label>
+            </div>
+            <div id="enr-mode-block" class="enr-block">
+              <div class="field">
+                <span id="enr-mode-h">Mode</span>
+                <div class="seg enr-mode" role="group" aria-labelledby="enr-mode-h">
+                  <button type="button" class="seg-btn" data-act="enr-mode" data-mode="read"><span data-icon="eye"></span>Read-only inventory</button>
+                  <button type="button" class="seg-btn" data-act="enr-mode" data-mode="active"><span data-icon="bolt"></span>Active remediation</button>
+                </div>
+              </div>
+              <p id="enr-mode-hint" class="hint"></p>
+              <div id="enr-allow-host" class="launch-grid" hidden>
+                <label class="field" for="enr-services"><span>Allowed services</span><input id="enr-services" class="input mono" placeholder="nginx.service, ssh.service" spellcheck="false" autocapitalize="off" /></label>
+                <label class="field" for="enr-fw"><span>Allowed firewall ports</span><input id="enr-fw" class="input mono" placeholder="80, 443, 8080" spellcheck="false" /></label>
+                <label class="field" for="enr-packages"><span>Allowed packages</span><input id="enr-packages" class="input mono" placeholder="nginx, openssl" spellcheck="false" autocapitalize="off" /></label>
+              </div>
+              <div id="enr-allow-k8s" class="launch-grid" hidden>
+                <label class="field" for="enr-namespaces"><span>Allowed Kubernetes namespaces</span><input id="enr-namespaces" class="input mono" placeholder="shop, staging" spellcheck="false" autocapitalize="off" /></label>
+              </div>
+            </div>
+            <details id="enr-policy" class="more">
+              <summary><span class="more-caret" data-icon="caret"></span><span id="enr-policy-h"></span></summary>
+              <div class="launch-grid">
+                <label class="field" for="enr-target"><span id="enr-target-label">External target</span><input id="enr-target" class="input mono" placeholder="www.example.com" spellcheck="false" autocapitalize="off" /></label>
+                <label id="enr-public-field" class="field" for="enr-public"><span>Intended public ports</span><input id="enr-public" class="input mono" placeholder="80, 443" spellcheck="false" /></label>
+              </div>
+              <p id="enr-policy-hint" class="hint"></p>
+            </details>
+            <p class="form-error" role="alert" hidden></p>
+            <div class="actions"><button id="enr-submit" type="submit" class="btn btn-primary"><span data-icon="terminal"></span>Generate install command</button></div>
+          </form>
+
+          <!-- Holds the one-time token: only signing out or "Done" clears it. -->
+          <section id="enroll-issued" class="panel issued" aria-labelledby="issued-h" hidden>
+            <header class="panel-head"><h2 id="issued-h" tabindex="-1"></h2><span class="badge tone-amber"><span data-icon="eye"></span>Shown once</span></header>
+            <div id="issued-body"></div>
+            <div id="issued-status" class="issued-status" role="status"></div>
+          </section>
+
+          <section class="panel" aria-labelledby="tokens-h">
+            <header class="panel-head"><h2 id="tokens-h">Enrollment tokens</h2></header>
+            <div id="tokens-body"></div>
           </section>
         </section>
 

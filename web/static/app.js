@@ -18,6 +18,12 @@
   const UPDATE = "ACTION_UPDATE_PACKAGE";
   const REVOKE = "ACTION_REVOKE_FIREWALL_RULE";
   const MANAGE = "ACTION_MANAGE_SERVICE";
+  const K8S_RESTART = "ACTION_K8S_ROLLOUT_RESTART";
+  const K8S_SCALE = "ACTION_K8S_SCALE_WORKLOAD";
+  const K8S_NETPOL = "ACTION_K8S_APPLY_NETWORK_POLICY";
+
+  const STARFORT = "role:starfort";
+  const SAPPER = "role:sapper";
 
   // Mirrors pkg/protocol/validation.go so a copied command is always shell-safe.
   const RE_IDENT = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,127}$/;
@@ -26,6 +32,9 @@
   const RE_VER = /^[0-9]([a-zA-Z0-9.+:~_-]{0,61}[a-zA-Z0-9])?$/;
   const RE_CIDR = /^[0-9a-fA-F:.]+\/[0-9]{1,3}$/;
   const RE_KEYPATH = /^[a-zA-Z0-9._/][a-zA-Z0-9._/-]{0,127}$/;
+  const RE_K8S_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+  const RE_LABEL_KEY = /^[a-zA-Z0-9]([a-zA-Z0-9._/-]{0,126}[a-zA-Z0-9])?$/;
+  const RE_LABEL_VALUE = /^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,61}[a-zA-Z0-9])?$/;
   const RE_SSH_UNIT = /^sshd?(@[^.]*)?\.(service|socket)$/;
   const RE_TARGET = /^[a-zA-Z0-9:]([a-zA-Z0-9.:-]{0,251}[a-zA-Z0-9:])?$/;
 
@@ -33,7 +42,7 @@
   const ONLINE_WINDOW_MS = 90000; // agents poll every 30s with 20% jitter
   const STALE_PULL_MS = 15 * 60000;
   const DAY = 86400000;
-  const VIEWS = ["topology", "findings", "campaigns", "posture", "remediation", "automation", "access"];
+  const VIEWS = ["topology", "findings", "campaigns", "posture", "remediation", "automation", "enroll", "access"];
 
   const ICON_PATHS = {
     logo: '<path d="M2.5 4.5h5.2L12 14.6l4.3-10.1h5.2L14.5 20.5h-5z"/>',
@@ -87,6 +96,12 @@
     map: '<path d="M10 13.5a4.5 4.5 0 0 0 6.5.5l3-3A4.5 4.5 0 0 0 13 4.5L11.5 6"/><path d="M14 10.5a4.5 4.5 0 0 0-6.5-.5l-3 3A4.5 4.5 0 0 0 11 19.5l1.5-1.5"/>',
   };
 
+  Object.assign(ICON_PATHS, {
+    enroll: '<path d="M13 20H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h14"/><rect x="3" y="4" width="18" height="9" rx="2"/><path d="M7 8.5h.01M11 8.5h6M7 16.5h.01M18.5 15.5v6M15.5 18.5h6"/>',
+    helm: '<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.5"/><path d="M12 2v8.5M12 13.5V22M2 12h8.5M13.5 12H22M4.9 4.9l6 6M13.1 13.1l6 6M19.1 4.9l-6 6M10.9 13.1l-6 6"/>',
+    scale: '<path d="M4 6.5h9M18.5 6.5H20M4 17.5h1.5M11 17.5h9"/><circle cx="15.75" cy="6.5" r="2.75"/><circle cx="8.25" cy="17.5" r="2.75"/>',
+  });
+
   // How each port verdict is named and drawn everywhere in the console.
   const PORT_KINDS = {
     exposure: { tone: "rose", icon: "alert", label: "Exposed", rank: 0 },
@@ -102,11 +117,23 @@
    * ---------------------------------------------------------------- */
 
   function emptyData() {
-    return { agents: [], inventories: [], policies: [], jobs: [], reports: [], findings: [], tasks: [], revocations: [], campaigns: [], schedules: [], webhooks: [] };
+    return { agents: [], inventories: [], policies: [], jobs: [], reports: [], findings: [], tasks: [], revocations: [], campaigns: [], schedules: [], webhooks: [], enroll_tokens: [] };
   }
 
   // Newer collections: a server without them answers 404, which must not break the sync.
-  const OPTIONAL = ["campaigns", "schedules", "webhooks"];
+  const OPTIONAL = ["campaigns", "schedules", "webhooks", "enroll_tokens"];
+  // Collections whose path or field is not simply their name.
+  const SOURCES = { enroll_tokens: { path: "enroll/tokens", field: "tokens" } };
+
+  // Enrollment can also be switched off on a server that knows about it. Losing that one
+  // page must not take the rest of the console down.
+  function isMissing(name, status) {
+    return OPTIONAL.indexOf(name) !== -1 && (status === 404 || (name === "enroll_tokens" && (status === 501 || status === 503)));
+  }
+
+  function newEnroll() {
+    return { platform: "linux", role: STARFORT, readOnly: true, usesTouched: false };
+  }
 
   const state = {
     token: "",
@@ -146,6 +173,9 @@
     allUnits: false,
     searchIndex: 0,
     searchHits: [],
+    k8sQuery: "",
+    enroll: newEnroll(),
+    issued: null, // the token just created: { token, command, copied, joined: [{ id, at }] }
   };
 
   const canvas = {
@@ -334,14 +364,15 @@
     return "in " + Math.floor(sec / 86400) + "d";
   }
 
-  function until(iso) {
+  function until(iso, done) {
     const ts = timeOf(iso);
-    return ts ? h`<time class="ago" data-until="${ts}" title="${new Date(ts).toLocaleString()}"></time>` : h`<span class="ago">not planned</span>`;
+    return ts ? h`<time class="ago" data-until="${ts}" ${done ? h`data-done="${done}"` : ""} title="${new Date(ts).toLocaleString()}"></time>` : h`<span class="ago">not planned</span>`;
   }
 
   function tickAges() {
     document.querySelectorAll("[data-until]").forEach(function (el) {
-      setText(el, untilText(Number(el.getAttribute("data-until"))));
+      const ts = Number(el.getAttribute("data-until"));
+      setText(el, ts <= Date.now() && attr(el, "done") ? attr(el, "done") : untilText(ts));
     });
     document.querySelectorAll("[data-ago]").forEach(function (el) {
       setText(el, ageText(Number(el.getAttribute("data-ago"))));
@@ -763,8 +794,8 @@
       const all = await Promise.all(
         [api(API_STATUS, { token: token })].concat(
           names.map(function (n) {
-            return api(API + "/" + n, { token: token }).catch(function (err) {
-              if (err.status === 404 && OPTIONAL.indexOf(n) !== -1) {
+            return api(API + "/" + (SOURCES[n] ? SOURCES[n].path : n), { token: token }).catch(function (err) {
+              if (isMissing(n, err.status)) {
                 missing.add(n);
                 return {};
               }
@@ -779,7 +810,8 @@
       state.unsupported = missing;
       state.canDispatch = all[0].can_dispatch_remediations === true;
       names.forEach(function (n, i) {
-        state.data[n] = Array.isArray(all[i + 1][n]) ? all[i + 1][n] : [];
+        const list = all[i + 1][SOURCES[n] ? SOURCES[n].field : n];
+        state.data[n] = Array.isArray(list) ? list : [];
       });
       state.token = token;
       state.authed = true;
@@ -844,6 +876,11 @@
     state.note = null;
     state.pendingConfirm = null;
     $("campaign-form").reset();
+    $("enroll-form").reset();
+    $("enr-policy").open = false;
+    formError($("enroll-form"), "");
+    state.enroll = newEnroll();
+    clearIssued();
     resetScopes();
     state.token = "";
     state.authed = false;
@@ -852,6 +889,7 @@
     state.syncError = "";
     state.lastSync = 0;
     state.data = emptyData();
+    state.k8sQuery = "";
     state.selected = "";
     state.policyDraft = null;
     state.pendingGuard = null;
@@ -993,6 +1031,9 @@
         return;
       }
     }
+    if (ev.type === "agent_enrolled") {
+      noteEnrolled(ev);
+    }
     logEvent(ev);
     animateEvent(ev);
     if (ev.type === "report_received") {
@@ -1071,6 +1112,8 @@
         return row("target", "violet", "Campaign started on " + where);
       case "campaign_completed":
         return row("target", "emerald", "Campaign finished on " + where);
+      case "agent_enrolled":
+        return row("enroll", "emerald", (who || "An agent") + " enrolled");
       default:
         return null;
     }
@@ -1110,6 +1153,7 @@
       services: r.allowed_services || [],
       packages: r.allowed_packages || [],
       ports: (r.allowed_firewall_ports || []).map(Number),
+      namespaces: r.allowed_k8s_namespaces || [],
       firewall: r.firewall_backend || "",
       packager: r.package_manager || "",
     };
@@ -1325,6 +1369,7 @@
       kernel: [os.kernel_version, os.architecture].filter(Boolean).join(" "),
       seen: timeOf(heartbeat) >= timeOf(collected) ? heartbeat : collected,
       inventory: inv || null,
+      k8s: (inv && inv.kubernetes) || null,
       policy: policy || null,
       reports: reports,
       caps: capsOf(inv),
@@ -1383,6 +1428,18 @@
     }
     if (action === UPDATE && p.update_package) {
       return { icon: "box", title: "Update " + p.update_package.package_name, subject: "to " + p.update_package.target_version };
+    }
+    if (action === K8S_RESTART && p.k8s_rollout_restart) {
+      const w = p.k8s_rollout_restart;
+      return { icon: "repeat", title: "Rollout restart " + w.name, subject: w.kind + " in " + w.namespace };
+    }
+    if (action === K8S_SCALE && p.k8s_scale_workload) {
+      const w = p.k8s_scale_workload;
+      return { icon: "scale", title: Number(w.replicas) ? "Scale " + w.name + " to " + w.replicas : "Isolate " + w.name + ", scale to 0", subject: w.kind + " in " + w.namespace };
+    }
+    if (action === K8S_NETPOL && p.k8s_apply_network_policy) {
+      const w = p.k8s_apply_network_policy;
+      return { icon: "shield", title: "Deny " + [w.deny_ingress && "ingress", w.deny_egress && "egress"].filter(Boolean).join(" and ") + " for " + w.pod_selector_key + "=" + w.pod_selector_value, subject: "in " + w.namespace };
     }
     return { icon: "bolt", title: String(action || "Order"), subject: "" };
   }
@@ -1564,6 +1621,63 @@
           hint: "SSH answers from outside and passwords can be guessed. Check that your key works before you turn them off.",
           fix: "Set PasswordAuthentication no in sshd_config",
         };
+      case "k8s_api_exposed":
+        return {
+          title: "Kubernetes API Is Public",
+          kind: "Kubernetes",
+          icon: "helm",
+          tone: "rose",
+          source: "both",
+          direct: false,
+          hint: "Anyone can reach the cluster's control plane and try credentials or known bugs. Nodes and administrators still need this port, so narrow who can reach it instead of blocking everyone.",
+          fix: "Limit the API port to your nodes and admin network",
+        };
+      case "k8s_kubelet_exposed":
+        return {
+          title: "Kubelet Is Public",
+          kind: "Kubernetes",
+          icon: "helm",
+          tone: "rose",
+          source: "both",
+          direct: false,
+          hint: "The kubelet can run commands inside every pod on this node. Only the cluster's own control plane should reach it.",
+          fix: "Limit the kubelet port to the control plane, and turn anonymous access off",
+        };
+      case "k8s_privileged_workload":
+        return {
+          title: "Privileged Pod",
+          kind: "Kubernetes",
+          icon: "unlock",
+          tone: "rose",
+          source: "inside",
+          direct: false,
+          pods: "Privileged",
+          hint: "Whoever breaks into this container controls the whole node. Until the manifest is fixed you can scale it to 0, unless the cluster depends on it.",
+          fix: "Remove privileged: true and add only the capabilities it needs",
+        };
+      case "k8s_host_network_workload":
+        return {
+          title: "Pod Shares the Host Network",
+          kind: "Kubernetes",
+          icon: "globe",
+          tone: "amber",
+          source: "inside",
+          direct: false,
+          pods: "HostNetwork",
+          hint: "It sees the node's traffic and local services, and most network plugins do not apply NetworkPolicy to it.",
+          fix: "Remove hostNetwork: true and publish the port with a Service",
+        };
+      case "k8s_ingress_no_tls":
+        return {
+          title: "Ingress Without TLS",
+          kind: "Kubernetes",
+          icon: "unlock",
+          tone: "amber",
+          source: "inside",
+          direct: false,
+          hint: "Visitors reach this service over plain HTTP, so passwords and sessions can be read on the way.",
+          fix: "Add a tls section with a certificate secret to the Ingress",
+        };
       default:
         return { title: f.title || "Configuration drift", kind: "Config", icon: "drift", tone: "amber", source: "outside", direct: false };
     }
@@ -1579,7 +1693,11 @@
     return h`<span class="src src-both" title="The outside probe matched against what the machine reports">${icon("shieldcheck")}Inside + Outside</span>`;
   }
 
+  // Findings about a workload carry no port.
   function endpointText(target, port) {
+    if (!port) {
+      return String(target);
+    }
     return String(target).indexOf(":") !== -1 ? "[" + target + "]:" + port : target + ":" + port;
   }
 
@@ -1620,6 +1738,17 @@
     return Number.isInteger(n) && n >= 1 && n <= 65535;
   }
 
+  // The workload kinds each action accepts.
+  const K8S_KINDS = {
+    [K8S_RESTART]: ["Deployment", "StatefulSet", "DaemonSet"],
+    [K8S_SCALE]: ["Deployment", "StatefulSet"],
+    [K8S_NETPOL]: ["Deployment", "StatefulSet", "DaemonSet"],
+  };
+
+  function validReplicas(n) {
+    return Number.isInteger(n) && n >= 0 && n <= 100;
+  }
+
   // Returns "" unless every part is safe to paste into a shell.
   function cliCommand(payload, keyPath) {
     const key = keyPath || "admin_ed25519.key";
@@ -1650,6 +1779,22 @@
         return "";
       }
       args = " -unit " + m.unit_name + " -op " + m.operation;
+    } else if (payload.action === K8S_RESTART || payload.action === K8S_SCALE) {
+      const w = p.k8s_rollout_restart || p.k8s_scale_workload;
+      const scaling = payload.action === K8S_SCALE;
+      if (!RE_K8S_NAME.test(w.namespace) || !RE_K8S_NAME.test(w.name) || K8S_KINDS[payload.action].indexOf(w.kind) === -1 || (scaling && !validReplicas(w.replicas))) {
+        return "";
+      }
+      args = " -ns " + w.namespace + " -kind " + w.kind + " -name " + w.name + (scaling ? " -replicas " + w.replicas : "");
+    } else if (payload.action === K8S_NETPOL) {
+      const w = p.k8s_apply_network_policy;
+      if (!RE_K8S_NAME.test(w.namespace) || !RE_K8S_NAME.test(w.policy_name) || !RE_LABEL_KEY.test(w.pod_selector_key) || !RE_LABEL_VALUE.test(w.pod_selector_value)) {
+        return "";
+      }
+      args =
+        " -ns " + w.namespace + " -policy " + w.policy_name +
+        " -selector-key " + w.pod_selector_key + " -selector-val " + w.pod_selector_value +
+        " -deny-ingress=" + Boolean(w.deny_ingress) + " -deny-egress=" + Boolean(w.deny_egress);
     } else {
       if (!RE_PKG.test(p.update_package.package_name) || !RE_VER.test(p.update_package.target_version)) {
         return "";
@@ -2065,6 +2210,10 @@
       path = "Direct starfort fix";
       steps = ["Block the port", "Sapper re-checks"];
       controls = host ? [blockControl(host, p, where), allowControl(host, p, where)] : "";
+    } else if (open && d.kind === "Kubernetes") {
+      path = "Cluster fix";
+      steps = [d.fix, "Apply the change", d.source === "inside" ? "The next inventory confirms it" : "Sapper re-checks"];
+      controls = host && host.k8s ? h`<button type="button" class="btn btn-sm" data-act="open-k8s" data-id="${host.id}" data-query="${d.pods || ""}" data-fk="${where}-k8s-${f.finding_id}">${icon("helm")}${d.pods ? "See these pods" : "Open cluster"}</button>` : "";
     } else if (open) {
       path = "Host fix + starfort reload";
       steps = [d.fix || "Fix the config on the host", "Reload the service", "Sapper re-checks"];
@@ -2104,7 +2253,7 @@
       state.selected = "";
     }
     renderShell();
-    ({ topology: renderArchitecture, findings: renderFindings, campaigns: renderCampaigns, posture: renderEndpoints, remediation: renderOrders, automation: renderAutomation, access: renderAccess })[state.view]();
+    ({ topology: renderArchitecture, findings: renderFindings, campaigns: renderCampaigns, posture: renderEndpoints, remediation: renderOrders, automation: renderAutomation, enroll: renderEnroll, access: renderAccess })[state.view]();
     renderInspector();
     renderOpenSheets();
     tickAges();
@@ -2197,9 +2346,14 @@
     return h`<article class="${cardClass(n.id, n.inFlight.length ? "is-flying" : "")}">
       <header class="card-head"><span class="card-icon">${icon("server")}</span>${cardTitle(n.id, n.name)}${mode}${dot(online)}</header>
       <p class="card-meta">${meta}</p>
+      ${n.k8s ? h`<p class="card-k8s">${k8sPill(n.k8s)}<span>${plural((n.k8s.pods || []).length, "pod")}</span></p>` : ""}
       ${n.ports.length ? portChips(n.ports, n.id, 14) : h`<p class="card-empty">${n.inventory ? "No listening ports" : "Waiting for its first inventory"}</p>`}
       <footer class="card-foot">${foot}<span class="push">${ago(n.seen)}</span></footer>
     </article>`;
+  }
+
+  function k8sPill(k) {
+    return h`<span class="badge tone-violet k8s-pill" title="Kubernetes cluster ${k.cluster_name}">${icon("helm")}<span>K8s · ${k.cluster_name}</span></span>`;
   }
 
   function serverCard() {
@@ -2229,8 +2383,12 @@
     </article>`;
   }
 
+  function enrollButton(fk) {
+    return h`<button type="button" class="btn btn-sm" data-act="view" data-view="enroll" data-fk="${fk}">${icon("enroll")}Enroll an agent</button>`;
+  }
+
   function hintCard(ico, title, text) {
-    return h`<article class="card card-dashed"><header class="card-head"><span class="card-icon">${icon(ico)}</span><b>${title}</b></header><p class="card-empty">${text}</p></article>`;
+    return h`<article class="card card-dashed"><header class="card-head"><span class="card-icon">${icon(ico)}</span><b>${title}</b></header><p class="card-empty">${text}</p>${enrollButton("hint-" + ico)}</article>`;
   }
 
   /* ---------------------------------------------------------------- *
@@ -2750,6 +2908,8 @@
           rings: [],
           late: ["server"],
         };
+      case "agent_enrolled":
+        return { tone: "emerald", hops: agent ? [pull(agent)] : [], rings: agent ? [agent.id] : [], late: ["server"] };
       default:
         return null;
     }
@@ -3241,7 +3401,11 @@
     if (changed) {
       state.policyDraft = null;
       state.invQuery = "";
+      state.k8sQuery = "";
       state.inspTab = "ports";
+    }
+    if (o.query !== undefined) {
+      state.k8sQuery = o.query;
     }
     state.inspTab = o.tab || state.inspTab;
     state.focusPort = o.port || "";
@@ -3292,7 +3456,9 @@
   }
 
   function inspectHost(n) {
-    const tabs = [["ports", "Ports & Policy"], ["issues", "Issues"], ["inventory", "Inventory"], ["allowlist", "Allowlist"]];
+    const tabs = [["ports", "Ports & Policy"], ["issues", "Issues"], ["inventory", "Inventory"], ["allowlist", "Allowlist"]].concat(n.k8s ? [["kubernetes", "Kubernetes"]] : []);
+    // A machine can stop reporting its cluster while that tab is open.
+    const tab = n.k8s || state.inspTab !== "kubernetes" ? state.inspTab : "ports";
     const head = inspHead(
       "server",
       n.name,
@@ -3302,11 +3468,11 @@
         <button type="button" class="btn btn-sm" data-act="schedule-open" data-agent="${n.agentId}" data-fk="quick-schedule" ${state.unsupported.has("schedules") ? "disabled" : ""}>${icon("repeat")}Schedule</button>
         <button type="button" class="btn btn-sm" data-act="campaign-open" data-agent="${n.agentId}" data-fk="quick-campaign" ${state.unsupported.has("campaigns") ? "disabled" : ""}>${icon("target")}Run campaign</button>
       </div><div class="insp-tabs" role="tablist" aria-label="Machine details">${tabs.map(function (t) {
-        const on = state.inspTab === t[0];
+        const on = tab === t[0];
         return h`<button type="button" class="insp-tab ${on ? "is-active" : ""}" role="tab" id="insp-tab-${t[0]}" aria-selected="${String(on)}" aria-controls="insp-body" tabindex="${on ? "0" : "-1"}" data-act="insp-tab" data-tab="${t[0]}">${t[1]}${t[0] === "issues" && n.open.length ? h`<span class="count">${n.open.length}</span>` : ""}</button>`;
       })}</div>`
     );
-    const body = { ports: hostPorts, issues: hostIssues, inventory: hostInventory, allowlist: hostAllowlist }[state.inspTab](n);
+    const body = { ports: hostPorts, issues: hostIssues, inventory: hostInventory, allowlist: hostAllowlist, kubernetes: hostKubernetes }[tab](n);
     return { head: head, body: body };
   }
 
@@ -3464,9 +3630,106 @@
       })}</div>` : h`<p class="faint">None. Orders of this kind are refused.</p>`}</section>`;
     };
     return h`<div class="mode-line"><span class="mode-line-top">Agent mode ${c.readOnly ? badge("muted", "Read-only", "", "lock") : badge("violet", "Active remediation", "", "bolt")}</span><p>${c.readOnly ? "This machine reports, but refuses every order. Start starfort with -read-only=false to change that." : "This machine applies signed orders, and only for what is listed below."}</p></div>
-      ${list("Firewall ports", "allowed_firewall_ports", c.ports)}${list("Services", "allowed_services", c.services)}${list("Packages", "allowed_packages", c.packages)}
+      ${list("Firewall ports", "allowed_firewall_ports", c.ports)}${list("Services", "allowed_services", c.services)}${list("Packages", "allowed_packages", c.packages)}${n.k8s || c.namespaces.length ? list("Kubernetes namespaces", "allowed_k8s_namespaces", c.namespaces) : ""}
       <dl class="facts"><div><dt>Firewall backend</dt><dd class="mono">${c.firewall || "not reported"}</dd></div><div><dt>Package manager</dt><dd class="mono">${c.packager || "not reported"}</dd></div>${n.kernel ? h`<div><dt>Kernel</dt><dd class="mono">${n.kernel}</dd></div>` : ""}</dl>
       <p class="hint">The allowlist lives on the machine in its starfort config. It cannot be changed from here.</p>`;
+  }
+
+  /* Kubernetes tab: what runs in the cluster, riskiest first. */
+
+  const MAX_PODS = 60;
+
+  function podRisks(p) {
+    return [
+      p.privileged && ["rose", "Privileged", "Full control of the node"],
+      p.host_pid && ["rose", "HostPID", "Sees and can signal every process on the node"],
+      p.host_network && ["amber", "HostNetwork", "Uses the node's own network"],
+      p.run_as_root && ["amber", "Root", "Runs as root inside the container"],
+      !p.read_only_root_fs && ["muted", "RW root", "Can write to its own root filesystem"],
+    ].filter(Boolean);
+  }
+
+  function riskWeight(p) {
+    return (p.privileged ? 8 : 0) + (p.host_pid ? 4 : 0) + (p.host_network ? 2 : 0) + (p.run_as_root ? 1 : 0);
+  }
+
+  function phaseBadge(phase) {
+    return phase ? badge({ Running: "emerald", Pending: "amber", Failed: "rose" }[phase] || "muted", phase) : "";
+  }
+
+  function podActions(n, p) {
+    const button = function (action, ico, label, title) {
+      return h`<button type="button" class="btn btn-sm" data-act="k8s-order" data-action="${action}" data-agent="${n.agentId}" data-ns="${p.namespace}" data-kind="${p.workload_kind}" data-name="${p.workload_name}" data-fk="pod-${action}-${p.namespace}-${p.name}" title="${title}">${icon(ico)}${label}</button>`;
+    };
+    const can = function (action) {
+      return Boolean(p.workload_name) && K8S_KINDS[action].indexOf(p.workload_kind) !== -1;
+    };
+    if (!can(K8S_RESTART)) {
+      return h`<p class="hint">No Deployment, StatefulSet or DaemonSet runs this pod, so orders cannot act on it.</p>`;
+    }
+    return h`<div class="actions actions-sm">${button(K8S_RESTART, "repeat", "Restart", "Fill in a rollout restart")}${can(K8S_SCALE) ? button(K8S_SCALE, "power", "Isolate (scale 0)", "Fill in an order that stops every pod of this workload") : ""}${button(K8S_NETPOL, "shield", "Deny ingress", "Fill in a NetworkPolicy that blocks incoming traffic")}</div>`;
+  }
+
+  function podHTML(n, p) {
+    const owner = p.workload_name ? (p.workload_kind || "Workload") + " " + p.workload_name : "";
+    return h`<li class="pod">
+      <div class="pod-top"><b class="mono">${p.name}</b>${phaseBadge(p.phase)}</div>
+      <p class="pod-meta"><span class="mono">${p.namespace}</span>${owner ? h`<span>${owner}</span>` : ""}${p.service_account ? h`<span title="Service account">${icon("shield")}${p.service_account}</span>` : ""}</p>
+      ${p.image ? h`<p class="mono pod-image">${p.image}</p>` : ""}
+      <div class="chips">${podRisks(p).map(function (r) {
+        return badge(r[0], r[1], r[2]);
+      })}</div>
+      ${podActions(n, p)}
+    </li>`;
+  }
+
+  function serviceHTML(s) {
+    const type = (s.external_ips || []).length && s.type !== "NodePort" && s.type !== "LoadBalancer" ? "ExternalIPs" : s.type;
+    const facts = [
+      (s.ports || []).length ? "port " + s.ports.join(", ") : "",
+      (s.node_ports || []).length ? "node port " + s.node_ports.join(", ") : "",
+      (s.external_ips || []).join(", "),
+    ].filter(Boolean);
+    return h`<li class="k8s-row"><div><b class="mono">${s.name}</b><p class="pod-meta"><span class="mono">${s.namespace}</span>${facts.map(function (f) {
+      return h`<span>${f}</span>`;
+    })}</p></div>${badge("amber", type, "Can be reached from outside the cluster", "globe")}</li>`;
+  }
+
+  function ingressHTML(x) {
+    return h`<li class="k8s-row"><div><b class="mono">${x.name}</b><p class="pod-meta"><span class="mono">${x.namespace}</span>${(x.hosts || []).length ? x.hosts.map(function (t) {
+      return h`<span class="mono">${t}</span>`;
+    }) : h`<span>Any host</span>`}</p></div>${x.has_tls ? badge("emerald", "TLS", (x.tls_hosts || []).join(", "), "lock") : badge("amber", "No TLS", "Served over plain HTTP", "unlock")}</li>`;
+  }
+
+  function hostKubernetes(n) {
+    const k = n.k8s;
+    const pods = k.pods || [];
+    const q = lower(state.k8sQuery);
+    const found = pods
+      .filter(function (p) {
+        const risks = podRisks(p).map(function (r) {
+          return r[1];
+        });
+        return !q || lower([p.namespace, p.name, p.workload_kind, p.workload_name, p.image, p.phase].concat(risks).join(" ")).indexOf(q) !== -1;
+      })
+      .sort(function (a, b) {
+        return riskWeight(b) - riskWeight(a) || a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name);
+      });
+    const shown = found.slice(0, MAX_PODS);
+    const section = function (title, items, none) {
+      return h`<section class="k8s-section"><h3>${title} <span class="seg-num">${items.length}</span></h3>${items.length ? h`<ul>${items}</ul>` : h`<p class="hint">${none}</p>`}</section>`;
+    };
+    return h`<dl class="facts"><div><dt>Cluster</dt><dd class="mono">${k.cluster_name}</dd></div><div><dt>Node</dt><dd class="mono">${k.node_name}</dd></div><div><dt>Kubernetes</dt><dd class="mono">${k.k8s_version || "not reported"}</dd></div></dl>
+      <section class="k8s-section"><h3>Pods <span class="seg-num">${pods.length}</span></h3>
+        ${pods.length ? h`<label class="search-field">${icon("search")}<input id="k8s-query" type="search" value="${state.k8sQuery}" placeholder="Filter by name, namespace or risk" aria-label="Filter pods"/></label>` : ""}
+        ${shown.length ? h`<ul>${shown.map(function (p) {
+          return podHTML(n, p);
+        })}</ul>` : pods.length ? empty("search", "Nothing matches", "Try a shorter filter.") : h`<p class="hint">No pods reported on this node.</p>`}
+        ${found.length > shown.length ? h`<p class="hint">Showing the first ${shown.length} of ${found.length}. Filter to narrow it down.</p>` : ""}
+      </section>
+      ${section("Exposed services", (k.services || []).map(serviceHTML), "No NodePort, LoadBalancer or external IP.")}
+      ${section("Ingresses", (k.ingresses || []).map(ingressHTML), "No ingresses reported.")}
+      <p class="hint">${sourceTag("inside")} collected ${ago(n.inventory.collected_at)}</p>`;
   }
 
   function inspectSapper(n) {
@@ -4317,6 +4580,19 @@
     await sync({ fresh: true });
   }
 
+  function saveBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 30000);
+  }
+
   // The report needs the Authorization header, so a plain link cannot fetch it.
   async function exportCampaign(id, format) {
     const key = "export:" + id + format;
@@ -4335,16 +4611,7 @@
         err.status = resp.status;
         throw err;
       }
-      const url = URL.createObjectURL(await resp.blob());
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "vauban-" + id.replace(/[^a-zA-Z0-9._-]/g, "_") + (format === "json" ? ".json" : ".md");
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(function () {
-        URL.revokeObjectURL(url);
-      }, 30000);
+      saveBlob(await resp.blob(), "vauban-" + id.replace(/[^a-zA-Z0-9._-]/g, "_") + (format === "json" ? ".json" : ".md"));
     } catch (err) {
       handleWriteError(err);
     } finally {
@@ -4498,8 +4765,9 @@
     }
   }
 
-  function askDelete(title, text, run) {
+  function askDelete(title, text, run, verb) {
     state.pendingConfirm = run;
+    setText($("confirm-go"), verb || "Delete");
     setText($("confirm-h"), title);
     setText($("confirm-desc"), text);
     $("confirm-modal").showModal();
@@ -4667,7 +4935,51 @@
     [RELOAD]: { list: "services", field: "unit", noun: "services" },
     [MANAGE]: { list: "services", field: "unit", noun: "services" },
     [UPDATE]: { list: "packages", field: "pkg", noun: "packages" },
+    [K8S_RESTART]: { list: "namespaces", field: "ns", noun: "Kubernetes namespaces" },
+    [K8S_SCALE]: { list: "namespaces", field: "ns", noun: "Kubernetes namespaces" },
+    [K8S_NETPOL]: { list: "namespaces", field: "ns", noun: "Kubernetes namespaces" },
   };
+
+  // Which of the Kubernetes fields each action shows.
+  const K8S_FIELDS = { [K8S_RESTART]: ["workload"], [K8S_SCALE]: ["workload", "scale"], [K8S_NETPOL]: ["policy"] };
+
+  function isK8s(action) {
+    return Boolean(K8S_FIELDS[action]);
+  }
+
+  // Fills payload.parameters for a Kubernetes action and says what is wrong with it, if anything.
+  function readK8s(payload, val, host) {
+    const ns = val("ns");
+    const badNs = RE_K8S_NAME.test(ns) ? "" : "Enter a namespace, in lowercase letters, digits and dashes.";
+    if (payload.action === K8S_NETPOL) {
+      const w = { namespace: ns, policy_name: val("np"), pod_selector_key: val("selkey"), pod_selector_value: val("selval"), deny_ingress: $("bld-deny-in").checked, deny_egress: $("bld-deny-out").checked };
+      payload.parameters.k8s_apply_network_policy = w;
+      const shares = clusterPods(host).some(function (p) {
+        return p.host_network && p.namespace === ns && p.workload_name === w.pod_selector_value;
+      });
+      return {
+        problem:
+          badNs ||
+          (!RE_K8S_NAME.test(w.policy_name) ? "Name the policy, in lowercase letters, digits and dashes." : "") ||
+          (!RE_LABEL_KEY.test(w.pod_selector_key) || !RE_LABEL_VALUE.test(w.pod_selector_value) ? "Enter the label that marks the pods, such as app and web." : "") ||
+          (!w.deny_ingress && !w.deny_egress ? "Choose ingress, egress or both to deny." : ""),
+        warn: shares ? w.pod_selector_value + " uses the host network. Most network plugins do not apply a NetworkPolicy to it." : "",
+      };
+    }
+    const w = { namespace: ns, kind: val("kind"), name: val("wl") };
+    const problem = badNs || (RE_K8S_NAME.test(w.name) ? "" : "Enter the workload name, in lowercase letters, digits and dashes.");
+    if (payload.action === K8S_RESTART) {
+      payload.parameters.k8s_rollout_restart = w;
+      return { problem: problem, warn: "" };
+    }
+    w.replicas = /^\d+$/.test(val("replicas")) ? Number(val("replicas")) : NaN;
+    payload.parameters.k8s_scale_workload = w;
+    return {
+      problem:
+        (K8S_KINDS[K8S_SCALE].indexOf(w.kind) === -1 ? "A DaemonSet runs one pod on every node and cannot be scaled. Choose a Deployment or StatefulSet." : "") || problem || (validReplicas(w.replicas) ? "" : "Enter from 0 to 100 replicas."),
+      warn: w.replicas === 0 ? "Stops every pod of " + w.name + ". It stays down until you scale it back up, so note how many replicas it runs now." : "",
+    };
+  }
 
   function readBuilder() {
     const val = function (id) {
@@ -4696,6 +5008,10 @@
       payload.parameters.manage_service = { unit_name: subject, operation: state.bldOp };
       problem = RE_UNIT.test(subject) ? "" : "Enter a full unit name such as nginx.service.";
       warn = state.bldOp === "stop" ? subject + " stays down until something starts it again. A restart order does." : "";
+    } else if (isK8s(state.bldAction)) {
+      const k = readK8s(payload, val, host);
+      problem = k.problem;
+      warn = k.warn;
     } else {
       payload.parameters.update_package = { package_name: subject, target_version: val("ver") };
       problem = !RE_PKG.test(subject) ? "Enter a package name." : !RE_VER.test(val("ver")) ? "Enter the exact version to move to. It starts with a digit." : "";
@@ -4726,17 +5042,94 @@
       return h`${badge("muted", "Host is read-only", "", "lock")}<span class="faint">It reports, but applies nothing.</span>`;
     }
     if (!caps[spec.list].length) {
-      return h`<span class="faint">This machine allows no ${spec.noun}.</span>`;
+      return h`<span class="faint">This machine allows no ${spec.noun}.</span>${spec.list === "namespaces" ? clusterHosts(r.host) : ""}`;
     }
-    if (spec.list !== "ports") {
+    if (spec.list === "services" || spec.list === "packages") {
       return ""; // services and packages get their chips beside their own field
     }
-    return h`<span class="caps-label">Allowed on this machine</span>${caps[spec.list].map(function (v) {
+    return h`<span class="caps-label">${spec.list === "namespaces" ? "Allowed namespaces" : "Allowed on this machine"}</span>${caps[spec.list].map(function (v) {
       return h`<button type="button" class="chip chip-pick ${v === r.subject ? "is-on" : ""}" data-act="bld-fill" data-field="${spec.field}" data-value="${v}" data-fk="cap-${v}" aria-pressed="${String(v === r.subject)}">${v}</button>`;
     })}`;
   }
 
+  // The machines a Kubernetes order could go to instead. The operator chooses: it never switches by itself.
+  function clusterHosts(current) {
+    const others = state.model.hosts.filter(function (n) {
+      return n.k8s && n !== current;
+    });
+    return others.length && !current.k8s
+      ? h`<span class="caps-label">Machines in a cluster</span>${others.slice(0, 6).map(function (n) {
+          return h`<button type="button" class="chip chip-pick" data-act="bld-fill" data-field="agent" data-value="${n.agentId}" data-fk="cap-host-${n.agentId}">${n.name}</button>`;
+        })}`
+      : "";
+  }
+
   const MAX_UNITS = 10;
+
+  function clusterPods(host) {
+    return (host && host.k8s && host.k8s.pods) || [];
+  }
+
+  // One chip per workload the cluster reports, those in allowed namespaces first.
+  function workloadChips(r) {
+    const caps = r.host && r.host.caps;
+    const kinds = K8S_KINDS[state.bldAction];
+    const seen = new Map();
+    clusterPods(r.host).forEach(function (p) {
+      if (p.workload_name && kinds.indexOf(p.workload_kind) !== -1) {
+        seen.set([p.namespace, p.workload_kind, p.workload_name].join("/"), p);
+      }
+    });
+    const off = function (p) {
+      return Boolean(caps) && (caps.readOnly || caps.namespaces.indexOf(p.namespace) === -1);
+    };
+    const all = Array.from(seen.values()).sort(function (a, b) {
+      return Number(off(a)) - Number(off(b)) || a.namespace.localeCompare(b.namespace) || a.workload_name.localeCompare(b.workload_name);
+    });
+    if (!all.length) {
+      return "";
+    }
+    const name = $(state.bldAction === K8S_NETPOL ? "bld-selval" : "bld-wl").value.trim();
+    const chosen = function (p) {
+      return p.namespace === r.subject && p.workload_name === name && (state.bldAction === K8S_NETPOL || p.workload_kind === $("bld-kind").value);
+    };
+    const shown = all.filter(function (p, i) {
+      return state.allUnits || i < MAX_UNITS || chosen(p);
+    });
+    const rest = all.length - shown.length;
+    return h`<div class="suggest-row">${badge("muted", "Workloads", "Reported by this machine")}${shown.map(function (p) {
+      const on = chosen(p);
+      const why = !off(p) ? p.workload_kind : caps.readOnly ? "Host is read-only" : "Not in host allowlist. Add " + p.namespace + " to allowed_k8s_namespaces in this machine's starfort config.";
+      return h`<button type="button" class="chip chip-pick ${on ? "is-on" : ""} ${off(p) ? "is-restricted" : ""}" data-act="bld-workload" data-ns="${p.namespace}" data-kind="${p.workload_kind}" data-name="${p.workload_name}" data-fk="wl-${p.namespace}-${p.workload_kind}-${p.workload_name}" aria-pressed="${String(on)}" title="${why}">${off(p) ? icon("lock") : ""}<span>${p.workload_name}</span><span class="pick-proc">${p.namespace}</span></button>`;
+    })}${rest > 0 || (state.allUnits && all.length > MAX_UNITS) ? h`<button type="button" class="link" data-act="bld-units" data-fk="bld-workloads" aria-expanded="${String(state.allUnits)}">${state.allUnits ? "Show fewer" : "Show " + rest + " more"}</button>` : ""}</div>`;
+  }
+
+  // Inventory does not carry pod labels, so app=<workload> is only the usual convention.
+  function fillWorkload(ns, kind, name) {
+    $("bld-ns").value = ns;
+    $("bld-kind").value = kind;
+    $("bld-wl").value = name;
+    $("bld-selval").value = name;
+    $("bld-np").value = ("vauban-isolate-" + name).slice(0, 63).replace(/-+$/, "");
+  }
+
+  function openK8sOrder(el) {
+    state.bldAction = attr(el, "action");
+    setView("remediation");
+    $("bld-agent").value = attr(el, "agent");
+    fillWorkload(attr(el, "ns"), attr(el, "kind"), attr(el, "name"));
+    if (state.bldAction === K8S_SCALE) {
+      $("bld-replicas").value = "0";
+    }
+    if (state.bldAction === K8S_NETPOL) {
+      $("bld-selkey").value = "app";
+      $("bld-deny-in").checked = true;
+      $("bld-deny-out").checked = false;
+    }
+    renderBuilder();
+    $("sign-builder-card").scrollIntoView({ block: "start" });
+    document.querySelector('#starfort-actions-key [aria-checked="true"]').focus({ preventScroll: true });
+  }
 
   function fillChip(field, value, on, restricted, note, title) {
     return h`<button type="button" class="chip chip-pick ${on ? "is-on" : ""} ${restricted ? "is-restricted" : ""}" data-act="bld-fill" data-field="${field}" data-value="${value}" data-fk="fill-${value}" aria-pressed="${String(on)}" ${title ? h`title="${title}"` : ""}>${restricted ? icon("lock") : ""}<span>${value}</span>${note ? h`<span class="pick-proc">${note}</span>` : ""}</button>`;
@@ -4817,6 +5210,18 @@
     $("bld-op-field").hidden = state.bldAction !== MANAGE;
     pressed("bld-op", "data-op", state.bldOp);
     $("bld-package").hidden = state.bldAction !== UPDATE;
+    const k8s = isK8s(state.bldAction);
+    $("bld-k8s").hidden = !k8s;
+    document.querySelectorAll("#bld-k8s [data-k8s]").forEach(function (el) {
+      el.hidden = !k8s || K8S_FIELDS[state.bldAction].indexOf(attr(el, "k8s")) === -1;
+    });
+    document.querySelectorAll('#bld-k8s [data-field="replicas"]').forEach(function (b) {
+      const on = attr(b, "value") === $("bld-replicas").value.trim();
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    const [labelKey, labelValue] = [$("bld-selkey").value.trim(), $("bld-selval").value.trim()];
+    setHTML($("bld-np-hint"), h`Covers only pods with exactly this label, which starfort does not report. ${labelKey && RE_K8S_NAME.test($("bld-ns").value.trim()) && RE_LABEL_KEY.test(labelKey) && RE_LABEL_VALUE.test(labelValue) ? h`Check it with <code>kubectl get pods -n ${$("bld-ns").value.trim()} -l ${labelKey}=${labelValue}</code>` : ""}`);
     $("bld-key-field").hidden = active;
     $("bld-dispatch-btn").hidden = !active;
     $("bld-copy-btn").classList.toggle("btn-primary", !active);
@@ -4824,6 +5229,7 @@
     const r = readBuilder();
     setHTML($("bld-host-caps"), builderCaps(r));
     setHTML($("bld-unit-chips"), $("bld-service").hidden ? "" : unitChips(r));
+    setHTML($("bld-wl-chips"), k8s ? workloadChips(r) : "");
     setHTML($("bld-pkg-chips"), $("bld-package").hidden ? "" : packageChips(r));
     const installed = state.bldAction === UPDATE ? installedVersion(r.host, r.subject) : "";
     setAttr($("bld-ver"), "placeholder", installed ? "Installed: " + installed : "3.0.15-1");
@@ -4837,6 +5243,381 @@
     setText($("bld-preview"), cmd);
     $("bld-copy-btn").disabled = !cmd;
     $("bld-dispatch-btn").disabled = Boolean(r.problem || r.refused) || state.busy.has("builder");
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Enroll: a one-time token becomes one command to paste. The form is
+   * plain page markup that live updates never redraw, and the command
+   * lives in state.issued until the operator is done with it.
+   * ---------------------------------------------------------------- */
+
+  const API_TOKENS = API + "/enroll/tokens";
+  const API_MANIFEST = "/api/v1/enroll/k8s.yaml";
+
+  const PLATFORMS = {
+    linux: { label: "Linux", icon: "server", command: "install_command", uses: "1", run: "Run this on the new server", inside: "Defends a host from the inside" },
+    kubernetes: { label: "Kubernetes", icon: "helm", command: "k8s_command", uses: "10", run: "Run this against your cluster", inside: "Defends a cluster from the inside" },
+    docker: { label: "Docker", icon: "box", command: "docker_command", uses: "1", run: "Run this on the Docker host", inside: "Defends a host from the inside" },
+  };
+
+  function choosePlatform(platform) {
+    const e = state.enroll;
+    e.platform = platform;
+    if (platform === "kubernetes") {
+      e.role = STARFORT; // a sapper in the cluster would not be outside
+    }
+    if (!e.usesTouched) {
+      $("enr-uses").value = PLATFORMS[platform].uses;
+    }
+    renderEnrollForm();
+  }
+
+  function renderEnrollForm() {
+    const e = state.enroll;
+    const k8s = e.platform === "kubernetes";
+    const starfort = e.role === STARFORT;
+    const mark = function (act, name, value) {
+      document.querySelectorAll('[data-act="' + act + '"]').forEach(function (c) {
+        const on = attr(c, name) === value;
+        c.setAttribute("aria-checked", String(on));
+        c.tabIndex = on ? 0 : -1;
+      });
+    };
+    mark("enr-platform", "platform", e.platform);
+    mark("enr-role", "role", e.role);
+    document.querySelector('[data-role="' + SAPPER + '"]').disabled = k8s;
+    setText($("enr-starfort-sub"), PLATFORMS[e.platform].inside);
+    setText($("enr-sapper-sub"), k8s ? "Runs outside the cluster. Choose Linux or Docker" : "Audits your perimeter from the outside");
+    $("enr-cluster-field").hidden = !k8s;
+    // A sapper only probes: it has no inventory mode, no order allowlist and no exposure policy.
+    $("enr-mode-block").hidden = !starfort;
+    setText($("enr-policy-h"), starfort ? "Map an external target, optional" : "Target this sapper may audit");
+    setText($("enr-target-label"), starfort ? "External target" : "Allowed target");
+    $("enr-public-field").hidden = !starfort;
+    setText(
+      $("enr-policy-hint"),
+      starfort
+        ? "Saves the exposure policy as the agent enrolls, so its first audit already knows what may be open. When a token is used more than once, only the first machine is mapped."
+        : "Required. A sapper refuses every target that is not on its own list. You can add more later in its config."
+    );
+    pressed("enr-mode", "data-mode", e.readOnly ? "read" : "active");
+    setText($("enr-mode-hint"), e.readOnly ? "The agent reports what it sees and refuses every order." : "The agent applies signed orders, and only for what you list here.");
+    $("enr-allow-host").hidden = e.readOnly || k8s;
+    $("enr-allow-k8s").hidden = e.readOnly || !k8s;
+  }
+
+  // Splits a list field and checks each entry the way the server will.
+  function readList(id, re, what) {
+    return Array.from(new Set(splitList($(id).value))).map(function (x) {
+      if (!re.test(x)) {
+        throw new Error("“" + x + "” is not a valid " + what + ".");
+      }
+      return x;
+    });
+  }
+
+  function readEnroll() {
+    const e = state.enroll;
+    const k8s = e.platform === "kubernetes";
+    const starfort = e.role === STARFORT;
+    const body = { role: e.role, platform: e.platform, read_only: !starfort || e.readOnly, ttl_seconds: Number($("enr-ttl").value), max_uses: Number($("enr-uses").value) };
+    const put = function (key, value) {
+      if (value && value.length !== 0) {
+        body[key] = value;
+      }
+    };
+    const prefix = $("enr-prefix").value.trim();
+    if (prefix && !RE_IDENT.test(prefix)) {
+      throw new Error("The prefix needs at least 2 characters: letters, digits, dots, dashes or underscores.");
+    }
+    put("agent_id_prefix", prefix);
+    if (k8s) {
+      const cluster = $("enr-cluster").value.trim();
+      if (cluster && !RE_K8S_NAME.test(cluster)) {
+        throw new Error("Write the cluster name in lowercase letters, digits and dashes.");
+      }
+      put("cluster_name", cluster);
+    }
+    if (!body.read_only) {
+      if (k8s) {
+        put("allowed_k8s_namespaces", readList("enr-namespaces", RE_K8S_NAME, "namespace"));
+      } else {
+        put("allowed_services", readList("enr-services", RE_UNIT, "unit name. Use the full name, such as nginx.service"));
+        put("allowed_firewall_ports", parsePorts($("enr-fw").value));
+        put("allowed_packages", readList("enr-packages", RE_PKG, "package name"));
+      }
+      if (!body.allowed_k8s_namespaces && !body.allowed_services && !body.allowed_firewall_ports && !body.allowed_packages) {
+        throw new Error(k8s ? "List at least one namespace, or choose read-only." : "Allow at least one service, port or package, or choose read-only.");
+      }
+    }
+    const targets = parseTargets($("enr-target").value);
+    if (targets.length > 1) {
+      throw new Error("Enter one target. You can add more later.");
+    }
+    if (!starfort && !targets.length) {
+      $("enr-policy").open = true;
+      throw new Error("Enter the target this sapper may audit. It does not start without one.");
+    }
+    put("external_target", targets[0]);
+    if (starfort) {
+      put("intended_public_ports", parsePorts($("enr-public").value));
+      if (body.intended_public_ports && !body.external_target) {
+        $("enr-policy").open = true;
+        throw new Error("Enter the external target these public ports belong to.");
+      }
+    }
+    return body;
+  }
+
+  async function submitEnroll() {
+    const epoch = state.epoch;
+    const body = readEnroll();
+    const res = await api(API_TOKENS, { method: "POST", body: body });
+    if (epoch !== state.epoch) {
+      return; // signed out meanwhile: the token must not appear on the sign-in page
+    }
+    state.issued = {
+      id: res.token_id,
+      raw: res.token || "",
+      platform: body.platform,
+      prefix: body.agent_id_prefix || "",
+      command: res[PLATFORMS[body.platform].command] || "",
+      caFingerprint: res.ca_fingerprint_sha256 || "",
+      agentURL: res.public_agent_url || "",
+      token: Object.assign({}, body, { max_uses: res.max_uses || body.max_uses, expires_at: res.expires_at, uses: 0 }),
+      copied: false,
+      joined: [],
+    };
+    render();
+    $("enroll-issued").scrollIntoView({ block: "nearest" });
+    $("issued-h").focus({ preventScroll: true });
+    sync({ fresh: true });
+  }
+
+  function clearIssued() {
+    state.issued = null;
+    setHTML($("issued-body"), "");
+    setHTML($("issued-status"), "");
+  }
+
+  async function copyIssued() {
+    const x = state.issued;
+    if (await copyText(x.command, "Command copied. It holds a secret, so paste it only where it should run.", "Could not copy. Select the command by hand.")) {
+      x.copied = true;
+    }
+  }
+
+  // The token in the address is what the server checks, so the admin bearer stays out of it.
+  async function downloadManifest() {
+    const x = state.issued;
+    try {
+      const resp = await fetch(API_MANIFEST + "?token=" + encodeURIComponent(x.raw), { cache: "no-store" });
+      if (!resp.ok) {
+        throw new Error("Could not download the manifest (" + resp.status + ")");
+      }
+      saveBlob(await resp.blob(), "k8s.yaml");
+      x.copied = true;
+      toast("k8s.yaml saved. It holds the token, so keep it out of version control.");
+    } catch (err) {
+      toast(err.message, "error"); // a refused token says nothing about the admin session
+    }
+  }
+
+  function finishIssued() {
+    const x = state.issued;
+    const clear = function () {
+      if (state.issued === x) {
+        clearIssued();
+        render();
+        $("enr-submit").focus({ preventScroll: true });
+      }
+    };
+    if (x.copied || joinedNow(x).count || tokenState(liveToken(x)).key !== "active") {
+      clear();
+      return;
+    }
+    askDelete("Clear this command?", "You have not copied it yet, and it cannot be shown again. The token stays valid until it expires or you revoke it.", clear, "Clear");
+  }
+
+  function noteEnrolled(ev) {
+    const x = state.issued;
+    const id = String(ev.agent_id || "");
+    // The event does not name its token, so an agent outside the prefix is someone else's.
+    if (!x || !id || id.indexOf(x.prefix) !== 0) {
+      return;
+    }
+    if (
+      !x.joined.some(function (j) {
+        return j.id === id;
+      })
+    ) {
+      x.joined.push({ id: id, at: Date.now() });
+    }
+    if (state.view === "enroll") {
+      quietly(renderIssued);
+      tickAges();
+    } else {
+      toast(id + " enrolled");
+    }
+  }
+
+  // The listed copy of the issued token, which knows its uses and whether it was revoked.
+  function liveToken(x) {
+    return (
+      state.data.enroll_tokens.find(function (t) {
+        return t.token_id === x.id;
+      }) || x.token
+    );
+  }
+
+  // Who joined with this token. The server's use count settles it when another token was used at the same time.
+  function joinedNow(x) {
+    const uses = Number(liveToken(x).uses) || 0;
+    const ids = x.joined
+      .filter(function (j) {
+        return uses > 0 || state.lastSync < j.at + 250;
+      })
+      .map(function (j) {
+        return j.id;
+      });
+    return { ids: ids, count: Math.max(uses, ids.length) };
+  }
+
+  function tokenState(t) {
+    if (t.revoked) {
+      return { key: "revoked", label: "Revoked", tone: "rose" };
+    }
+    if (Number(t.uses) >= Number(t.max_uses)) {
+      return { key: "used", label: "Used", tone: "muted" };
+    }
+    if (timeOf(t.expires_at) && timeOf(t.expires_at) <= Date.now()) {
+      return { key: "expired", label: "Expired", tone: "muted" };
+    }
+    return { key: "active", label: "Active", tone: "emerald" };
+  }
+
+  function platformBadge(key) {
+    const p = PLATFORMS[key] || { label: key, icon: "server" };
+    return badge("violet", p.label, "", p.icon);
+  }
+
+  function roleTag(role) {
+    return h`<span class="role">${icon(role === SAPPER ? "radar" : "shieldcheck")}${String(role).replace("role:", "")}</span>`;
+  }
+
+  function modeBadge(t) {
+    return t.role === SAPPER ? h`<span class="faint">Probes only</span>` : t.read_only ? badge("muted", "Read-only", "", "eye") : badge("violet", "Active", tokenAllows(t), "bolt");
+  }
+
+  function tokenAllows(t) {
+    return [["Services", t.allowed_services], ["Ports", t.allowed_firewall_ports], ["Packages", t.allowed_packages], ["Namespaces", t.allowed_k8s_namespaces]]
+      .filter(function (x) {
+        return (x[1] || []).length;
+      })
+      .map(function (x) {
+        return x[0] + ": " + x[1].join(", ");
+      })
+      .join("\n");
+  }
+
+  function renderIssued() {
+    const x = state.issued;
+    $("enroll-issued").hidden = !x;
+    $("enroll-form").hidden = Boolean(x) || state.unsupported.has("enroll_tokens");
+    if (!x) {
+      return;
+    }
+    const t = x.token;
+    const p = PLATFORMS[x.platform];
+    setText($("issued-h"), p.run);
+    setHTML(
+      $("issued-body"),
+      h`${x.command ? h`<pre class="code code-lg" tabindex="0" aria-label="Install command">${x.command}</pre>` : h`<p class="note note-warn">The server returned no ${p.label} command for this token.</p>`}
+      <div class="actions">
+        <button type="button" class="btn btn-primary" data-act="enr-copy" data-fk="enr-copy" ${x.command ? "" : "disabled"}>${icon("copy")}Copy command</button>
+        ${x.platform === "kubernetes" && x.raw ? h`<button type="button" class="btn" data-act="enr-yaml" data-fk="enr-yaml">${icon("download")}Download k8s.yaml</button>` : ""}
+        <button type="button" class="btn" data-act="enr-done" data-fk="enr-done">Done / Clear</button>
+      </div>
+      <p class="hint">Copy it now. The token inside is shown only this once, and anyone who has it can enroll an agent until it runs out.</p>
+      <div class="issued-meta">${platformBadge(x.platform)}${roleTag(t.role)}${modeBadge(t)}<span>${plural(t.max_uses, "use")}</span><span>Expires ${until(t.expires_at, "now")}</span>${x.agentURL ? h`<span>Connects to <span class="mono">${x.agentURL}</span></span>` : ""}</div>
+      ${x.caFingerprint ? h`<button type="button" class="ca-pill" data-act="enr-copy-ca" data-fk="enr-ca" title="Copy. Compare it with the fingerprint the installer prints.">${icon("shieldcheck")}<span>CA SHA-256</span><span class="mono">${x.caFingerprint}</span></button>` : ""}`
+    );
+    const live = liveToken(x);
+    const st = tokenState(live).key;
+    const got = joinedNow(x);
+    const more = st === "active" && got.count < live.max_uses;
+    $("issued-status").classList.toggle("is-joined", got.count > 0);
+    setHTML(
+      $("issued-status"),
+      got.count
+        ? h`<span class="issued-line tone-text-emerald">${icon("check")}<b>${got.ids.length ? "Enrolled: " + got.ids.slice(-3).reverse().join(", ") + "!" : plural(got.count, "agent") + " enrolled"}</b></span><span class="issued-sub">${got.count} of ${plural(live.max_uses, "use")}${more ? ". Still listening for more." : ""}</span><button type="button" class="btn btn-sm" data-act="view" data-view="topology" data-fk="enr-arch">Open Architecture</button>`
+        : st === "active"
+          ? h`<span class="dot dot-violet is-waiting"></span><b>Waiting for agent to connect…</b><span class="issued-sub">This updates by itself. You can leave the page open.</span>`
+          : h`<span class="issued-line tone-text-amber">${icon("alert")}<b>${st === "revoked" ? "This token was revoked" : "This token expired before anyone used it"}</b></span><span class="issued-sub">Clear it and generate a new command.</span>`
+    );
+  }
+
+  function tokenRow(t) {
+    const st = tokenState(t);
+    const max = Number(t.max_uses) || 1;
+    const used = Math.min(max, Number(t.uses) || 0);
+    const name = t.cluster_name || t.agent_id_prefix;
+    const both = t.cluster_name && t.agent_id_prefix;
+    return h`<tr class="${st.key === "active" ? "" : "is-spent"}">
+      <td data-label="Platform">${platformBadge(t.platform)}</td>
+      <td data-label="Role">${roleTag(t.role)}</td>
+      <td data-label="Prefix / cluster">${name ? h`<span class="mono token-name">${name}${both ? h`<span class="faint">${t.agent_id_prefix}</span>` : ""}</span>` : h`<span class="faint">Any</span>`}</td>
+      <td data-label="Mode">${modeBadge(t)}</td>
+      <td data-label="Uses"><span class="uses"><span>${used} / ${max}</span><svg class="bar bar-violet" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-bg" width="100" height="4"/><rect class="bar-fill" width="${((used / max) * 100).toFixed(1)}" height="4"/></svg></span></td>
+      <td data-label="Expires">${st.key === "active" ? until(t.expires_at, "Expired") : st.key === "expired" ? ago(t.expires_at) : h`<span class="faint">Closed</span>`}</td>
+      <td data-label="Status">${badge(st.tone, st.label)}</td>
+      <td class="cell-actions">${st.key === "active" ? h`<button type="button" class="btn btn-sm btn-danger" data-act="token-revoke" data-id="${t.token_id}" data-fk="revoke-${t.token_id}" ${state.busy.has("token:" + t.token_id) ? "disabled" : ""}>Revoke</button>` : ""}</td>
+    </tr>`;
+  }
+
+  const MAX_TOKENS = 50;
+
+  function renderEnroll() {
+    const off = state.unsupported.has("enroll_tokens");
+    $("enroll-off").hidden = !off;
+    setHTML($("enroll-off"), off ? empty("drift", "Enrollment is not available on this server", "Update vauban-server, or issue a certificate by hand with vauban-server pki issue.") : "");
+    renderEnrollForm();
+    renderIssued();
+    $("tokens-body").parentElement.hidden = off;
+    const active = function (t) {
+      return tokenState(t).key === "active" ? 0 : 1;
+    };
+    const list = state.data.enroll_tokens.slice().sort(function (a, b) {
+      return active(a) - active(b) || timeOf(b.created_at) - timeOf(a.created_at);
+    });
+    setHTML(
+      $("tokens-body"),
+      list.length
+        ? h`<div class="table-wrap table-flat"><table class="table"><thead><tr><th>Platform</th><th>Role</th><th>Prefix / cluster</th><th>Mode</th><th>Uses</th><th>Expires</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>${list.slice(0, MAX_TOKENS).map(tokenRow)}</tbody></table></div>${list.length > MAX_TOKENS ? h`<p class="hint tokens-more">Showing ${MAX_TOKENS} of ${list.length}, active ones first.</p>` : ""}`
+        : empty("enroll", "No enrollment tokens", "Each command you generate is listed here, so you can see who used it and revoke it early.")
+    );
+  }
+
+  function revokeToken(el) {
+    const id = attr(el, "id");
+    const t = state.data.enroll_tokens.find(function (x) {
+      return x.token_id === id;
+    });
+    if (!t) {
+      return;
+    }
+    const name = t.cluster_name || t.agent_id_prefix;
+    askDelete(
+      "Revoke this token?",
+      "The " + (PLATFORMS[t.platform] || { label: "install" }).label + " command" + (name ? " for " + name : "") + " stops working at once. Agents that already enrolled stay connected.",
+      function () {
+        change("token:" + id, async function () {
+          await api(API_TOKENS + "/" + encodeURIComponent(id), { method: "DELETE" });
+          return "Token revoked";
+        });
+      },
+      "Revoke"
+    );
   }
 
   /* ---------------------------------------------------------------- *
@@ -4874,7 +5655,7 @@
       $("agents-body"),
       agents.length
         ? h`<div class="table-wrap table-flat"><table class="table"><thead><tr><th>Agent</th><th>Role</th><th>Hostname</th><th>Version</th><th>Last check-in</th><th>First seen</th></tr></thead><tbody>${agents.map(agentRow)}</tbody></table></div>`
-        : empty("server", "No agents enrolled", "Issue a client certificate with vauban-server pki issue, then start the agent.")
+        : empty("server", "No agents enrolled", "Create a one-line install command, or issue a certificate by hand with vauban-server pki issue.", enrollButton("access-enroll"))
     );
     setHTML(
       $("crl-body"),
@@ -5067,7 +5848,7 @@
       }
     };
     m.hosts.forEach(function (n) {
-      add(["machine", n.name, n.agentId, n.os].concat(hostTargets(n)), { icon: "server", title: n.name, sub: n.agentId, id: n.id });
+      add(["machine", n.name, n.agentId, n.os, n.k8s ? "kubernetes " + n.k8s.cluster_name : ""].concat(hostTargets(n)), { icon: "server", title: n.name, sub: n.agentId, id: n.id });
     });
     m.sappers.forEach(function (n) {
       add(["sapper auditor", n.agentId], { icon: "radar", title: n.agentId, sub: "Auditor", id: n.id });
@@ -5080,12 +5861,17 @@
         const d = describeFinding(f);
         const host = m.hostByAgent.get(f.owner);
         const where = host ? host.name : f.target_host;
-        add(["finding", d.title, f.target_host, ":" + f.port, where], { icon: d.icon, title: d.title + " on :" + f.port, sub: where, id: host ? host.id : "target:" + f.target_host, tab: "issues" });
+        add(["finding", d.title, f.target_host, ":" + f.port, where], { icon: d.icon, title: d.title + (f.port ? " on :" + f.port : ""), sub: where, id: host ? host.id : "target:" + f.target_host, tab: "issues" });
       });
       m.hosts.concat(m.targets).forEach(function (n) {
         n.ports.forEach(function (p) {
           const k = PORT_KINDS[p.kind];
           add(["port", ":" + p.port, p.proto, p.process, k.label, n.name], { icon: k.icon, title: ":" + p.port + " " + p.process, sub: n.name + ", " + k.label.toLowerCase(), id: n.id, port: p.key, tab: "ports" });
+        });
+      });
+      m.hosts.forEach(function (n) {
+        clusterPods(n).forEach(function (p) {
+          add(["pod", p.name, p.namespace, n.name], { icon: "helm", title: p.name, sub: "Pod in " + p.namespace, id: n.id, tab: "kubernetes", query: p.name });
         });
       });
     }
@@ -5122,7 +5908,7 @@
     const x = state.searchHits[i];
     if (x) {
       $("search-dialog").close();
-      openInspector(x.id, { tab: x.tab, port: x.port });
+      openInspector(x.id, { tab: x.tab, port: x.port, query: x.query });
     }
   }
 
@@ -5176,7 +5962,7 @@
     return ok;
   }
 
-  async function copyText(text, done) {
+  async function copyText(text, done, failed) {
     let ok = Boolean(text);
     if (ok) {
       try {
@@ -5185,7 +5971,8 @@
         ok = legacyCopy(text);
       }
     }
-    toast(ok ? done : "Could not copy. Open Orders to select the command by hand.", ok ? "" : "error");
+    toast(ok ? done : failed || "Could not copy. Open Orders to select the command by hand.", ok ? "" : "error");
+    return ok;
   }
 
   /* ---------------------------------------------------------------- *
@@ -5253,6 +6040,29 @@
     select: (el) => select(attr(el, "id")),
     "open-host": (el) => openInspector(attr(el, "id"), state.view === "findings" ? { tab: "issues" } : {}),
     "open-port": (el) => select(attr(el, "id"), { port: attr(el, "port"), tab: "ports" }),
+    "open-k8s": (el) => openInspector(attr(el, "id"), { tab: "kubernetes", query: attr(el, "query") }),
+    "k8s-order": openK8sOrder,
+    "bld-workload": function (el) {
+      fillWorkload(attr(el, "ns"), attr(el, "kind"), attr(el, "name"));
+      renderBuilder();
+    },
+    "enr-platform": function (el) {
+      choosePlatform(attr(el, "platform"));
+    },
+    "enr-role": function (el) {
+      state.enroll.role = attr(el, "role");
+      $("enr-policy").open = state.enroll.role === SAPPER || Boolean($("enr-target").value.trim());
+      renderEnrollForm();
+    },
+    "enr-mode": function (el) {
+      state.enroll.readOnly = attr(el, "mode") === "read";
+      renderEnrollForm();
+    },
+    "enr-copy": copyIssued,
+    "enr-copy-ca": () => copyText(state.issued.caFingerprint, "Fingerprint copied", "Could not copy. Select the fingerprint by hand."),
+    "enr-yaml": downloadManifest,
+    "enr-done": finishIssued,
+    "token-revoke": revokeToken,
     "inspector-close": closeInspector,
     "insp-tab": function (el) {
       state.inspTab = attr(el, "tab");
@@ -5542,6 +6352,10 @@
         state.invQuery = ev.target.value;
         renderInspector();
         tickAges();
+      } else if (ev.target.id === "k8s-query") {
+        state.k8sQuery = ev.target.value;
+        renderInspector();
+        tickAges();
       } else if (field && state.policyDraft) {
         state.policyDraft[field] = ev.target.value;
       }
@@ -5672,6 +6486,14 @@
     $("policy-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       submitForm(this, submitPolicy);
+    });
+
+    $("enroll-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      submitForm(this, submitEnroll);
+    });
+    $("enr-uses").addEventListener("change", function () {
+      state.enroll.usesTouched = true;
     });
 
     $("sheet-task").addEventListener("close", function () {

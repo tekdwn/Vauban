@@ -625,6 +625,7 @@ code {
 .dot-emerald { --dot: var(--emerald); }
 .dot-amber { --dot: var(--amber); }
 .dot-muted { --dot: var(--mute); }
+.dot-violet { --dot: var(--violet); }
 .dot-tone { --dot: var(--tone); }
 
 .dot.is-pulsing {
@@ -634,6 +635,15 @@ code {
 @keyframes pulse {
   0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5); }
   60%, 100% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0); }
+}
+
+.dot.is-waiting {
+  animation: waiting 1.6s ease-out infinite;
+}
+
+@keyframes waiting {
+  0% { box-shadow: 0 0 0 0 rgba(168, 85, 247, 0.55); }
+  70%, 100% { box-shadow: 0 0 0 9px rgba(168, 85, 247, 0); }
 }
 
 .spinner {
@@ -1594,6 +1604,26 @@ kbd {
   font-size: 12.5px;
 }
 
+.card-k8s {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--soft);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.k8s-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.k8s-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .card-empty {
   color: var(--soft);
   font-size: 12.5px;
@@ -2267,17 +2297,19 @@ kbd {
 
 .insp-tabs {
   display: flex;
-  gap: 2px;
   padding: 0 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .insp-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 6px;
   height: 38px;
-  padding: 0 10px;
+  padding: 0 8px;
   color: var(--soft);
   font-size: 13px;
   font-weight: 500;
@@ -2564,6 +2596,83 @@ kbd {
   margin-bottom: 7px;
   color: var(--soft);
   font-size: 12.5px;
+}
+
+/* Kubernetes tab */
+.k8s-section h3 .seg-num {
+  margin-left: 4px;
+}
+
+.k8s-section .search-field {
+  margin-top: 10px;
+}
+
+.k8s-section > .hint {
+  margin-top: 6px;
+}
+
+.pod {
+  display: grid;
+  gap: 8px;
+  padding: 14px 0;
+}
+
+.pod + .pod,
+.k8s-row + .k8s-row {
+  border-top: 1px solid var(--line);
+}
+
+.pod-top,
+.k8s-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pod-top b,
+.k8s-row b {
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.k8s-row {
+  padding: 11px 0;
+}
+
+.k8s-row > div {
+  min-width: 0;
+}
+
+.pod-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  color: var(--soft);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.pod-top + .pod-meta {
+  margin-top: -5px;
+}
+
+.pod-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pod-meta .i {
+  width: 12px;
+  height: 12px;
+}
+
+.pod-image {
+  color: var(--soft);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 /* Findings -------------------------------------------------------------------- */
@@ -2971,6 +3080,7 @@ kbd {
 .bar-emerald .bar-fill { fill: var(--emerald); }
 .bar-amber .bar-fill { fill: var(--amber); }
 .bar-rose .bar-fill { fill: var(--rose); }
+.bar-violet .bar-fill { fill: var(--violet); }
 
 .page > .hint,
 #posture-body > .hint {
@@ -3015,6 +3125,7 @@ kbd {
 
 .builder {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   padding-bottom: 18px;
 }
@@ -3033,17 +3144,75 @@ kbd {
   gap: 10px;
 }
 
-/* Two firewall actions above three service and package ones. */
-.action-cards-5 {
+/* Host: two firewall actions above three service and package ones. Then three for Kubernetes. */
+.action-cards-8 {
   grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
 }
 
-.action-cards-5 .action-card {
+.action-cards-8 .action-card {
+  grid-column: span 2;
+  align-content: start;
+  padding: 11px 12px;
+}
+
+.action-cards-8 .action-group + .action-card,
+.action-cards-8 .action-group + .action-card + .action-card {
+  grid-column: span 3;
+}
+
+.action-cards-8 .action-group ~ .action-group ~ .action-card {
   grid-column: span 2;
 }
 
-.action-cards-5 .action-card:nth-child(-n + 2) {
-  grid-column: span 3;
+.action-group {
+  grid-column: 1 / -1;
+  color: var(--soft);
+  font-size: 12.5px;
+}
+
+.action-group ~ .action-group {
+  margin-top: 6px;
+}
+
+/* Name beside its icon, so three rows stay short. */
+.action-cards-8 .action-card,
+.pick-cards .action-card {
+  grid-template-columns: auto 1fr;
+  column-gap: 10px;
+}
+
+.action-cards-8 .action-card .i,
+.pick-cards .action-card .i {
+  margin: 2px 0 0;
+}
+
+.action-cards-8 .action-card > :last-child {
+  grid-column: 1 / -1;
+}
+
+.pick-cards {
+  display: grid;
+  gap: 10px;
+}
+
+.pick-cards-3 { grid-template-columns: repeat(3, 1fr); }
+.pick-cards-2 { grid-template-columns: repeat(2, 1fr); }
+
+.pick-cards .action-card {
+  align-content: start;
+}
+
+.pick-cards .action-card [data-icon] {
+  grid-row: span 2;
+}
+
+.action-card:disabled {
+  opacity: 0.55;
+}
+
+.action-card:disabled:hover {
+  border-color: var(--line);
 }
 
 .action-card {
@@ -3102,12 +3271,37 @@ kbd {
 
 .form-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
 .span-2 {
   grid-column: span 2;
+}
+
+.field > label {
+  color: var(--soft);
+}
+
+.with-presets {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.with-presets .input {
+  width: 64px;
+  flex: none;
+}
+
+.with-presets .chips {
+  flex-wrap: nowrap;
+}
+
+.np-denies {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
 }
 
 .suggest {
@@ -3417,6 +3611,179 @@ kbd {
 
 .rule-times dd {
   overflow-wrap: anywhere;
+}
+
+/* Enroll view ------------------------------------------------------------------------- */
+
+.enr-block {
+  display: grid;
+  gap: 10px;
+}
+
+.enr-mode {
+  justify-self: start;
+}
+
+.more summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 500;
+  border-radius: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.more summary::-webkit-details-marker {
+  display: none;
+}
+
+.more summary:hover {
+  color: var(--ink);
+}
+
+.more-caret {
+  transform: rotate(-90deg);
+  transition: transform 0.18s var(--ease);
+}
+
+.more[open] .more-caret {
+  transform: none;
+}
+
+.more > .launch-grid {
+  margin: 12px 0 10px;
+}
+
+.issued {
+  margin-bottom: 26px;
+  border-color: rgba(168, 85, 247, 0.45);
+  overflow: hidden;
+}
+
+.issued .panel-head h2:focus {
+  outline: none;
+}
+
+.badge [data-icon] {
+  display: contents;
+}
+
+#issued-body {
+  display: grid;
+  gap: 14px;
+  padding: 0 18px 18px;
+}
+
+.code-lg {
+  padding: 18px 20px;
+  border-color: rgba(168, 85, 247, 0.3);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.issued-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  color: var(--soft);
+  font-size: 12.5px;
+}
+
+.issued-meta .mono {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.ca-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 12px 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  color: var(--soft);
+  font-size: 12px;
+  text-align: left;
+}
+
+.ca-pill:hover {
+  border-color: var(--violet);
+}
+
+.ca-pill > span {
+  flex: none;
+}
+
+.ca-pill .mono {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.ca-pill .i {
+  width: 13px;
+  height: 13px;
+  color: var(--violet-ink);
+}
+
+.issued-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 11px;
+  min-height: 52px;
+  padding: 11px 18px;
+  border-top: 1px solid var(--line);
+  background: rgba(168, 85, 247, 0.07);
+  font-size: 13.5px;
+}
+
+.issued-status.is-joined {
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.issued-status .btn {
+  margin-left: auto;
+}
+
+.issued-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.issued-sub {
+  color: var(--soft);
+  font-size: 12.5px;
+}
+
+.uses {
+  display: grid;
+  gap: 6px;
+  width: 84px;
+}
+
+.token-name {
+  display: inline-grid;
+  overflow-wrap: anywhere;
+}
+
+.is-spent td:not(:last-child) > * {
+  opacity: 0.6;
+}
+
+.tokens-more {
+  padding: 12px 18px;
 }
 
 /* Access view ------------------------------------------------------------------------- */
@@ -3925,8 +4292,37 @@ dialog::backdrop {
   .teams {
     grid-template-columns: 1fr;
   }
-  .action-cards-5 .action-card:nth-child(n) {
+  .action-cards-8 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .action-cards-8 .action-card,
+  .action-cards-8 .action-group + .action-card,
+  .action-cards-8 .action-group + .action-card + .action-card,
+  .action-cards-8 .action-group ~ .action-group ~ .action-card {
     grid-column: auto;
+  }
+  .action-cards-8 .action-card [data-icon] {
+    grid-row: auto;
+  }
+  .pick-cards,
+  .np-denies {
+    grid-template-columns: 1fr;
+  }
+  [data-k8s="scale"] {
+    grid-column: span 2;
+  }
+  .code-lg {
+    padding: 14px;
+    font-size: 13px;
+  }
+  .ca-pill {
+    flex-wrap: wrap;
+  }
+  .ca-pill .mono {
+    flex-basis: 100%;
+  }
+  .issued-status .btn {
+    margin-left: 0;
   }
   .team + .team {
     border-left: 0;
