@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -32,6 +33,8 @@ const (
 var (
 	ErrInsecureConfigPermissions = errors.New("starfort/config: configuration file must not be group- or world-writable")
 	ErrInvalidConfig             = errors.New("starfort/config: invalid configuration")
+
+	reK8sLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
 // RemediationAllowlist defines the strict local execution boundaries for privileged
@@ -40,6 +43,7 @@ type RemediationAllowlist struct {
 	AllowedServices      []string `json:"allowed_services,omitempty"`
 	AllowedPackages      []string `json:"allowed_packages,omitempty"`
 	AllowedFirewallPorts []uint16 `json:"allowed_firewall_ports,omitempty"`
+	AllowedK8sNamespaces []string `json:"allowed_k8s_namespaces,omitempty"`
 	PackageManager       string   `json:"package_manager,omitempty"`  // "apt" or "dnf"
 	FirewallBackend      string   `json:"firewall_backend,omitempty"` // "ufw" or "iptables"
 }
@@ -55,6 +59,12 @@ type Config struct {
 	NonceStatePath      string               `json:"nonce_state_path,omitempty"`
 	PollIntervalSeconds int                  `json:"poll_interval_seconds,omitempty"`
 	PollJitterFraction  float64              `json:"poll_jitter_fraction,omitempty"`
+	ClusterName         string               `json:"cluster_name,omitempty"`
+	KubeEnabled         bool                 `json:"kube_enabled,omitempty"`
+	KubeAPIServer       string               `json:"kube_api_server,omitempty"`
+	KubeTokenPath       string               `json:"kube_token_path,omitempty"`
+	KubeCAPath          string               `json:"kube_ca_path,omitempty"`
+	KubeNodeName        string               `json:"kube_node_name,omitempty"`
 	Allowlist           RemediationAllowlist `json:"allowlist,omitempty"`
 }
 
@@ -174,6 +184,31 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("%w: allowlist.allowed_firewall_ports[%d]=0", ErrInvalidConfig, i)
 		}
 	}
+	for i, ns := range c.Allowlist.AllowedK8sNamespaces {
+		if protocol.ContainsShellMetacharacters(ns) || !reK8sLabel.MatchString(ns) {
+			return fmt.Errorf("%w: allowlist.allowed_k8s_namespaces[%d]=%q must be a valid RFC 1123 DNS label", ErrInvalidConfig, i, ns)
+		}
+	}
+
+	c.ClusterName = strings.TrimSpace(c.ClusterName)
+	if c.ClusterName != "" {
+		if protocol.ContainsShellMetacharacters(c.ClusterName) || !reK8sLabel.MatchString(c.ClusterName) {
+			return fmt.Errorf("%w: cluster_name %q must be a valid RFC 1123 DNS label", ErrInvalidConfig, c.ClusterName)
+		}
+	}
+	c.KubeNodeName = strings.TrimSpace(c.KubeNodeName)
+	if c.KubeNodeName != "" && protocol.ContainsShellMetacharacters(c.KubeNodeName) {
+		return fmt.Errorf("%w: kube_node_name contains forbidden characters", ErrInvalidConfig)
+	}
+	c.KubeAPIServer = strings.TrimRight(strings.TrimSpace(c.KubeAPIServer), "/")
+	if c.KubeAPIServer != "" {
+		ku, err := url.Parse(c.KubeAPIServer)
+		if err != nil || ku.Scheme != "https" || ku.Hostname() == "" {
+			return fmt.Errorf("%w: kube_api_server must be a valid https:// URL", ErrInvalidConfig)
+		}
+	}
+	c.KubeTokenPath = strings.TrimSpace(c.KubeTokenPath)
+	c.KubeCAPath = strings.TrimSpace(c.KubeCAPath)
 
 	return nil
 }

@@ -119,6 +119,7 @@ func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 			AllowedServices:      slices.Clone(cfg.Allowlist.AllowedServices),
 			AllowedPackages:      slices.Clone(cfg.Allowlist.AllowedPackages),
 			AllowedFirewallPorts: slices.Clone(cfg.Allowlist.AllowedFirewallPorts),
+			AllowedK8sNamespaces: slices.Clone(cfg.Allowlist.AllowedK8sNamespaces),
 			PackageManager:       cfg.Allowlist.PackageManager,
 			FirewallBackend:      cfg.Allowlist.FirewallBackend,
 		},
@@ -144,9 +145,30 @@ func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 		nowFn = time.Now
 	}
 
+	logOut := opts.LogOut
+	if logOut == nil {
+		logOut = io.Discard
+	}
+
 	coll := opts.Collector
 	if coll == nil {
-		coll = collector.New(collector.Options{NowFn: nowFn})
+		collOpts := collector.Options{NowFn: nowFn}
+		if cfg.KubeEnabled {
+			nodeName := cfg.KubeNodeName
+			if nodeName == "" {
+				nodeName = strings.TrimSpace(os.Getenv("MY_NODE_NAME"))
+			}
+			collOpts.Kube = &collector.KubeOptions{
+				Enabled:     true,
+				ClusterName: cfg.ClusterName,
+				APIServer:   cfg.KubeAPIServer,
+				TokenPath:   cfg.KubeTokenPath,
+				CAPath:      cfg.KubeCAPath,
+				NodeName:    nodeName,
+				LogOut:      logOut,
+			}
+		}
+		coll = collector.New(collOpts)
 	}
 
 	execEngine := opts.Executor
@@ -156,15 +178,18 @@ func New(cfg *config.Config, readOnly bool, opts Options) (*Agent, error) {
 		if cfg.NonceStatePath != "" {
 			execOpts = append(execOpts, executor.WithNonceStateFile(cfg.NonceStatePath))
 		}
+		if cfg.KubeEnabled || len(cfg.Allowlist.AllowedK8sNamespaces) > 0 || cfg.KubeAPIServer != "" {
+			execOpts = append(execOpts, executor.WithKubeConfig(executor.KubeConfig{
+				APIServer:         cfg.KubeAPIServer,
+				TokenPath:         cfg.KubeTokenPath,
+				CAPath:            cfg.KubeCAPath,
+				AllowedNamespaces: slices.Clone(cfg.Allowlist.AllowedK8sNamespaces),
+			}))
+		}
 		execEngine, err = executor.New(agentID, adminPub, readOnly, cfg.Allowlist, execOpts...)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	logOut := opts.LogOut
-	if logOut == nil {
-		logOut = io.Discard
 	}
 
 	tr := &http.Transport{
@@ -305,6 +330,7 @@ func (a *Agent) remediationCapabilities() *protocol.HostRemediationCapabilities 
 		AllowedServices:      slices.Clone(a.allowlist.AllowedServices),
 		AllowedPackages:      slices.Clone(a.allowlist.AllowedPackages),
 		AllowedFirewallPorts: slices.Clone(a.allowlist.AllowedFirewallPorts),
+		AllowedK8sNamespaces: slices.Clone(a.allowlist.AllowedK8sNamespaces),
 		FirewallBackend:      a.allowlist.FirewallBackend,
 		PackageManager:       a.allowlist.PackageManager,
 	}

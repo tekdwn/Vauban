@@ -69,7 +69,8 @@ type Options struct {
 	HostnameFn           func() (string, error)
 	Runner               CommandRunner // Defaults to ExecRunner{}
 	NowFn                func() time.Time
-	LittleEndian         *bool         // Optional override for deterministic cross-platform tests
+	LittleEndian         *bool        // Optional override for deterministic cross-platform tests
+	Kube                 *KubeOptions // Optional read-only pure-Go Kubernetes API posture options
 }
 
 // Collector gathers low-privilege read-only HostInventory snapshots.
@@ -86,6 +87,7 @@ type Collector struct {
 	runner               CommandRunner
 	nowFn                func() time.Time
 	littleEndian         bool
+	kube                 *KubeOptions
 }
 
 // New constructs a Collector with safe defaults.
@@ -138,6 +140,11 @@ func New(opts Options) *Collector {
 	if opts.LittleEndian != nil {
 		le = *opts.LittleEndian
 	}
+	var kubeOpts *KubeOptions
+	if opts.Kube != nil {
+		cp := *opts.Kube
+		kubeOpts = &cp
+	}
 
 	return &Collector{
 		procRoot:             procRoot,
@@ -152,6 +159,7 @@ func New(opts Options) *Collector {
 		runner:               runner,
 		nowFn:                nowFn,
 		littleEndian:         le,
+		kube:                 kubeOpts,
 	}
 }
 
@@ -175,6 +183,10 @@ func (c *Collector) Collect(ctx context.Context, agentID string) (protocol.HostI
 	units := c.collectSystemdUnits(cmdCtx)
 	pkgs := c.collectInstalledPackages(cmdCtx)
 	hardening := c.collectHardeningPosture(units)
+	var k8sPosture *protocol.KubernetesPosture
+	if c.kube != nil && c.kube.Enabled {
+		k8sPosture = c.collectKubernetesPosture(cmdCtx, hostname)
+	}
 
 	inv := protocol.HostInventory{
 		AgentID:          agentID,
@@ -185,6 +197,7 @@ func (c *Collector) Collect(ctx context.Context, agentID string) (protocol.HostI
 		SystemdUnits:     units,
 		Packages:         pkgs,
 		Hardening:        hardening,
+		Kubernetes:       k8sPosture,
 	}
 	if err := inv.Validate(); err != nil {
 		return protocol.HostInventory{}, err

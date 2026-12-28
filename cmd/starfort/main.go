@@ -25,6 +25,10 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "enroll" {
+		return runEnroll(args[1:], stdout, stderr)
+	}
+
 	fs := flag.NewFlagSet("starfort", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 

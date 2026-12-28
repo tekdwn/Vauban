@@ -83,6 +83,11 @@ func printUsage(w io.Writer) {
   vauban-ctl tasks     [-server https://127.0.0.1:9444] [-token-file ...] [-ca-cert ...] [-id <task-id>] [-json]
   vauban-ctl inspect   -file <task.json> [-pub admin_ed25519.pub]
   vauban-ctl sign      -key <admin_ed25519.key> -agent <agent-id> -action <action> [action flags] [-out signed.json] [-submit]
+                       Host actions: ACTION_RELOAD_SERVICE, ACTION_MANAGE_SERVICE, ACTION_UPDATE_PACKAGE,
+                                     ACTION_APPLY_FIREWALL_RULE, ACTION_REVOKE_FIREWALL_RULE
+                       K8s actions:  ACTION_K8S_ROLLOUT_RESTART (-ns -kind -name)
+                                     ACTION_K8S_SCALE_WORKLOAD (-ns -kind -name -replicas)
+                                     ACTION_K8S_APPLY_NETWORK_POLICY (-ns -policy -selector-key -selector-val [-deny-ingress] [-deny-egress])
   vauban-ctl submit    -file <signed-task.json> [-pub admin_ed25519.pub] [-server ...] [-token-file ...] [-ca-cert ...]
   vauban-ctl revoke    -serial <cert-serial-hex> [-reason "compromised host"] [-server ...] [-token-file ...] [-ca-cert ...]`)
 }
@@ -271,6 +276,8 @@ func recommendForFinding(f protocol.SecurityFinding) (string, string) {
 			return rec, cmd
 		case strings.Contains(lowerRule, "update"):
 			return "Apply pending security package upgrades via signed ACTION_UPDATE_PACKAGE", ""
+		case strings.HasPrefix(lowerRule, "k8s"):
+			return "Isolate or restart affected Kubernetes workload via signed ACTION_K8S_APPLY_NETWORK_POLICY, ACTION_K8S_ROLLOUT_RESTART, or ACTION_K8S_SCALE_WORKLOAD", ""
 		default:
 			rec := "Update reverse-proxy TLS/header/path configuration and trigger signed ACTION_RELOAD_SERVICE or ACTION_MANAGE_SERVICE"
 			if !validAgent {
@@ -437,6 +444,19 @@ func describeTaskAction(task protocol.SignedRemediationTask) string {
 		if p := task.Parameters.RevokeFirewallRule; p != nil {
 			return fmt.Sprintf("revoke %s %s firewall rule for %s/%d from %s", p.Direction, p.Decision, p.Protocol, p.Port, p.SourceCIDR)
 		}
+	case protocol.ActionK8sRolloutRestart:
+		if p := task.Parameters.K8sRolloutRestart; p != nil {
+			return fmt.Sprintf("rollout restart kubernetes %s %s/%s", p.Kind, p.Namespace, p.Name)
+		}
+	case protocol.ActionK8sScaleWorkload:
+		if p := task.Parameters.K8sScaleWorkload; p != nil {
+			return fmt.Sprintf("scale kubernetes %s %s/%s to %d replicas", p.Kind, p.Namespace, p.Name, p.Replicas)
+		}
+	case protocol.ActionK8sApplyNetworkPolicy:
+		if p := task.Parameters.K8sApplyNetworkPolicy; p != nil {
+			return fmt.Sprintf("apply kubernetes NetworkPolicy %s/%s on %s=%s (deny_ingress=%t deny_egress=%t)",
+				p.Namespace, p.PolicyName, p.PodSelectorKey, p.PodSelectorValue, p.DenyIngress, p.DenyEgress)
+		}
 	}
 	return string(task.Action)
 }
@@ -452,7 +472,7 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 
 	taskID := fs.String("task-id", "", "Explicit task ID (auto-generated if omitted)")
 	agentID := fs.String("agent", "", "Target starfort agent ID (client cert CN)")
-	actionStr := fs.String("action", "", "ActionType: ACTION_RELOAD_SERVICE, ACTION_MANAGE_SERVICE, ACTION_UPDATE_PACKAGE, ACTION_APPLY_FIREWALL_RULE, or ACTION_REVOKE_FIREWALL_RULE")
+	actionStr := fs.String("action", "", "ActionType: ACTION_RELOAD_SERVICE, ACTION_MANAGE_SERVICE, ACTION_UPDATE_PACKAGE, ACTION_APPLY_FIREWALL_RULE, ACTION_REVOKE_FIREWALL_RULE, ACTION_K8S_ROLLOUT_RESTART, ACTION_K8S_SCALE_WORKLOAD, or ACTION_K8S_APPLY_NETWORK_POLICY")
 	ttl := fs.Duration("ttl", 15*time.Minute, "Task expiration TTL (max 24h)")
 
 	unitName := fs.String("unit", "", "Systemd unit for ACTION_RELOAD_SERVICE or ACTION_MANAGE_SERVICE (e.g. nginx.service)")
@@ -468,6 +488,22 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 	fwProto := fs.String("proto", "tcp", "Transport protocol: tcp or udp")
 	fwCIDR := fs.String("cidr", "", "Canonical IPv4/IPv6 CIDR for ACTION_APPLY_FIREWALL_RULE or ACTION_REVOKE_FIREWALL_RULE (e.g. 0.0.0.0/0)")
 	fwPort := fs.Uint("port", 0, "TCP/UDP port (1..65535) for ACTION_APPLY_FIREWALL_RULE or ACTION_REVOKE_FIREWALL_RULE")
+
+	var k8sNS string
+	fs.StringVar(&k8sNS, "ns", "", "Kubernetes namespace (RFC 1123 label) for ACTION_K8S_*")
+	fs.StringVar(&k8sNS, "namespace", "", "Alias for -ns")
+	k8sKind := fs.String("kind", "", "Kubernetes workload kind: Deployment, DaemonSet, or StatefulSet")
+	k8sName := fs.String("name", "", "Kubernetes workload name for ACTION_K8S_ROLLOUT_RESTART or ACTION_K8S_SCALE_WORKLOAD")
+	k8sReplicas := fs.Int("replicas", 0, "Target replica count (0..100) for ACTION_K8S_SCALE_WORKLOAD")
+	var k8sPolicy string
+	fs.StringVar(&k8sPolicy, "policy", "", "NetworkPolicy name for ACTION_K8S_APPLY_NETWORK_POLICY")
+	fs.StringVar(&k8sPolicy, "policy-name", "", "Alias for -policy")
+	k8sSelKey := fs.String("selector-key", "", "Pod label selector key for ACTION_K8S_APPLY_NETWORK_POLICY")
+	var k8sSelVal string
+	fs.StringVar(&k8sSelVal, "selector-val", "", "Pod label selector value for ACTION_K8S_APPLY_NETWORK_POLICY")
+	fs.StringVar(&k8sSelVal, "selector-value", "", "Alias for -selector-val")
+	k8sDenyIngress := fs.Bool("deny-ingress", false, "Default-deny ingress traffic in ACTION_K8S_APPLY_NETWORK_POLICY")
+	k8sDenyEgress := fs.Bool("deny-egress", false, "Default-deny egress traffic in ACTION_K8S_APPLY_NETWORK_POLICY")
 
 	submitNow := fs.Bool("submit", false, "Immediately POST the signed payload to vauban-server /api/v1/admin/tasks")
 	serverURL := fs.String("server", envOrDefault("VAUBAN_ADMIN_URL", defaultAdminURL), "vauban-server local/VPN admin URL")
@@ -508,7 +544,26 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		act := normalizeActionFlag(*actionStr)
-		params, err := buildActionParams(act, *unitName, svcOp, *pkgName, *pkgVersion, fwDirection, *fwDecision, *fwProto, *fwCIDR, *fwPort)
+		params, err := buildActionParams(act, signFlagInputs{
+			unit:           *unitName,
+			op:             svcOp,
+			pkg:            *pkgName,
+			ver:            *pkgVersion,
+			dir:            fwDirection,
+			dec:            *fwDecision,
+			proto:          *fwProto,
+			cidr:           *fwCIDR,
+			port:           *fwPort,
+			k8sNS:          k8sNS,
+			k8sKind:        *k8sKind,
+			k8sName:        *k8sName,
+			k8sReplicas:    *k8sReplicas,
+			k8sPolicy:      k8sPolicy,
+			k8sSelKey:      *k8sSelKey,
+			k8sSelVal:      k8sSelVal,
+			k8sDenyIngress: *k8sDenyIngress,
+			k8sDenyEgress:  *k8sDenyEgress,
+		})
 		if err != nil {
 			return err
 		}
@@ -676,59 +731,111 @@ func normalizeActionFlag(raw string) protocol.ActionType {
 		return protocol.ActionApplyFirewallRule
 	case "revoke-firewall-rule", "revoke_firewall_rule":
 		return protocol.ActionRevokeFirewallRule
+	case "k8s-rollout-restart", "k8s_rollout_restart":
+		return protocol.ActionK8sRolloutRestart
+	case "k8s-scale-workload", "k8s_scale_workload":
+		return protocol.ActionK8sScaleWorkload
+	case "k8s-apply-network-policy", "k8s_apply_network_policy":
+		return protocol.ActionK8sApplyNetworkPolicy
 	default:
 		return protocol.ActionType(strings.TrimSpace(raw))
 	}
 }
 
-func buildActionParams(
-	act protocol.ActionType,
-	unit, op, pkg, ver, dir, dec, proto, cidr string,
-	port uint,
-) (protocol.ActionParameters, error) {
+func normalizeK8sKind(raw string) protocol.K8sWorkloadKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "deployment":
+		return protocol.K8sKindDeployment
+	case "daemonset":
+		return protocol.K8sKindDaemonSet
+	case "statefulset":
+		return protocol.K8sKindStatefulSet
+	default:
+		return protocol.K8sWorkloadKind(strings.TrimSpace(raw))
+	}
+}
+
+type signFlagInputs struct {
+	unit, op, pkg, ver, dir, dec, proto, cidr string
+	port                                      uint
+	k8sNS, k8sKind, k8sName                   string
+	k8sReplicas                               int
+	k8sPolicy, k8sSelKey, k8sSelVal           string
+	k8sDenyIngress, k8sDenyEgress             bool
+}
+
+func buildActionParams(act protocol.ActionType, in signFlagInputs) (protocol.ActionParameters, error) {
 	switch act {
 	case protocol.ActionReloadService:
 		return protocol.ActionParameters{
-			ReloadService: &protocol.ReloadServiceParams{UnitName: strings.TrimSpace(unit)},
+			ReloadService: &protocol.ReloadServiceParams{UnitName: strings.TrimSpace(in.unit)},
 		}, nil
 	case protocol.ActionManageService:
 		return protocol.ActionParameters{
 			ManageService: &protocol.ManageServiceParams{
-				UnitName:  strings.TrimSpace(unit),
-				Operation: protocol.ServiceOperation(strings.ToLower(strings.TrimSpace(op))),
+				UnitName:  strings.TrimSpace(in.unit),
+				Operation: protocol.ServiceOperation(strings.ToLower(strings.TrimSpace(in.op))),
 			},
 		}, nil
 	case protocol.ActionUpdatePackage:
 		return protocol.ActionParameters{
 			UpdatePackage: &protocol.UpdatePackageParams{
-				PackageName:   strings.TrimSpace(pkg),
-				TargetVersion: strings.TrimSpace(ver),
+				PackageName:   strings.TrimSpace(in.pkg),
+				TargetVersion: strings.TrimSpace(in.ver),
 			},
 		}, nil
 	case protocol.ActionApplyFirewallRule:
-		if port == 0 || port > 65535 {
+		if in.port == 0 || in.port > 65535 {
 			return protocol.ActionParameters{}, fmt.Errorf("%w: -port must be 1..65535", protocol.ErrInvalidPort)
 		}
 		return protocol.ActionParameters{
 			ApplyFirewallRule: &protocol.ApplyFirewallRuleParams{
-				Direction:  protocol.FirewallDirection(strings.TrimSpace(dir)),
-				Decision:   protocol.FirewallDecision(strings.TrimSpace(dec)),
-				Protocol:   protocol.TransportProtocol(strings.TrimSpace(proto)),
-				SourceCIDR: strings.TrimSpace(cidr),
-				Port:       uint16(port),
+				Direction:  protocol.FirewallDirection(strings.TrimSpace(in.dir)),
+				Decision:   protocol.FirewallDecision(strings.TrimSpace(in.dec)),
+				Protocol:   protocol.TransportProtocol(strings.TrimSpace(in.proto)),
+				SourceCIDR: strings.TrimSpace(in.cidr),
+				Port:       uint16(in.port),
 			},
 		}, nil
 	case protocol.ActionRevokeFirewallRule:
-		if port == 0 || port > 65535 {
+		if in.port == 0 || in.port > 65535 {
 			return protocol.ActionParameters{}, fmt.Errorf("%w: -port must be 1..65535", protocol.ErrInvalidPort)
 		}
 		return protocol.ActionParameters{
 			RevokeFirewallRule: &protocol.ApplyFirewallRuleParams{
-				Direction:  protocol.FirewallDirection(strings.TrimSpace(dir)),
-				Decision:   protocol.FirewallDecision(strings.TrimSpace(dec)),
-				Protocol:   protocol.TransportProtocol(strings.TrimSpace(proto)),
-				SourceCIDR: strings.TrimSpace(cidr),
-				Port:       uint16(port),
+				Direction:  protocol.FirewallDirection(strings.TrimSpace(in.dir)),
+				Decision:   protocol.FirewallDecision(strings.TrimSpace(in.dec)),
+				Protocol:   protocol.TransportProtocol(strings.TrimSpace(in.proto)),
+				SourceCIDR: strings.TrimSpace(in.cidr),
+				Port:       uint16(in.port),
+			},
+		}, nil
+	case protocol.ActionK8sRolloutRestart:
+		return protocol.ActionParameters{
+			K8sRolloutRestart: &protocol.K8sRolloutRestartParams{
+				Namespace: strings.TrimSpace(in.k8sNS),
+				Kind:      normalizeK8sKind(in.k8sKind),
+				Name:      strings.TrimSpace(in.k8sName),
+			},
+		}, nil
+	case protocol.ActionK8sScaleWorkload:
+		return protocol.ActionParameters{
+			K8sScaleWorkload: &protocol.K8sScaleWorkloadParams{
+				Namespace: strings.TrimSpace(in.k8sNS),
+				Kind:      normalizeK8sKind(in.k8sKind),
+				Name:      strings.TrimSpace(in.k8sName),
+				Replicas:  in.k8sReplicas,
+			},
+		}, nil
+	case protocol.ActionK8sApplyNetworkPolicy:
+		return protocol.ActionParameters{
+			K8sApplyNetworkPolicy: &protocol.K8sApplyNetworkPolicyParams{
+				Namespace:        strings.TrimSpace(in.k8sNS),
+				PolicyName:       strings.TrimSpace(in.k8sPolicy),
+				PodSelectorKey:   strings.TrimSpace(in.k8sSelKey),
+				PodSelectorValue: strings.TrimSpace(in.k8sSelVal),
+				DenyIngress:      in.k8sDenyIngress,
+				DenyEgress:       in.k8sDenyEgress,
 			},
 		}, nil
 	default:

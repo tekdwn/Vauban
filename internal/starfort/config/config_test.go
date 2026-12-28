@@ -93,6 +93,50 @@ func TestConfigParseAndValidation(t *testing.T) {
 			}`,
 			wantErr: ErrInvalidConfig,
 		},
+		{
+			name: "valid kubernetes configuration and allowed_k8s_namespaces",
+			raw: `{
+				"server_url": "https://vauban-server.internal:8443",
+				"ca_cert_path": "/etc/vauban/ca.crt",
+				"client_cert_path": "/etc/vauban/starfort.crt",
+				"client_key_path": "/etc/vauban/starfort.key",
+				"admin_ed25519_pub_path": "/etc/vauban/admin_ed25519.pub",
+				"cluster_name": "prod-eu",
+				"kube_enabled": true,
+				"kube_api_server": "https://kubernetes.default.svc",
+				"kube_node_name": "worker-01",
+				"allowlist": {
+					"allowed_k8s_namespaces": ["apps", "ingress-nginx"]
+				}
+			}`,
+			wantErr: nil,
+		},
+		{
+			name: "rejects non-RFC1123 allowed_k8s_namespaces",
+			raw: `{
+				"server_url": "https://vauban-server.internal:8443",
+				"ca_cert_path": "/etc/vauban/ca.crt",
+				"client_cert_path": "/etc/vauban/starfort.crt",
+				"client_key_path": "/etc/vauban/starfort.key",
+				"admin_ed25519_pub_path": "/etc/vauban/admin_ed25519.pub",
+				"allowlist": {
+					"allowed_k8s_namespaces": ["BAD_NS"]
+				}
+			}`,
+			wantErr: ErrInvalidConfig,
+		},
+		{
+			name: "rejects plaintext http kube_api_server",
+			raw: `{
+				"server_url": "https://vauban-server.internal:8443",
+				"ca_cert_path": "/etc/vauban/ca.crt",
+				"client_cert_path": "/etc/vauban/starfort.crt",
+				"client_key_path": "/etc/vauban/starfort.key",
+				"admin_ed25519_pub_path": "/etc/vauban/admin_ed25519.pub",
+				"kube_api_server": "http://kubernetes.default.svc"
+			}`,
+			wantErr: ErrInvalidConfig,
+		},
 	}
 
 	for _, tc := range tests {

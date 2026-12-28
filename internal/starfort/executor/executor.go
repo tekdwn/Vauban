@@ -182,6 +182,7 @@ type Executor struct {
 	cmdTimeout     time.Duration
 	pkgTimeout     time.Duration
 	nonceStatePath string
+	kubeCfg        KubeConfig
 
 	mu            sync.Mutex
 	persistedSeen persistedNonceState
@@ -282,6 +283,12 @@ func (e *Executor) ExecuteTask(ctx context.Context, task protocol.SignedRemediat
 
 	if err := e.recordPersistentNonce(task.Nonce, task.TaskID, task.ExpiresAt.UTC()); err != nil {
 		return "", err
+	}
+
+	if isK8sAction(task.Action) {
+		runCtx, cancel := context.WithTimeout(ctx, e.cmdTimeout)
+		defer cancel()
+		return e.executeK8sTask(runCtx, task)
 	}
 
 	binary, args, summary, err := e.buildAllowlistedCommand(task)

@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,6 +141,7 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 			AllowedServices:      []string{"nginx.service"},
 			AllowedPackages:      []string{"openssl"},
 			AllowedFirewallPorts: []uint16{443, 8443},
+			AllowedK8sNamespaces: []string{"apps"},
 			PackageManager:       "apt",
 			FirewallBackend:      "iptables",
 		},
@@ -207,6 +210,7 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 		len(storedInv.Remediation.AllowedServices) != 1 || storedInv.Remediation.AllowedServices[0] != "nginx.service" ||
 		len(storedInv.Remediation.AllowedPackages) != 1 || storedInv.Remediation.AllowedPackages[0] != "openssl" ||
 		len(storedInv.Remediation.AllowedFirewallPorts) != 2 || storedInv.Remediation.AllowedFirewallPorts[0] != 443 ||
+		len(storedInv.Remediation.AllowedK8sNamespaces) != 1 || storedInv.Remediation.AllowedK8sNamespaces[0] != "apps" ||
 		storedInv.Remediation.FirewallBackend != "iptables" || storedInv.Remediation.PackageManager != "apt" {
 		t.Fatalf("unexpected stored HostInventory.Remediation in read-only mode: %+v", storedInv.Remediation)
 	}
@@ -340,5 +344,160 @@ func TestStarfortAgentMTLSReadOnlyVsRemediationLoop(t *testing.T) {
 		if d < 24*time.Second || d > 36*time.Second {
 			t.Fatalf("ComputeJitteredInterval(30s, 0.2) = %s out of [24s, 36s]", d)
 		}
+	}
+}
+
+func TestStarfortAgentKubernetesDefaultWiring(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var restarted bool
+	k8sSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-k8s-sa-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/version":
+			_, _ = w.Write([]byte(`{"gitVersion":"v1.31.2"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/pods":
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"api-1","namespace":"apps"},"spec":{"nodeName":"worker-01"},"status":{"phase":"Running"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/services":
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/networking.k8s.io/v1/ingresses":
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/apps/deployments/api":
+			restarted = true
+			_, _ = w.Write([]byte(`{"status":"Success"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer k8sSrv.Close()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ca, err := crypto.NewRootCA("Vauban K8s Agent Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewRootCA: %v", err)
+	}
+	srvIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+		CommonName:  "vauban-server.internal",
+		Role:        crypto.RoleServer,
+		DNSNames:    []string{"vauban-server.internal"},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	})
+	if err != nil {
+		t.Fatalf("issue server cert: %v", err)
+	}
+	srvTLSCert, _ := srvIssued.TLSCertificate()
+	srvTLSConfig, _ := crypto.BuildServerTLSConfig(ca.CertPool(), srvTLSCert)
+
+	agentIssued, err := ca.IssueCertificate(crypto.IssueCertOptions{
+		CommonName: "starfort-k8s-agent-01",
+		Role:       crypto.RoleStarfort,
+	})
+	if err != nil {
+		t.Fatalf("issue agent cert: %v", err)
+	}
+	adminPub, adminPriv, _ := crypto.GenerateEd25519KeyPair()
+
+	cp, err := server.New(server.Config{
+		Store:           st,
+		Correlator:      correlator.New(st, nil),
+		AgentTLSConfig:  srvTLSConfig,
+		AdminToken:      "k8s-agent-admin-tok",
+		AdminEd25519Pub: adminPub,
+		IssuingCA:       ca,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	agentRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent: %v", err)
+	}
+	agentLn := tls.NewListener(agentRawLn, srvTLSConfig)
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen admin: %v", err)
+	}
+	go func() { _ = cp.ServeListeners(ctx, agentLn, adminLn) }()
+
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	certPath := filepath.Join(dir, "agent.crt")
+	keyPath := filepath.Join(dir, "agent.key")
+	pubPath := filepath.Join(dir, "admin.pub")
+	k8sCAPath := filepath.Join(dir, "k8s-ca.crt")
+	k8sTokPath := filepath.Join(dir, "k8s.tok")
+	noncePath := filepath.Join(dir, "nonces.json")
+
+	pubPEM, _ := crypto.EncodeEd25519PublicKeyPEM(adminPub)
+	k8sCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k8sSrv.Certificate().Raw})
+	_ = os.WriteFile(caPath, ca.CertPEM(), 0o644)
+	_ = os.WriteFile(certPath, agentIssued.CertPEM, 0o644)
+	_ = os.WriteFile(keyPath, agentIssued.KeyPEM, 0o600)
+	_ = os.WriteFile(pubPath, pubPEM, 0o644)
+	_ = os.WriteFile(k8sCAPath, k8sCAPEM, 0o644)
+	_ = os.WriteFile(k8sTokPath, []byte("test-k8s-sa-token"), 0o600)
+
+	cfg := &config.Config{
+		ServerURL:           "https://" + agentLn.Addr().String(),
+		ServerName:          "vauban-server.internal",
+		CACertPath:          caPath,
+		ClientCertPath:      certPath,
+		ClientKeyPath:       keyPath,
+		AdminEd25519PubPath: pubPath,
+		NonceStatePath:      noncePath,
+		ClusterName:         "prod-eu",
+		KubeEnabled:         true,
+		KubeAPIServer:       k8sSrv.URL,
+		KubeCAPath:          k8sCAPath,
+		KubeTokenPath:       k8sTokPath,
+		KubeNodeName:        "worker-01",
+		Allowlist: config.RemediationAllowlist{
+			AllowedK8sNamespaces: []string{"apps"},
+		},
+	}
+
+	now := time.Now().UTC()
+	task := protocol.SignedRemediationTask{
+		TaskID:        "task-k8s-agent-restart-1",
+		TargetAgentID: "starfort-k8s-agent-01",
+		Action:        protocol.ActionK8sRolloutRestart,
+		Parameters: protocol.ActionParameters{
+			K8sRolloutRestart: &protocol.K8sRolloutRestartParams{
+				Namespace: "apps",
+				Kind:      protocol.K8sKindDeployment,
+				Name:      "api",
+			},
+		},
+		IssuedAt:  now.Add(-5 * time.Second),
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+	_ = crypto.SignRemediationTask(adminPriv, &task)
+	if err := st.EnqueueRemediationTask(ctx, task); err != nil {
+		t.Fatalf("EnqueueRemediationTask: %v", err)
+	}
+
+	ag, err := New(cfg, false, Options{})
+	if err != nil {
+		t.Fatalf("agent.New(KubeEnabled=true): %v", err)
+	}
+	if err := ag.PollOnce(ctx); err != nil {
+		t.Fatalf("ag.PollOnce: %v", err)
+	}
+	if !restarted {
+		t.Fatalf("expected K8s rollout restart PATCH to be executed by default agent Executor")
+	}
+	storedInv, err := st.GetHostInventory(ctx, "starfort-k8s-agent-01")
+	if err != nil || storedInv.Kubernetes == nil || storedInv.Kubernetes.ClusterName != "prod-eu" || len(storedInv.Kubernetes.Pods) != 1 {
+		t.Fatalf("expected stored HostInventory with Kubernetes posture, got %+v (err=%v)", storedInv, err)
 	}
 }

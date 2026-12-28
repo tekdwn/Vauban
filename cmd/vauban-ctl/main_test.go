@@ -359,3 +359,130 @@ func TestVaubanCtlSignAndInspectRevokeFirewallAndManageService(t *testing.T) {
 		t.Fatalf("unexpected SSH finding recommendation: rec=%q cmd=%q", rec, cmd)
 	}
 }
+
+func TestVaubanCtlSignAndInspectKubernetesActions(t *testing.T) {
+	adminPub, adminPriv, err := crypto.GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeyPair: %v", err)
+	}
+
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "admin_ed25519.key")
+	pubPath := filepath.Join(dir, "admin_ed25519.pub")
+
+	privPEM, _ := crypto.EncodeEd25519PrivateKeyPEM(adminPriv)
+	pubPEM, _ := crypto.EncodeEd25519PublicKeyPEM(adminPub)
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		t.Fatalf("write priv: %v", err)
+	}
+	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
+		t.Fatalf("write pub: %v", err)
+	}
+
+	// 1. Sign & verify ACTION_K8S_ROLLOUT_RESTART.
+	restartPath := filepath.Join(dir, "k8s-restart.json")
+	var out, errBuf bytes.Buffer
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-task-id", "task-ctl-k8s-restart",
+		"-agent", "starfort-k8s-01",
+		"-action", "ACTION_K8S_ROLLOUT_RESTART",
+		"-ns", "apps",
+		"-kind", "Deployment",
+		"-name", "payments-api",
+		"-out", restartPath,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("sign ACTION_K8S_ROLLOUT_RESTART failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"inspect", "-file", restartPath, "-pub", pubPath}, &out, &errBuf); err != nil {
+		t.Fatalf("inspect ACTION_K8S_ROLLOUT_RESTART failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "VERIFIED OK") || !strings.Contains(out.String(), "rollout restart kubernetes Deployment apps/payments-api") {
+		t.Fatalf("unexpected inspect output for rollout restart:\n%s", out.String())
+	}
+
+	// 2. Sign & verify ACTION_K8S_SCALE_WORKLOAD (and reject DaemonSet scaling).
+	scalePath := filepath.Join(dir, "k8s-scale.json")
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-task-id", "task-ctl-k8s-scale",
+		"-agent", "starfort-k8s-01",
+		"-action", "ACTION_K8S_SCALE_WORKLOAD",
+		"-ns", "apps",
+		"-kind", "StatefulSet",
+		"-name", "worker-pool",
+		"-replicas", "0",
+		"-out", scalePath,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("sign ACTION_K8S_SCALE_WORKLOAD failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"inspect", "-file", scalePath, "-pub", pubPath}, &out, &errBuf); err != nil {
+		t.Fatalf("inspect ACTION_K8S_SCALE_WORKLOAD failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "VERIFIED OK") || !strings.Contains(out.String(), "scale kubernetes StatefulSet apps/worker-pool to 0 replicas") {
+		t.Fatalf("unexpected inspect output for scale workload:\n%s", out.String())
+	}
+
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-agent", "starfort-k8s-01",
+		"-action", "ACTION_K8S_SCALE_WORKLOAD",
+		"-ns", "apps",
+		"-kind", "DaemonSet",
+		"-name", "kube-proxy",
+		"-replicas", "0",
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected sign ACTION_K8S_SCALE_WORKLOAD to reject DaemonSet kind")
+	}
+
+	// 3. Sign & verify ACTION_K8S_APPLY_NETWORK_POLICY (and reject missing deny flags).
+	npPath := filepath.Join(dir, "k8s-netpol.json")
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-task-id", "task-ctl-k8s-netpol",
+		"-agent", "starfort-k8s-01",
+		"-action", "ACTION_K8S_APPLY_NETWORK_POLICY",
+		"-ns", "apps",
+		"-policy", "quarantine-api",
+		"-selector-key", "app.kubernetes.io/name",
+		"-selector-val", "payments-api",
+		"-deny-ingress",
+		"-deny-egress",
+		"-out", npPath,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("sign ACTION_K8S_APPLY_NETWORK_POLICY failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"inspect", "-file", npPath, "-pub", pubPath}, &out, &errBuf); err != nil {
+		t.Fatalf("inspect ACTION_K8S_APPLY_NETWORK_POLICY failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "VERIFIED OK") || !strings.Contains(out.String(), "apply kubernetes NetworkPolicy apps/quarantine-api") {
+		t.Fatalf("unexpected inspect output for network policy:\n%s", out.String())
+	}
+
+	if err := run([]string{
+		"sign",
+		"-key", privPath,
+		"-agent", "starfort-k8s-01",
+		"-action", "ACTION_K8S_APPLY_NETWORK_POLICY",
+		"-ns", "apps",
+		"-policy", "noop-policy",
+		"-selector-key", "app",
+		"-selector-val", "payments",
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected sign ACTION_K8S_APPLY_NETWORK_POLICY to fail when both -deny-ingress and -deny-egress are false")
+	}
+}
