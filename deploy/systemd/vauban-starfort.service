@@ -44,8 +44,7 @@ ConfigurationDirectory=vauban
 ConfigurationDirectoryMode=0750
 StateDirectory=vauban-starfort
 StateDirectoryMode=0750
-ReadOnlyPaths=/etc/vauban
-ReadWritePaths=/var/lib/vauban-starfort
+ReadWritePaths=/var/lib/vauban-starfort -/etc/vauban
 
 [Install]
 WantedBy=multi-user.target

@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/tekdwn/Vauban/internal/correlator"
 	"github.com/tekdwn/Vauban/internal/server"
@@ -122,17 +123,49 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var issuingCA *crypto.InternalCA
+	if *issuingCACertPath != "" || *issuingCAKeyPath != "" {
+		if *issuingCACertPath == "" || *issuingCAKeyPath == "" {
+			return errors.New("both -issuing-ca-cert and -issuing-ca-key are required when enabling mTLS leaf renewal")
+		}
+		icCert, err := os.ReadFile(*issuingCACertPath)
+		if err != nil {
+			return fmt.Errorf("read issuing CA cert: %w", err)
+		}
+		icKey, err := os.ReadFile(*issuingCAKeyPath)
+		if err != nil {
+			return fmt.Errorf("read issuing CA key: %w", err)
+		}
+		issuingCA, err = crypto.LoadCA(icCert, icKey)
+		if err != nil {
+			return fmt.Errorf("load issuing CA: %w", err)
+		}
+	}
+
 	srvCert, err := tls.LoadX509KeyPair(*serverCertPath, *serverKeyPath)
 	if err != nil {
 		return fmt.Errorf("load server keypair: %w", err)
 	}
-	tlsCfg, err := crypto.BuildServerTLSConfigWithRevocation(caPool, srvCert, func(cert *x509.Certificate) bool {
+	certMgr, err := newServerCertManager(srvCert, *serverCertPath, *serverKeyPath, issuingCA, defaultServerLeafTTL, nil, stderr)
+	if err != nil {
+		return err
+	}
+	if _, err := certMgr.MaybeRenew(); err != nil {
+		fmt.Fprintf(stderr, "vauban-server warning: startup server cert renewal failed: %v\n", err)
+	}
+	activeSrvCert, err := certMgr.GetCertificate(nil)
+	if err != nil {
+		return err
+	}
+	tlsCfg, err := crypto.BuildServerTLSConfigWithRevocation(caPool, *activeSrvCert, func(cert *x509.Certificate) bool {
 		revoked, rErr := st.IsCertificateRevoked(context.Background(), crypto.CertificateSerialHex(cert))
 		return rErr != nil || revoked
 	})
 	if err != nil {
 		return fmt.Errorf("build strict TLS 1.3 mTLS config: %w", err)
 	}
+	tlsCfg.Certificates = nil
+	tlsCfg.GetCertificate = certMgr.GetCertificate
 
 	var adminTLS *tls.Config
 	if *adminTLSCertPath != "" || *adminTLSKeyPath != "" {
@@ -162,25 +195,6 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	var issuingCA *crypto.InternalCA
-	if *issuingCACertPath != "" || *issuingCAKeyPath != "" {
-		if *issuingCACertPath == "" || *issuingCAKeyPath == "" {
-			return errors.New("both -issuing-ca-cert and -issuing-ca-key are required when enabling mTLS leaf renewal")
-		}
-		icCert, err := os.ReadFile(*issuingCACertPath)
-		if err != nil {
-			return fmt.Errorf("read issuing CA cert: %w", err)
-		}
-		icKey, err := os.ReadFile(*issuingCAKeyPath)
-		if err != nil {
-			return fmt.Errorf("read issuing CA key: %w", err)
-		}
-		issuingCA, err = crypto.LoadCA(icCert, icKey)
-		if err != nil {
-			return fmt.Errorf("load issuing CA: %w", err)
-		}
-	}
-
 	corr := correlator.New(st, nil)
 	cp, err := server.New(server.Config{
 		Store:             st,
@@ -202,6 +216,23 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if issuingCA != nil {
+		go func() {
+			ticker := time.NewTicker(serverCertRenewCheckPeriod)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if _, err := certMgr.MaybeRenew(); err != nil {
+						fmt.Fprintf(stderr, "vauban-server warning: server cert renewal failed: %v\n", err)
+					}
+				}
+			}
+		}()
+	}
 
 	adminScheme := "http"
 	if adminTLS != nil {

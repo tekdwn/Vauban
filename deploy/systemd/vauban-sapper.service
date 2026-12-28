@@ -38,7 +38,7 @@ UMask=0077
 
 ConfigurationDirectory=vauban
 ConfigurationDirectoryMode=0750
-ReadOnlyPaths=/etc/vauban
+ReadWritePaths=-/etc/vauban
 
 [Install]
 WantedBy=multi-user.target

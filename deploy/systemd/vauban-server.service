@@ -51,8 +51,7 @@ ConfigurationDirectory=vauban
 ConfigurationDirectoryMode=0750
 StateDirectory=vauban-server
 StateDirectoryMode=0750
-ReadOnlyPaths=/etc/vauban
-ReadWritePaths=/var/lib/vauban-server
+ReadWritePaths=/var/lib/vauban-server -/etc/vauban/pki
 
 [Install]
 WantedBy=multi-user.target

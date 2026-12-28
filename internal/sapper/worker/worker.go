@@ -199,15 +199,27 @@ func (w *Worker) RenewCertificate(ctx context.Context) error {
 	w.certMu.Unlock()
 	w.transport.CloseIdleConnections()
 
-	tmpKey := w.clientKeyPath + ".renew.tmp"
-	if os.WriteFile(tmpKey, keyPEM, 0o600) == nil {
-		_ = os.Chmod(tmpKey, 0o600)
-		_ = os.Rename(tmpKey, w.clientKeyPath)
+	if err := atomicReplaceWorkerFile(w.clientKeyPath, keyPEM, 0o600); err != nil {
+		fmt.Fprintf(w.logOut, "sapper warning: failed to persist renewed key %s: %v\n", w.clientKeyPath, err)
 	}
-	tmpCert := w.clientCertPath + ".renew.tmp"
-	if os.WriteFile(tmpCert, []byte(resp.CertificatePEM), 0o644) == nil {
-		_ = os.Chmod(tmpCert, 0o644)
-		_ = os.Rename(tmpCert, w.clientCertPath)
+	if err := atomicReplaceWorkerFile(w.clientCertPath, []byte(resp.CertificatePEM), 0o644); err != nil {
+		fmt.Fprintf(w.logOut, "sapper warning: failed to persist renewed cert %s: %v\n", w.clientCertPath, err)
+	}
+	return nil
+}
+
+func atomicReplaceWorkerFile(path string, data []byte, perm os.FileMode) error {
+	if path == "" {
+		return nil
+	}
+	tmp := path + ".renew.tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, perm)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }

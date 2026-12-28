@@ -230,8 +230,12 @@ func (a *Agent) RenewCertificate(ctx context.Context) error {
 	a.transport.CloseIdleConnections()
 
 	// Best-effort atomic persistence when certificate paths reside on a writable filesystem.
-	_ = atomicReplaceFile(a.clientKeyPath, keyPEM, 0o600)
-	_ = atomicReplaceFile(a.clientCertPath, []byte(resp.CertificatePEM), 0o644)
+	if err := atomicReplaceFile(a.clientKeyPath, keyPEM, 0o600); err != nil {
+		fmt.Fprintf(a.logOut, "starfort warning: failed to persist renewed key %s: %v\n", a.clientKeyPath, err)
+	}
+	if err := atomicReplaceFile(a.clientCertPath, []byte(resp.CertificatePEM), 0o644); err != nil {
+		fmt.Fprintf(a.logOut, "starfort warning: failed to persist renewed cert %s: %v\n", a.clientCertPath, err)
+	}
 	return nil
 }
 
