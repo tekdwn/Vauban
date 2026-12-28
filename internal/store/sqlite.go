@@ -31,6 +31,11 @@ var (
 	ErrJobAlreadyCompleted   = errors.New("store: perimeter job report has already been submitted")
 	ErrInvalidJobState       = errors.New("store: perimeter job is not currently leased")
 	ErrPolicyTargetConflict  = errors.New("store: external_target is already assigned to another host policy")
+
+	ErrEnrollmentTokenInvalid   = errors.New("store: enrollment token is invalid")
+	ErrEnrollmentTokenExpired   = errors.New("store: enrollment token has expired")
+	ErrEnrollmentTokenRevoked   = errors.New("store: enrollment token has been revoked")
+	ErrEnrollmentTokenExhausted = errors.New("store: enrollment token maximum uses reached")
 )
 
 // RemediationTaskState tracks server-side lifecycle of a SignedRemediationTask.
@@ -290,6 +295,27 @@ CREATE TABLE IF NOT EXISTS purple_campaigns (
 );
 CREATE INDEX IF NOT EXISTS idx_purple_campaigns_job_status
 	ON purple_campaigns(job_id, status);
+
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+	token_id              TEXT PRIMARY KEY,
+	token_hash            TEXT UNIQUE NOT NULL,
+	role                  TEXT NOT NULL,
+	platform              TEXT NOT NULL,
+	agent_id_prefix       TEXT NOT NULL DEFAULT '',
+	cluster_name          TEXT NOT NULL DEFAULT '',
+	read_only             INTEGER NOT NULL DEFAULT 1,
+	allowed_services_json TEXT NOT NULL DEFAULT '[]',
+	allowed_packages_json TEXT NOT NULL DEFAULT '[]',
+	allowed_fw_ports_json TEXT NOT NULL DEFAULT '[]',
+	allowed_k8s_ns_json   TEXT NOT NULL DEFAULT '[]',
+	external_target       TEXT NOT NULL DEFAULT '',
+	intended_ports_json   TEXT NOT NULL DEFAULT '[]',
+	max_uses              INTEGER NOT NULL DEFAULT 1,
+	uses                  INTEGER NOT NULL DEFAULT 0,
+	expires_at            TEXT NOT NULL,
+	revoked               INTEGER NOT NULL DEFAULT 0,
+	created_at            TEXT NOT NULL
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
@@ -1361,6 +1387,7 @@ func (s *Store) UpsertFindingWithTransition(ctx context.Context, f protocol.Secu
 		   status             = excluded.status,
 		   agent_id           = excluded.agent_id,
 		   hostname           = excluded.hostname,
+		   target_host        = excluded.target_host,
 		   title              = excluded.title,
 		   description        = excluded.description,
 		   last_seen_at       = excluded.last_seen_at,
@@ -2146,4 +2173,352 @@ func scanPurpleCampaign(sc rowScanner) (protocol.PurpleCampaign, error) {
 		}
 	}
 	return c, nil
+}
+
+// --- Enrollment Tokens ---
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func marshalStringSliceJSON(v []string) (string, error) {
+	if v == nil {
+		v = []string{}
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func marshalUint16SliceJSON(v []uint16) (string, error) {
+	if v == nil {
+		v = []uint16{}
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// InsertEnrollmentToken persists an EnrollmentToken indexed strictly by its SHA-256 hex digest.
+// RawToken is never stored in SQLite.
+func (s *Store) InsertEnrollmentToken(ctx context.Context, tok protocol.EnrollmentToken, tokenHash string) error {
+	if !protocol.IsValidIdentifier(tok.TokenID) {
+		return fmt.Errorf("%w: token_id=%q", protocol.ErrInvalidIdentifier, tok.TokenID)
+	}
+	cleanHash := strings.ToLower(strings.TrimSpace(tokenHash))
+	if !isSHA256Hex(cleanHash) {
+		return errors.New("store: token_hash must be a 64-character lowercase SHA-256 hex digest")
+	}
+	if tok.Role != "role:starfort" && tok.Role != "role:sapper" {
+		return fmt.Errorf("store: invalid enrollment role %q", tok.Role)
+	}
+	if !tok.Platform.IsValid() {
+		return fmt.Errorf("store: invalid enrollment platform %q", tok.Platform)
+	}
+	if tok.MaxUses < 1 {
+		return fmt.Errorf("store: enrollment max_uses must be >= 1 (got %d)", tok.MaxUses)
+	}
+	if tok.Uses < 0 {
+		return fmt.Errorf("store: enrollment uses cannot be negative (got %d)", tok.Uses)
+	}
+	if tok.ExpiresAt.IsZero() || tok.CreatedAt.IsZero() {
+		return fmt.Errorf("%w: expires_at and created_at are required", protocol.ErrInvalidTimestamp)
+	}
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM enrollment_tokens WHERE token_id = ? OR token_hash = ?`,
+		tok.TokenID, cleanHash,
+	).Scan(&exists); err == nil {
+		return fmt.Errorf("%w: enrollment token %q", ErrDuplicateID, tok.TokenID)
+	}
+
+	svcsJSON, err := marshalStringSliceJSON(tok.AllowedServices)
+	if err != nil {
+		return fmt.Errorf("store: marshal allowed_services: %w", err)
+	}
+	pkgsJSON, err := marshalStringSliceJSON(tok.AllowedPackages)
+	if err != nil {
+		return fmt.Errorf("store: marshal allowed_packages: %w", err)
+	}
+	fwPortsJSON, err := marshalUint16SliceJSON(tok.AllowedFirewallPorts)
+	if err != nil {
+		return fmt.Errorf("store: marshal allowed_firewall_ports: %w", err)
+	}
+	k8sNSJSON, err := marshalStringSliceJSON(tok.AllowedK8sNamespaces)
+	if err != nil {
+		return fmt.Errorf("store: marshal allowed_k8s_namespaces: %w", err)
+	}
+	intendedPortsJSON, err := marshalUint16SliceJSON(tok.IntendedPublicPorts)
+	if err != nil {
+		return fmt.Errorf("store: marshal intended_public_ports: %w", err)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO enrollment_tokens (
+			token_id, token_hash, role, platform, agent_id_prefix, cluster_name,
+			read_only, allowed_services_json, allowed_packages_json, allowed_fw_ports_json,
+			allowed_k8s_ns_json, external_target, intended_ports_json,
+			max_uses, uses, expires_at, revoked, created_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		tok.TokenID,
+		cleanHash,
+		tok.Role,
+		string(tok.Platform),
+		tok.AgentIDPrefix,
+		tok.ClusterName,
+		boolToInt(tok.ReadOnly),
+		svcsJSON,
+		pkgsJSON,
+		fwPortsJSON,
+		k8sNSJSON,
+		tok.ExternalTarget,
+		intendedPortsJSON,
+		tok.MaxUses,
+		tok.Uses,
+		formatTime(tok.ExpiresAt),
+		boolToInt(tok.Revoked),
+		formatTime(tok.CreatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: insert enrollment token %q: %w", tok.TokenID, err)
+	}
+	return nil
+}
+
+const enrollmentTokenSelectCols = `
+	token_id, role, platform, agent_id_prefix, cluster_name,
+	read_only, allowed_services_json, allowed_packages_json, allowed_fw_ports_json,
+	allowed_k8s_ns_json, external_target, intended_ports_json,
+	max_uses, uses, expires_at, revoked, created_at`
+
+func scanEnrollmentToken(sc rowScanner) (protocol.EnrollmentToken, error) {
+	var tok protocol.EnrollmentToken
+	var platformStr, svcsRaw, pkgsRaw, fwRaw, k8sRaw, intendedRaw, expStr, createdStr string
+	var readOnly, revoked int
+	if err := sc.Scan(
+		&tok.TokenID,
+		&tok.Role,
+		&platformStr,
+		&tok.AgentIDPrefix,
+		&tok.ClusterName,
+		&readOnly,
+		&svcsRaw,
+		&pkgsRaw,
+		&fwRaw,
+		&k8sRaw,
+		&tok.ExternalTarget,
+		&intendedRaw,
+		&tok.MaxUses,
+		&tok.Uses,
+		&expStr,
+		&revoked,
+		&createdStr,
+	); err != nil {
+		return protocol.EnrollmentToken{}, err
+	}
+	tok.Platform = protocol.EnrollmentPlatform(platformStr)
+	tok.ReadOnly = readOnly != 0
+	tok.Revoked = revoked != 0
+	tok.RawToken = "" // Never populated from SQLite
+
+	if svcsRaw != "" {
+		if err := json.Unmarshal([]byte(svcsRaw), &tok.AllowedServices); err != nil {
+			return protocol.EnrollmentToken{}, fmt.Errorf("store: unmarshal allowed_services: %w", err)
+		}
+		if len(tok.AllowedServices) == 0 {
+			tok.AllowedServices = nil
+		}
+	}
+	if pkgsRaw != "" {
+		if err := json.Unmarshal([]byte(pkgsRaw), &tok.AllowedPackages); err != nil {
+			return protocol.EnrollmentToken{}, fmt.Errorf("store: unmarshal allowed_packages: %w", err)
+		}
+		if len(tok.AllowedPackages) == 0 {
+			tok.AllowedPackages = nil
+		}
+	}
+	if fwRaw != "" {
+		if err := json.Unmarshal([]byte(fwRaw), &tok.AllowedFirewallPorts); err != nil {
+			return protocol.EnrollmentToken{}, fmt.Errorf("store: unmarshal allowed_firewall_ports: %w", err)
+		}
+		if len(tok.AllowedFirewallPorts) == 0 {
+			tok.AllowedFirewallPorts = nil
+		}
+	}
+	if k8sRaw != "" {
+		if err := json.Unmarshal([]byte(k8sRaw), &tok.AllowedK8sNamespaces); err != nil {
+			return protocol.EnrollmentToken{}, fmt.Errorf("store: unmarshal allowed_k8s_namespaces: %w", err)
+		}
+		if len(tok.AllowedK8sNamespaces) == 0 {
+			tok.AllowedK8sNamespaces = nil
+		}
+	}
+	if intendedRaw != "" {
+		if err := json.Unmarshal([]byte(intendedRaw), &tok.IntendedPublicPorts); err != nil {
+			return protocol.EnrollmentToken{}, fmt.Errorf("store: unmarshal intended_public_ports: %w", err)
+		}
+		if len(tok.IntendedPublicPorts) == 0 {
+			tok.IntendedPublicPorts = nil
+		}
+	}
+	tok.ExpiresAt, _ = parseTime(expStr)
+	tok.CreatedAt, _ = parseTime(createdStr)
+	return tok, nil
+}
+
+// ListEnrollmentTokens returns all stored EnrollmentTokens ordered newest first without RawToken.
+func (s *Store) ListEnrollmentTokens(ctx context.Context) ([]protocol.EnrollmentToken, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+enrollmentTokenSelectCols+`
+		 FROM enrollment_tokens
+		 ORDER BY created_at DESC, token_id DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.EnrollmentToken{}
+	for rows.Next() {
+		tok, err := scanEnrollmentToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tok)
+	}
+	return out, rows.Err()
+}
+
+// GetEnrollmentToken retrieves an EnrollmentToken by tokenID (never populating RawToken).
+func (s *Store) GetEnrollmentToken(ctx context.Context, tokenID string) (*protocol.EnrollmentToken, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+enrollmentTokenSelectCols+`
+		 FROM enrollment_tokens WHERE token_id = ?`,
+		tokenID,
+	)
+	tok, err := scanEnrollmentToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &tok, nil
+}
+
+// GetEnrollmentTokenByHash retrieves an EnrollmentToken by its SHA-256 hex digest (never populating RawToken).
+func (s *Store) GetEnrollmentTokenByHash(ctx context.Context, tokenHash string) (*protocol.EnrollmentToken, error) {
+	cleanHash := strings.ToLower(strings.TrimSpace(tokenHash))
+	if !isSHA256Hex(cleanHash) {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+enrollmentTokenSelectCols+`
+		 FROM enrollment_tokens WHERE token_hash = ?`,
+		cleanHash,
+	)
+	tok, err := scanEnrollmentToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &tok, nil
+}
+
+// ConsumeEnrollmentToken atomically validates and increments uses by 1 for the token matching tokenHash.
+// Returns sentinel errors ErrEnrollmentTokenInvalid, ErrEnrollmentTokenRevoked, ErrEnrollmentTokenExpired,
+// or ErrEnrollmentTokenExhausted on failure without incrementing uses.
+func (s *Store) ConsumeEnrollmentToken(ctx context.Context, tokenHash string, now time.Time) (*protocol.EnrollmentToken, error) {
+	cleanHash := strings.ToLower(strings.TrimSpace(tokenHash))
+	if !isSHA256Hex(cleanHash) {
+		return nil, ErrEnrollmentTokenInvalid
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx,
+		`SELECT `+enrollmentTokenSelectCols+`
+		 FROM enrollment_tokens WHERE token_hash = ?`,
+		cleanHash,
+	)
+	tok, err := scanEnrollmentToken(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrEnrollmentTokenInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if tok.Revoked {
+		return nil, ErrEnrollmentTokenRevoked
+	}
+	if !now.UTC().Before(tok.ExpiresAt.UTC()) {
+		return nil, ErrEnrollmentTokenExpired
+	}
+	if tok.Uses >= tok.MaxUses {
+		return nil, ErrEnrollmentTokenExhausted
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE enrollment_tokens
+		 SET uses = uses + 1
+		 WHERE token_id = ? AND revoked = 0 AND uses < max_uses`,
+		tok.TokenID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: increment enrollment token uses: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, ErrEnrollmentTokenExhausted
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	tok.Uses++
+	tok.RawToken = ""
+	return &tok, nil
+}
+
+// RevokeEnrollmentToken marks tokenID as revoked in SQLite or returns ErrNotFound if absent.
+func (s *Store) RevokeEnrollmentToken(ctx context.Context, tokenID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE enrollment_tokens SET revoked = 1 WHERE token_id = ?`,
+		tokenID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

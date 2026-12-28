@@ -24,6 +24,7 @@ const (
 	EventCampaignStarted   = "campaign_started"
 	EventCampaignCompleted = "campaign_completed"
 	EventScheduleTriggered = "schedule_triggered"
+	EventAgentEnrolled     = "agent_enrolled"
 
 	defaultSSEKeepaliveInterval = 20 * time.Second
 	sseSubscriberBufferSize     = 64

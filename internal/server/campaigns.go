@@ -406,7 +406,10 @@ func buildCampaignScorecard(
 	}
 
 	checkUnexpectedPorts := func() protocol.CampaignCheckItem {
-		exposed := rulesOpen["unintended_public_port"]
+		var exposed []protocol.SecurityFinding
+		exposed = append(exposed, rulesOpen["unintended_public_port"]...)
+		exposed = append(exposed, rulesOpen["k8s_api_exposed"]...)
+		exposed = append(exposed, rulesOpen["k8s_kubelet_exposed"]...)
 		if len(exposed) == 0 {
 			return protocol.CampaignCheckItem{
 				ID:       "red-unexpected-ports",

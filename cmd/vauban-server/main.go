@@ -79,6 +79,10 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	modeFlag := fs.String("mode", string(protocol.ControlModeOffline), "Control-plane remediation signing mode: \"offline\" (air-gapped default) or \"active\" (opt-in pull-only order dispatch)")
 	adminEd25519PubPath := fs.String("admin-ed25519-pub", "", "Optional path to admin Ed25519 public key PEM")
 	adminEd25519KeyPath := fs.String("admin-ed25519-key", "", "Path to 0600 admin Ed25519 private key PEM (required when -mode=active; forbidden when -mode=offline)")
+	publicAgentURL := fs.String("public-agent-url", "", "Optional external https://host:port URL advertised to enrolling agents for mTLS traffic")
+	publicEnrollURL := fs.String("public-enroll-url", "", "Optional external http(s)://host:port URL advertised in one-line enrollment commands")
+	agentBinDir := fs.String("agent-bin-dir", "/usr/local/bin", "Directory containing pre-built starfort and sapper binaries for /api/v1/enroll/binary/{role}")
+	k8sImage := fs.String("k8s-image", "ghcr.io/tekdwn/vauban:latest", "Container image referenced by /api/v1/enroll/k8s.yaml DaemonSet manifests")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -119,7 +123,11 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	}
 	defer st.Close()
 
-	caPool, err := loadCertPoolFromFile(*caCertPath)
+	caCertPEM, err := os.ReadFile(*caCertPath)
+	if err != nil {
+		return fmt.Errorf("read CA certificate %q: %w", *caCertPath, err)
+	}
+	caPool, err := parseCertPoolFromPEM(caCertPEM, *caCertPath)
 	if err != nil {
 		return err
 	}
@@ -184,6 +192,7 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var adminPub ed25519.PublicKey
+	var adminPubPEM []byte
 	if *adminEd25519PubPath != "" {
 		pubBytes, err := os.ReadFile(*adminEd25519PubPath)
 		if err != nil {
@@ -193,22 +202,29 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("parse admin Ed25519 public key: %w", err)
 		}
+		adminPubPEM = pubBytes
 	}
 
 	corr := correlator.New(st, nil)
 	cp, err := server.New(server.Config{
-		Store:             st,
-		Correlator:        corr,
-		AgentTLSConfig:    tlsCfg,
-		AdminTLSConfig:    adminTLS,
-		AgentListenAddr:   *agentListen,
-		AdminListenAddr:   *adminListen,
-		AllowedAdminHosts: splitCSV(*adminHostsCSV),
-		AdminToken:        token,
-		ControlMode:       controlMode,
-		AdminEd25519Pub:   adminPub,
-		AdminEd25519Priv:  adminPriv,
-		IssuingCA:         issuingCA,
+		Store:              st,
+		Correlator:         corr,
+		AgentTLSConfig:     tlsCfg,
+		AdminTLSConfig:     adminTLS,
+		AgentListenAddr:    *agentListen,
+		AdminListenAddr:    *adminListen,
+		AllowedAdminHosts:  splitCSV(*adminHostsCSV),
+		AdminToken:         token,
+		ControlMode:        controlMode,
+		AdminEd25519Pub:    adminPub,
+		AdminEd25519PubPEM: adminPubPEM,
+		AdminEd25519Priv:   adminPriv,
+		CACertPEM:          caCertPEM,
+		IssuingCA:          issuingCA,
+		PublicAgentURL:     *publicAgentURL,
+		PublicEnrollURL:    *publicEnrollURL,
+		AgentBinDir:        *agentBinDir,
+		K8sImage:           *k8sImage,
 	})
 	if err != nil {
 		return err
@@ -299,6 +315,10 @@ func loadCertPoolFromFile(path string) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read CA certificate %q: %w", path, err)
 	}
+	return parseCertPoolFromPEM(raw, path)
+}
+
+func parseCertPoolFromPEM(raw []byte, path string) (*x509.CertPool, error) {
 	block, _ := pem.Decode(raw)
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil, fmt.Errorf("CA file %q does not contain a valid CERTIFICATE PEM block", path)

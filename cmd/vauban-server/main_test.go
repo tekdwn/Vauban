@@ -111,5 +111,15 @@ func TestServeModeAndEd25519KeyFlags(t *testing.T) {
 	), &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("expected mismatched pub/priv key error from server.New, got: %v", err)
 	}
+
+	// 6. Enrollment flags (-public-agent-url, -public-enroll-url, -agent-bin-dir, -k8s-image) parse and validate HTTPS requirement on -public-agent-url.
+	if err := run(baseArgs(
+		"-public-agent-url", "http://insecure.example.com:8443",
+		"-public-enroll-url", "https://enroll.example.com:9444",
+		"-agent-bin-dir", dir,
+		"-k8s-image", "ghcr.io/tekdwn/vauban:latest",
+	), &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "PublicAgentURL") {
+		t.Fatalf("expected non-HTTPS -public-agent-url to fail validation, got: %v", err)
+	}
 	_ = pub1Path
 }

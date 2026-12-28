@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
@@ -78,11 +79,17 @@ type Config struct {
 	AllowedAdminHosts []string             // Optional extra Host header names permitted on the admin listener
 	AdminToken        string               // Mandatory Bearer token (>= 16 chars) required on /api/v1/admin/*
 	ControlMode       protocol.ControlMode // Defaults to protocol.ControlModeOffline
-	AdminEd25519Pub   ed25519.PublicKey
-	AdminEd25519Priv  ed25519.PrivateKey // Required in active mode; forbidden in offline mode
-	IssuingCA         *crypto.InternalCA // Optional Intermediate Issuing CA for mTLS leaf renewal (Root CA key stays offline)
-	RenewalLeafTTL    time.Duration
-	SchedulerInterval time.Duration // Optional background audit schedule poll cadence (defaults to 15s)
+	AdminEd25519Pub    ed25519.PublicKey
+	AdminEd25519PubPEM []byte
+	AdminEd25519Priv   ed25519.PrivateKey // Required in active mode; forbidden in offline mode
+	CACertPEM          []byte             // Root CA certificate PEM distributed to enrolling agents
+	IssuingCA          *crypto.InternalCA // Optional Intermediate Issuing CA for mTLS leaf renewal & enrollment
+	RenewalLeafTTL     time.Duration
+	PublicAgentURL     string        // Optional public https://host:port for mTLS agent traffic
+	PublicEnrollURL    string        // Optional public http(s)://host:port for enrollment bootstrap endpoints
+	AgentBinDir        string        // Directory serving pre-built starfort/sapper binaries (defaults to /usr/local/bin)
+	K8sImage           string        // Container image referenced in generated Kubernetes DaemonSet YAML
+	SchedulerInterval  time.Duration // Optional background audit schedule poll cadence (defaults to 15s)
 	SSEKeepalive      time.Duration // Optional SSE keepalive comment cadence (defaults to 20s)
 	AgentRateRPS      float64
 	AgentRateBurst    float64
@@ -99,12 +106,19 @@ type ControlPlane struct {
 	adminAddr         string
 	allowedAdminHosts map[string]struct{}
 	controlMode       protocol.ControlMode
-	adminToken        string
-	adminPub          ed25519.PublicKey
-	adminPriv         ed25519.PrivateKey
-	issuingCA         *crypto.InternalCA
-	renewalTTL        time.Duration
-	schedulerInterval time.Duration
+	adminToken          string
+	adminPub            ed25519.PublicKey
+	adminPubPEM         []byte
+	adminPriv           ed25519.PrivateKey
+	caCertPEM           []byte
+	caFingerprintSHA256 string
+	issuingCA           *crypto.InternalCA
+	renewalTTL          time.Duration
+	publicAgentURL      string
+	publicEnrollURL     string
+	agentBinDir         string
+	k8sImage            string
+	schedulerInterval   time.Duration
 	sseKeepalive      time.Duration
 	nowFn             func() time.Time
 	agentLimiter      *perAgentRateLimiter
@@ -171,6 +185,62 @@ func New(cfg Config) (*ControlPlane, error) {
 		}
 	}
 
+	var adminPubPEM []byte
+	if len(cfg.AdminEd25519PubPEM) > 0 {
+		parsedPub, err := crypto.ParseEd25519PublicKeyPEM(cfg.AdminEd25519PubPEM)
+		if err != nil {
+			return nil, fmt.Errorf("server: parse AdminEd25519PubPEM: %w", err)
+		}
+		if len(adminPub) > 0 && !adminPub.Equal(parsedPub) {
+			return nil, errors.New("server: AdminEd25519PubPEM does not match configured AdminEd25519Pub")
+		}
+		if len(adminPub) == 0 {
+			adminPub = slices.Clone(parsedPub)
+		}
+		adminPubPEM = slices.Clone(cfg.AdminEd25519PubPEM)
+	} else if len(adminPub) == ed25519.PublicKeySize {
+		encodedPub, err := crypto.EncodeEd25519PublicKeyPEM(adminPub)
+		if err == nil {
+			adminPubPEM = encodedPub
+		}
+	}
+
+	var caCertPEM []byte
+	var caFingerprintSHA256 string
+	if len(cfg.CACertPEM) > 0 {
+		fp, err := computeCACertFingerprintSHA256(cfg.CACertPEM)
+		if err != nil {
+			return nil, err
+		}
+		caCertPEM = slices.Clone(cfg.CACertPEM)
+		caFingerprintSHA256 = fp
+	} else if cfg.IssuingCA != nil && cfg.IssuingCA.Certificate() != nil {
+		caCertPEM = cfg.IssuingCA.CertPEM()
+		sum := sha256.Sum256(cfg.IssuingCA.Certificate().Raw)
+		caFingerprintSHA256 = hex.EncodeToString(sum[:])
+	}
+
+	publicAgentURL, err := validateOptionalPublicURL(cfg.PublicAgentURL, true)
+	if err != nil {
+		return nil, fmt.Errorf("server: invalid PublicAgentURL: %w", err)
+	}
+	publicEnrollURL, err := validateOptionalPublicURL(cfg.PublicEnrollURL, false)
+	if err != nil {
+		return nil, fmt.Errorf("server: invalid PublicEnrollURL: %w", err)
+	}
+
+	agentBinDir := strings.TrimSpace(cfg.AgentBinDir)
+	if agentBinDir == "" {
+		agentBinDir = defaultAgentBinDir
+	}
+	k8sImage := strings.TrimSpace(cfg.K8sImage)
+	if k8sImage == "" {
+		k8sImage = defaultK8sImage
+	}
+	if protocol.ContainsShellMetacharacters(k8sImage) {
+		return nil, errors.New("server: K8sImage contains forbidden control or shell metacharacters")
+	}
+
 	corr := cfg.Correlator
 	if corr == nil {
 		corr = correlator.New(cfg.Store, cfg.NowFn)
@@ -208,6 +278,13 @@ func New(cfg Config) (*ControlPlane, error) {
 			allowedHosts[norm] = struct{}{}
 		}
 	}
+	if publicEnrollURL != "" {
+		if u, err := url.Parse(publicEnrollURL); err == nil {
+			if norm := extractHostname(u.Host); norm != "" {
+				allowedHosts[norm] = struct{}{}
+			}
+		}
+	}
 
 	renewalTTL := cfg.RenewalLeafTTL
 	if renewalTTL <= 0 {
@@ -232,12 +309,19 @@ func New(cfg Config) (*ControlPlane, error) {
 		adminAddr:         cfg.AdminListenAddr,
 		allowedAdminHosts: allowedHosts,
 		controlMode:       mode,
-		adminToken:        trimmedToken,
-		adminPub:          adminPub,
-		adminPriv:         adminPriv,
-		issuingCA:         cfg.IssuingCA,
-		renewalTTL:        renewalTTL,
-		schedulerInterval: schedInterval,
+		adminToken:          trimmedToken,
+		adminPub:            adminPub,
+		adminPubPEM:         adminPubPEM,
+		adminPriv:           adminPriv,
+		caCertPEM:           caCertPEM,
+		caFingerprintSHA256: caFingerprintSHA256,
+		issuingCA:           cfg.IssuingCA,
+		renewalTTL:          renewalTTL,
+		publicAgentURL:      publicAgentURL,
+		publicEnrollURL:     publicEnrollURL,
+		agentBinDir:         agentBinDir,
+		k8sImage:            k8sImage,
+		schedulerInterval:   schedInterval,
 		sseKeepalive:      sseKeepalive,
 		nowFn:             nowFn,
 		agentLimiter:      newPerAgentRateLimiter(rps, burst),
@@ -439,12 +523,33 @@ func (cp *ControlPlane) AdminHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/campaigns", cp.handleAdminCreateCampaign)
 	mux.HandleFunc("GET /api/v1/admin/campaigns/{id}/report", cp.handleAdminCampaignReport)
 
+	mux.HandleFunc("GET /api/v1/admin/enroll/tokens", cp.handleAdminListEnrollTokens)
+	mux.HandleFunc("POST /api/v1/admin/enroll/tokens", cp.handleAdminCreateEnrollToken)
+	mux.HandleFunc("DELETE /api/v1/admin/enroll/tokens/{id}", cp.handleAdminDeleteEnrollToken)
+
 	staticSub, err := fs.Sub(web.StaticFS, "static")
 	if err == nil {
 		mux.Handle("/", http.FileServerFS(staticSub))
 	}
 
-	return cp.adminAuthMiddleware(mux)
+	enrollMux := http.NewServeMux()
+	enrollMux.HandleFunc("GET /api/v1/enroll/script", cp.handleEnrollScript)
+	enrollMux.HandleFunc("GET /api/v1/enroll/binary/{role}", cp.handleEnrollBinary)
+	enrollMux.HandleFunc("GET /api/v1/enroll/k8s.yaml", cp.handleEnrollK8sYAML)
+	enrollMux.HandleFunc("POST /api/v1/enroll/csr", cp.handleEnrollCSR)
+	enrollMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusNotFound, "enrollment endpoint not found")
+	})
+
+	adminProtected := cp.adminAuthMiddleware(mux)
+	enrollProtected := cp.enrollBootstrapMiddleware(enrollMux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isEnrollBootstrapRequest(r) {
+			enrollProtected.ServeHTTP(w, r)
+			return
+		}
+		adminProtected.ServeHTTP(w, r)
+	})
 }
 
 func (cp *ControlPlane) agentRoleMiddleware(next http.Handler) http.Handler {

@@ -75,10 +75,29 @@ func (e *Engine) CorrelateAll(ctx context.Context) ([]protocol.SecurityFinding, 
 	return delta.OpenFindings, nil
 }
 
+var k8sInventoryRules = []string{
+	"k8s_privileged_workload",
+	"k8s_host_network_workload",
+	"k8s_ingress_no_tls",
+}
+
+func isK8sInventoryRule(rule string) bool {
+	return slices.Contains(k8sInventoryRules, rule)
+}
+
+func isSkippedHostNetworkNamespace(ns string) bool {
+	switch strings.ToLower(strings.TrimSpace(ns)) {
+	case "kube-system", "vauban-system":
+		return true
+	default:
+		return false
+	}
+}
+
 // CorrelateAllWithDelta evaluates all stored inventories, policies, and merged perimeter
 // reports and returns open findings alongside newly opened and newly resolved transitions.
 func (e *Engine) CorrelateAllWithDelta(ctx context.Context) (CorrelationDelta, error) {
-	targetIndex, err := e.loadTargetIndex(ctx)
+	inventories, policies, targetIndex, err := e.loadCorrelationState(ctx)
 	if err != nil {
 		return CorrelationDelta{}, err
 	}
@@ -91,12 +110,51 @@ func (e *Engine) CorrelateAllWithDelta(ctx context.Context) (CorrelationDelta, e
 		return CorrelationDelta{}, fmt.Errorf("correlator: list open findings: %w", err)
 	}
 
+	polByAgent := make(map[string]*protocol.HostExposurePolicy, len(policies))
+	for i := range policies {
+		pol := policies[i]
+		polByAgent[pol.AgentID] = &pol
+	}
+
 	var delta CorrelationDelta
+	for _, inv := range inventories {
+		if err := e.evaluateKubernetesInventory(ctx, inv, polByAgent[inv.AgentID], existingOpen, &delta); err != nil {
+			return CorrelationDelta{}, err
+		}
+	}
 	for _, rep := range reports {
 		hc := targetIndex[strings.ToLower(strings.TrimSpace(rep.TargetHost))]
 		if err := e.evaluateReport(ctx, rep, hc, existingOpen, &delta); err != nil {
 			return CorrelationDelta{}, err
 		}
+	}
+
+	openNow, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	if err != nil {
+		return CorrelationDelta{}, err
+	}
+	delta.OpenFindings = openNow
+	return delta, nil
+}
+
+// CorrelateInventory evaluates Kubernetes workload and ingress posture rules for a single
+// starfort HostInventory snapshot and auto-resolves prior K8s inventory findings for inv.AgentID
+// that are no longer active.
+func (e *Engine) CorrelateInventory(ctx context.Context, inv protocol.HostInventory) (CorrelationDelta, error) {
+	var pol *protocol.HostExposurePolicy
+	if loadedPol, err := e.store.GetHostPolicy(ctx, inv.AgentID); err == nil {
+		pol = loadedPol
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return CorrelationDelta{}, fmt.Errorf("correlator: get host policy: %w", err)
+	}
+	existingOpen, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
+	if err != nil {
+		return CorrelationDelta{}, fmt.Errorf("correlator: list open findings: %w", err)
+	}
+
+	var delta CorrelationDelta
+	if err := e.evaluateKubernetesInventory(ctx, inv, pol, existingOpen, &delta); err != nil {
+		return CorrelationDelta{}, err
 	}
 
 	openNow, err := e.store.ListFindings(ctx, string(protocol.FindingStatusOpen))
@@ -135,13 +193,18 @@ func (e *Engine) CorrelateReport(ctx context.Context, rep protocol.PerimeterAudi
 }
 
 func (e *Engine) loadTargetIndex(ctx context.Context) (map[string]*hostContext, error) {
+	_, _, targetIndex, err := e.loadCorrelationState(ctx)
+	return targetIndex, err
+}
+
+func (e *Engine) loadCorrelationState(ctx context.Context) ([]protocol.HostInventory, []protocol.HostExposurePolicy, map[string]*hostContext, error) {
 	inventories, err := e.store.ListHostInventories(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("correlator: list inventories: %w", err)
+		return nil, nil, nil, fmt.Errorf("correlator: list inventories: %w", err)
 	}
 	policies, err := e.store.ListHostPolicies(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("correlator: list policies: %w", err)
+		return nil, nil, nil, fmt.Errorf("correlator: list policies: %w", err)
 	}
 
 	invByAgent := make(map[string]*protocol.HostInventory, len(inventories))
@@ -167,7 +230,7 @@ func (e *Engine) loadTargetIndex(ctx context.Context) (map[string]*hostContext, 
 			}
 		}
 	}
-	return targetIndex, nil
+	return inventories, policies, targetIndex, nil
 }
 
 func (e *Engine) recordOpen(ctx context.Context, f protocol.SecurityFinding, delta *CorrelationDelta) error {
@@ -226,13 +289,35 @@ func (e *Engine) evaluateReport(
 	// 1. Unexpected Exposure checks:
 	// Any externally reachable port that is NOT marked intended_public in admin policy is flagged,
 	// even if no host is mapped yet or if a compromised starfort omits the socket from its inventory.
+	// Ports 6443 (Kubernetes API server) and 10250 (Kubelet API) escalate to dedicated CRITICAL findings.
 	for _, pr := range rep.PortResults {
-		findingID := unexpectedExposureID(rep.TargetHost, pr.Port)
+		genericFindingID := unexpectedExposureID(rep.TargetHost, pr.Port)
+		k8sRule, k8sTitle := k8sExposedPortRule(pr.Port, rep.TargetHost)
+		findingID := genericFindingID
+		ruleName := "unintended_public_port"
+		severity := protocol.SeverityHigh
+		title := fmt.Sprintf("Unexpected external exposure on TCP port %d", pr.Port)
+		if k8sRule != "" {
+			findingID = k8sExposureFindingID(rep.TargetHost, pr.Port, k8sRule)
+			ruleName = k8sRule
+			severity = protocol.SeverityCritical
+			title = k8sTitle
+		}
 
 		if pr.Reachable && !intendedPublic[pr.Port] {
 			sock, isListeningOnHost := listeningTCP[pr.Port]
 			var detail string
 			switch {
+			case k8sRule == "k8s_api_exposed":
+				detail = fmt.Sprintf(
+					"Kubernetes API server port 6443 is externally reachable on %s without an intended_public exposure policy%s.",
+					rep.TargetHost, k8sHostSuffix(hc, agentID, hostname),
+				)
+			case k8sRule == "k8s_kubelet_exposed":
+				detail = fmt.Sprintf(
+					"Kubernetes Kubelet API port 10250 is externally reachable on %s without an intended_public exposure policy%s.",
+					rep.TargetHost, k8sHostSuffix(hc, agentID, hostname),
+				)
 			case isListeningOnHost && sock.ProcessName != "":
 				detail = fmt.Sprintf(
 					"Port %d (confirmed internal listener %q on %s) is externally reachable via %s and is not marked intended_public.",
@@ -258,14 +343,14 @@ func (e *Engine) evaluateReport(
 			f := protocol.SecurityFinding{
 				FindingID:    findingID,
 				Category:     protocol.FindingUnexpectedExposure,
-				Rule:         "unintended_public_port",
-				Severity:     protocol.SeverityHigh,
+				Rule:         ruleName,
+				Severity:     severity,
 				Status:       protocol.FindingStatusOpen,
 				AgentID:      agentID,
 				Hostname:     hostname,
 				TargetHost:   rep.TargetHost,
 				Port:         pr.Port,
-				Title:        fmt.Sprintf("Unexpected external exposure on TCP port %d", pr.Port),
+				Title:        title,
 				Description:  detail,
 				FirstSeenAt:  refTime,
 				LastSeenAt:   refTime,
@@ -274,9 +359,20 @@ func (e *Engine) evaluateReport(
 			if err := e.recordOpen(ctx, f, delta); err != nil {
 				return err
 			}
+			if k8sRule != "" {
+				// Clean up any legacy generic unintended_public_port finding if one existed.
+				if err := e.recordResolve(ctx, genericFindingID, refTime, rep.JobID, delta); err != nil {
+					return err
+				}
+			}
 		} else {
 			if err := e.recordResolve(ctx, findingID, refTime, rep.JobID, delta); err != nil {
 				return err
+			}
+			if k8sRule != "" {
+				if err := e.recordResolve(ctx, genericFindingID, refTime, rep.JobID, delta); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -689,6 +785,17 @@ func (e *Engine) OnRemediationCompleted(
 		// Service reload/restart/stop triggers an external verification audit across
 		// policy-declared and currently open finding ports without leaking internal sockets
 		// or prematurely resolving findings before external confirmation.
+	case protocol.ActionK8sRolloutRestart, protocol.ActionK8sScaleWorkload, protocol.ActionK8sApplyNetworkPolicy:
+		// Kubernetes workload restart/scale and NetworkPolicy isolation remediations resolve
+		// internal K8s posture findings upon next starfort inventory push while triggering an
+		// external sapper verification audit across policy-declared and open finding ports.
+		if task.Action == protocol.ActionK8sApplyNetworkPolicy &&
+			task.Parameters.K8sApplyNetworkPolicy != nil &&
+			task.Parameters.K8sApplyNetworkPolicy.DenyIngress &&
+			len(portSet) == 0 {
+			portSet[80] = struct{}{}
+			portSet[443] = struct{}{}
+		}
 	}
 
 	if len(portSet) == 0 {
@@ -747,6 +854,229 @@ func exposedPathSeverity(path string) protocol.FindingSeverity {
 
 func postureDriftID(target string, port uint16, rule string) string {
 	return fmt.Sprintf("POSTURE_DRIFT:%s:%d:%s", strings.ToLower(target), port, rule)
+}
+
+func k8sExposureFindingID(target string, port uint16, rule string) string {
+	return fmt.Sprintf("UNEXPECTED_EXPOSURE:%s:%d:%s", strings.ToLower(target), port, rule)
+}
+
+func k8sExposedPortRule(port uint16, targetHost string) (string, string) {
+	switch port {
+	case 6443:
+		return "k8s_api_exposed", fmt.Sprintf("Kubernetes API server externally exposed on %s:6443", targetHost)
+	case 10250:
+		return "k8s_kubelet_exposed", fmt.Sprintf("Kubernetes Kubelet API externally exposed on %s:10250", targetHost)
+	default:
+		return "", ""
+	}
+}
+
+func k8sHostSuffix(hc *hostContext, agentID, hostname string) string {
+	if hc == nil {
+		return ""
+	}
+	if hc.inventory != nil && hc.inventory.Kubernetes != nil {
+		return fmt.Sprintf(" (cluster %q, node %q, agent %s)", hc.inventory.Kubernetes.ClusterName, hc.inventory.Kubernetes.NodeName, nonEmpty(agentID, hc.inventory.AgentID))
+	}
+	if hostLabel := nonEmpty(hostname, agentID); hostLabel != "" {
+		return fmt.Sprintf(" (mapped to %s)", hostLabel)
+	}
+	return ""
+}
+
+type k8sWorkloadGroup struct {
+	key       string
+	display   string
+	namespace string
+	pods      []string
+	images    []string
+}
+
+func k8sPodWorkloadKey(pod protocol.K8sPodSummary) (string, string) {
+	ns := strings.TrimSpace(pod.Namespace)
+	kind := strings.TrimSpace(pod.WorkloadKind)
+	wName := strings.TrimSpace(pod.WorkloadName)
+	if kind != "" && wName != "" {
+		return fmt.Sprintf("%s/%s/%s", strings.ToLower(ns), strings.ToLower(kind), strings.ToLower(wName)),
+			fmt.Sprintf("%s %s/%s", kind, ns, wName)
+	}
+	name := strings.TrimSpace(pod.Name)
+	return fmt.Sprintf("%s/pod/%s", strings.ToLower(ns), strings.ToLower(name)),
+		fmt.Sprintf("Pod %s/%s", ns, name)
+}
+
+func k8sInventoryFindingID(agentID, rule, resourceKey string) string {
+	return fmt.Sprintf("POSTURE_DRIFT:k8s:%s:%s:%s", strings.ToLower(agentID), rule, resourceKey)
+}
+
+func k8sTargetHost(inv protocol.HostInventory, pol *protocol.HostExposurePolicy) string {
+	if pol != nil {
+		for _, ext := range pol.ExternalTargets {
+			if trimmed := strings.TrimSpace(ext); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if inv.Hostname != "" {
+		return inv.Hostname
+	}
+	if inv.Kubernetes != nil && inv.Kubernetes.NodeName != "" {
+		return inv.Kubernetes.NodeName
+	}
+	return inv.AgentID
+}
+
+func (e *Engine) evaluateKubernetesInventory(
+	ctx context.Context,
+	inv protocol.HostInventory,
+	pol *protocol.HostExposurePolicy,
+	existingOpen []protocol.SecurityFinding,
+	delta *CorrelationDelta,
+) error {
+	refTime := e.nowFn().UTC()
+	targetHost := k8sTargetHost(inv, pol)
+	activeIDs := make(map[string]struct{})
+
+	if inv.Kubernetes != nil {
+		k8s := inv.Kubernetes
+		var privOrder []string
+		privGroups := make(map[string]*k8sWorkloadGroup)
+		var hostNetOrder []string
+		hostNetGroups := make(map[string]*k8sWorkloadGroup)
+
+		for _, pod := range k8s.Pods {
+			wKey, wDisplay := k8sPodWorkloadKey(pod)
+
+			if pod.Privileged {
+				grp, exists := privGroups[wKey]
+				if !exists {
+					grp = &k8sWorkloadGroup{key: wKey, display: wDisplay, namespace: pod.Namespace}
+					privGroups[wKey] = grp
+					privOrder = append(privOrder, wKey)
+				}
+				grp.pods = appendUniqueString(grp.pods, pod.Name)
+				if pod.Image != "" {
+					grp.images = appendUniqueString(grp.images, pod.Image)
+				}
+			}
+
+			if pod.HostNetwork && !isSkippedHostNetworkNamespace(pod.Namespace) {
+				grp, exists := hostNetGroups[wKey]
+				if !exists {
+					grp = &k8sWorkloadGroup{key: wKey, display: wDisplay, namespace: pod.Namespace}
+					hostNetGroups[wKey] = grp
+					hostNetOrder = append(hostNetOrder, wKey)
+				}
+				grp.pods = appendUniqueString(grp.pods, pod.Name)
+				if pod.Image != "" {
+					grp.images = appendUniqueString(grp.images, pod.Image)
+				}
+			}
+		}
+
+		slices.Sort(privOrder)
+		for _, wKey := range privOrder {
+			grp := privGroups[wKey]
+			findingID := k8sInventoryFindingID(inv.AgentID, "k8s_privileged_workload", grp.key)
+			activeIDs[findingID] = struct{}{}
+
+			imgNote := ""
+			if len(grp.images) > 0 {
+				imgNote = fmt.Sprintf(" (image: %s)", strings.Join(grp.images, ", "))
+			}
+			f := protocol.SecurityFinding{
+				FindingID:   findingID,
+				Category:    protocol.FindingPostureDrift,
+				Rule:        "k8s_privileged_workload",
+				Severity:    protocol.SeverityCritical,
+				Status:      protocol.FindingStatusOpen,
+				AgentID:     inv.AgentID,
+				Hostname:    inv.Hostname,
+				TargetHost:  targetHost,
+				Port:        0,
+				Title:       fmt.Sprintf("Privileged Kubernetes workload %s in cluster %s", grp.display, k8s.ClusterName),
+				Description: fmt.Sprintf("%s on node %s (cluster %q) is running with securityContext.privileged=true%s; pod(s): %s.", grp.display, k8s.NodeName, k8s.ClusterName, imgNote, strings.Join(grp.pods, ", ")),
+				FirstSeenAt: refTime,
+				LastSeenAt:  refTime,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		}
+
+		slices.Sort(hostNetOrder)
+		for _, wKey := range hostNetOrder {
+			grp := hostNetGroups[wKey]
+			findingID := k8sInventoryFindingID(inv.AgentID, "k8s_host_network_workload", grp.key)
+			activeIDs[findingID] = struct{}{}
+
+			imgNote := ""
+			if len(grp.images) > 0 {
+				imgNote = fmt.Sprintf(" (image: %s)", strings.Join(grp.images, ", "))
+			}
+			f := protocol.SecurityFinding{
+				FindingID:   findingID,
+				Category:    protocol.FindingPostureDrift,
+				Rule:        "k8s_host_network_workload",
+				Severity:    protocol.SeverityHigh,
+				Status:      protocol.FindingStatusOpen,
+				AgentID:     inv.AgentID,
+				Hostname:    inv.Hostname,
+				TargetHost:  targetHost,
+				Port:        0,
+				Title:       fmt.Sprintf("Host-networked Kubernetes workload %s in cluster %s", grp.display, k8s.ClusterName),
+				Description: fmt.Sprintf("%s on node %s (cluster %q) shares the node network namespace (hostNetwork=true)%s; pod(s): %s.", grp.display, k8s.NodeName, k8s.ClusterName, imgNote, strings.Join(grp.pods, ", ")),
+				FirstSeenAt: refTime,
+				LastSeenAt:  refTime,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		}
+
+		for _, ing := range k8s.Ingresses {
+			if ing.HasTLS {
+				continue
+			}
+			ingKey := fmt.Sprintf("%s/%s", strings.ToLower(strings.TrimSpace(ing.Namespace)), strings.ToLower(strings.TrimSpace(ing.Name)))
+			findingID := k8sInventoryFindingID(inv.AgentID, "k8s_ingress_no_tls", ingKey)
+			activeIDs[findingID] = struct{}{}
+
+			hostsDesc := "all matched hosts"
+			if len(ing.Hosts) > 0 {
+				hostsDesc = strings.Join(ing.Hosts, ", ")
+			}
+			f := protocol.SecurityFinding{
+				FindingID:   findingID,
+				Category:    protocol.FindingPostureDrift,
+				Rule:        "k8s_ingress_no_tls",
+				Severity:    protocol.SeverityHigh,
+				Status:      protocol.FindingStatusOpen,
+				AgentID:     inv.AgentID,
+				Hostname:    inv.Hostname,
+				TargetHost:  targetHost,
+				Port:        0,
+				Title:       fmt.Sprintf("Kubernetes Ingress %s/%s lacks TLS termination", ing.Namespace, ing.Name),
+				Description: fmt.Sprintf("Ingress %s/%s in cluster %q serves HTTP traffic without TLS configuration (%s).", ing.Namespace, ing.Name, k8s.ClusterName, hostsDesc),
+				FirstSeenAt: refTime,
+				LastSeenAt:  refTime,
+			}
+			if err := e.recordOpen(ctx, f, delta); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, of := range existingOpen {
+		if of.AgentID == inv.AgentID && isK8sInventoryRule(of.Rule) {
+			if _, stillActive := activeIDs[of.FindingID]; !stillActive {
+				if err := e.recordResolve(ctx, of.FindingID, refTime, "", delta); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func appendUniqueString(slice []string, val string) []string {
