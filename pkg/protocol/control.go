@@ -430,3 +430,172 @@ type ControlPlaneEvent struct {
 	CampaignID string    `json:"campaign_id,omitempty"`
 	Detail     string    `json:"detail,omitempty"`
 }
+
+// EnrollmentPlatform enumerates supported automated onboarding targets.
+type EnrollmentPlatform string
+
+const (
+	EnrollPlatformLinux      EnrollmentPlatform = "linux"
+	EnrollPlatformKubernetes EnrollmentPlatform = "kubernetes"
+	EnrollPlatformDocker     EnrollmentPlatform = "docker"
+)
+
+// IsValid reports whether p is a supported EnrollmentPlatform.
+func (p EnrollmentPlatform) IsValid() bool {
+	switch p {
+	case EnrollPlatformLinux, EnrollPlatformKubernetes, EnrollPlatformDocker:
+		return true
+	default:
+		return false
+	}
+}
+
+// EnrollmentToken represents a short-lived bootstrap token authorizing CSR-based agent onboarding.
+// RawToken is populated ONLY in the single creation response and never stored or returned on reads.
+type EnrollmentToken struct {
+	TokenID              string             `json:"token_id"`
+	Role                 string             `json:"role"` // "role:starfort" or "role:sapper"
+	Platform             EnrollmentPlatform `json:"platform"`
+	AgentIDPrefix        string             `json:"agent_id_prefix,omitempty"`
+	ClusterName          string             `json:"cluster_name,omitempty"`
+	ReadOnly             bool               `json:"read_only"`
+	AllowedServices      []string           `json:"allowed_services,omitempty"`
+	AllowedPackages      []string           `json:"allowed_packages,omitempty"`
+	AllowedFirewallPorts []uint16           `json:"allowed_firewall_ports,omitempty"`
+	AllowedK8sNamespaces []string           `json:"allowed_k8s_namespaces,omitempty"`
+	ExternalTarget       string             `json:"external_target,omitempty"`
+	IntendedPublicPorts  []uint16           `json:"intended_public_ports,omitempty"`
+	MaxUses              int                `json:"max_uses"`
+	Uses                 int                `json:"uses"`
+	ExpiresAt            time.Time          `json:"expires_at"`
+	Revoked              bool               `json:"revoked"`
+	CreatedAt            time.Time          `json:"created_at"`
+	RawToken             string             `json:"token,omitempty"`
+}
+
+// CreateEnrollmentTokenRequest creates a scoped enrollment token via POST /api/v1/admin/enroll/tokens.
+type CreateEnrollmentTokenRequest struct {
+	Role                 string             `json:"role"`
+	Platform             EnrollmentPlatform `json:"platform"`
+	AgentIDPrefix        string             `json:"agent_id_prefix,omitempty"`
+	ClusterName          string             `json:"cluster_name,omitempty"`
+	ReadOnly             *bool              `json:"read_only,omitempty"`
+	AllowedServices      []string           `json:"allowed_services,omitempty"`
+	AllowedPackages      []string           `json:"allowed_packages,omitempty"`
+	AllowedFirewallPorts []uint16           `json:"allowed_firewall_ports,omitempty"`
+	AllowedK8sNamespaces []string           `json:"allowed_k8s_namespaces,omitempty"`
+	ExternalTarget       string             `json:"external_target,omitempty"`
+	IntendedPublicPorts  []uint16           `json:"intended_public_ports,omitempty"`
+	TTLSeconds           int                `json:"ttl_seconds,omitempty"`
+	MaxUses              int                `json:"max_uses,omitempty"`
+}
+
+// Validate checks role, platform, optional identifiers/allowlists, TTL (300..86400s), and MaxUses (1..1000).
+func (r *CreateEnrollmentTokenRequest) Validate() error {
+	if r == nil {
+		return fmt.Errorf("%w: nil CreateEnrollmentTokenRequest", ErrInvalidIdentifier)
+	}
+	if r.Role != "role:starfort" && r.Role != "role:sapper" {
+		return fmt.Errorf("protocol: role must be 'role:starfort' or 'role:sapper' (got %q)", r.Role)
+	}
+	if !r.Platform.IsValid() {
+		return fmt.Errorf("protocol: invalid enrollment platform %q", r.Platform)
+	}
+	if r.AgentIDPrefix != "" {
+		if err := validateIdentifier("agent_id_prefix", r.AgentIDPrefix); err != nil {
+			return err
+		}
+	}
+	if r.ClusterName != "" {
+		if ContainsShellMetacharacters(r.ClusterName) {
+			return fmt.Errorf("%w in cluster_name", ErrShellMetacharDetected)
+		}
+		if !reK8sName.MatchString(r.ClusterName) {
+			return fmt.Errorf("%w: invalid cluster_name %q (RFC 1123 label required)", ErrInvalidIdentifier, r.ClusterName)
+		}
+	}
+	if r.ExternalTarget != "" {
+		if err := validateTargetHost(r.ExternalTarget); err != nil {
+			return err
+		}
+	}
+	for i, svc := range r.AllowedServices {
+		if ContainsShellMetacharacters(svc) || svc == "" {
+			return fmt.Errorf("protocol: invalid allowed_services[%d]", i)
+		}
+	}
+	for i, pkg := range r.AllowedPackages {
+		if ContainsShellMetacharacters(pkg) || pkg == "" {
+			return fmt.Errorf("protocol: invalid allowed_packages[%d]", i)
+		}
+	}
+	for i, port := range r.AllowedFirewallPorts {
+		if port == 0 {
+			return fmt.Errorf("%w: allowed_firewall_ports[%d]=0", ErrInvalidPort, i)
+		}
+	}
+	for i, port := range r.IntendedPublicPorts {
+		if port == 0 {
+			return fmt.Errorf("%w: intended_public_ports[%d]=0", ErrInvalidPort, i)
+		}
+	}
+	for i, ns := range r.AllowedK8sNamespaces {
+		if ContainsShellMetacharacters(ns) || !reK8sName.MatchString(ns) {
+			return fmt.Errorf("protocol: invalid allowed_k8s_namespaces[%d]=%q", i, ns)
+		}
+	}
+	if r.TTLSeconds != 0 && (r.TTLSeconds < 300 || r.TTLSeconds > 86400) {
+		return fmt.Errorf("%w: ttl_seconds must be between 300 and 86400 (got %d)", ErrInvalidTimestamp, r.TTLSeconds)
+	}
+	if r.MaxUses != 0 && (r.MaxUses < 1 || r.MaxUses > 1000) {
+		return fmt.Errorf("protocol: max_uses must be between 1 and 1000 (got %d)", r.MaxUses)
+	}
+	return nil
+}
+
+// EnrollCSRRequest is posted by `starfort enroll` or `sapper enroll` to exchange a bootstrap token
+// and a locally generated PKCS#10 CSR for a short-lived mTLS client certificate.
+type EnrollCSRRequest struct {
+	Token    string             `json:"token"`
+	AgentID  string             `json:"agent_id"`
+	CSRPEM   string             `json:"csr_pem"`
+	Hostname string             `json:"hostname,omitempty"`
+	Platform EnrollmentPlatform `json:"platform,omitempty"`
+}
+
+// Validate checks token presence, agent_id format, CSR PEM presence, and optional hostname/platform.
+func (r *EnrollCSRRequest) Validate() error {
+	if r == nil {
+		return fmt.Errorf("%w: nil EnrollCSRRequest", ErrInvalidIdentifier)
+	}
+	if len(r.Token) < 16 || ContainsShellMetacharacters(r.Token) {
+		return fmt.Errorf("protocol: invalid enrollment token")
+	}
+	if err := validateIdentifier("agent_id", r.AgentID); err != nil {
+		return err
+	}
+	if !strings.Contains(r.CSRPEM, "BEGIN CERTIFICATE REQUEST") {
+		return fmt.Errorf("protocol: csr_pem must contain a PEM-encoded PKCS#10 CSR")
+	}
+	if r.Hostname != "" {
+		if err := validateHostname(r.Hostname); err != nil {
+			return err
+		}
+	}
+	if r.Platform != "" && !r.Platform.IsValid() {
+		return fmt.Errorf("protocol: invalid enrollment platform %q", r.Platform)
+	}
+	return nil
+}
+
+// EnrollCSRResponse returns the issued leaf certificate chain and trust material to the enrolling agent.
+type EnrollCSRResponse struct {
+	AgentID             string    `json:"agent_id"`
+	Role                string    `json:"role"`
+	CertificatePEM      string    `json:"certificate_pem"`
+	CACertPEM           string    `json:"ca_cert_pem"`
+	CAFingerprintSHA256 string    `json:"ca_fingerprint_sha256"`
+	AdminEd25519PubPEM  string    `json:"admin_ed25519_pub_pem,omitempty"`
+	ServerURL           string    `json:"server_url"`
+	ExpiresAt           time.Time `json:"expires_at"`
+}

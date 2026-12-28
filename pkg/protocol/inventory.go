@@ -19,6 +19,53 @@ type HostInventory struct {
 	Packages         []InstalledPackage           `json:"packages,omitempty"`
 	Remediation      *HostRemediationCapabilities `json:"remediation,omitempty"`
 	Hardening        *HostHardeningPosture        `json:"hardening,omitempty"`
+	Kubernetes       *KubernetesPosture           `json:"kubernetes,omitempty"`
+}
+
+// K8sPodSummary summarizes a Kubernetes pod observed by starfort for security posture correlation.
+type K8sPodSummary struct {
+	Namespace      string `json:"namespace"`
+	Name           string `json:"name"`
+	NodeName       string `json:"node_name,omitempty"`
+	Phase          string `json:"phase,omitempty"`
+	ServiceAccount string `json:"service_account,omitempty"`
+	WorkloadKind   string `json:"workload_kind,omitempty"`
+	WorkloadName   string `json:"workload_name,omitempty"`
+	Image          string `json:"image,omitempty"`
+	Privileged     bool   `json:"privileged,omitempty"`
+	HostNetwork    bool   `json:"host_network,omitempty"`
+	HostPID        bool   `json:"host_pid,omitempty"`
+	RunAsRoot      bool   `json:"run_as_root,omitempty"`
+	ReadOnlyRootFS bool   `json:"read_only_root_fs,omitempty"`
+}
+
+// K8sServiceExposure describes an externally exposed Kubernetes Service (NodePort, LoadBalancer, or ExternalIPs).
+type K8sServiceExposure struct {
+	Namespace   string   `json:"namespace"`
+	Name        string   `json:"name"`
+	Type        string   `json:"type"`
+	Ports       []uint16 `json:"ports,omitempty"`
+	NodePorts   []uint16 `json:"node_ports,omitempty"`
+	ExternalIPs []string `json:"external_ips,omitempty"`
+}
+
+// K8sIngressExposure describes a Kubernetes Ingress resource and its TLS posture.
+type K8sIngressExposure struct {
+	Namespace string   `json:"namespace"`
+	Name      string   `json:"name"`
+	Hosts     []string `json:"hosts,omitempty"`
+	TLSHosts  []string `json:"tls_hosts,omitempty"`
+	HasTLS    bool     `json:"has_tls"`
+}
+
+// KubernetesPosture summarizes read-only Kubernetes cluster/node observations reported by starfort.
+type KubernetesPosture struct {
+	ClusterName string               `json:"cluster_name"`
+	NodeName    string               `json:"node_name"`
+	K8sVersion  string               `json:"k8s_version,omitempty"`
+	Pods        []K8sPodSummary      `json:"pods,omitempty"`
+	Services    []K8sServiceExposure `json:"services,omitempty"`
+	Ingresses   []K8sIngressExposure `json:"ingresses,omitempty"`
 }
 
 // SSHHardeningCheck captures effective sshd security directives reported by starfort.
@@ -45,6 +92,7 @@ type HostRemediationCapabilities struct {
 	AllowedServices      []string `json:"allowed_services,omitempty"`
 	AllowedPackages      []string `json:"allowed_packages,omitempty"`
 	AllowedFirewallPorts []uint16 `json:"allowed_firewall_ports,omitempty"`
+	AllowedK8sNamespaces []string `json:"allowed_k8s_namespaces,omitempty"`
 	FirewallBackend      string   `json:"firewall_backend,omitempty"`
 	PackageManager       string   `json:"package_manager,omitempty"`
 }
@@ -165,6 +213,52 @@ func (inv *HostInventory) Validate() error {
 		}
 		if ContainsShellMetacharacters(inv.Remediation.PackageManager) {
 			return fmt.Errorf("%w in remediation.package_manager", ErrShellMetacharDetected)
+		}
+		for i, ns := range inv.Remediation.AllowedK8sNamespaces {
+			if ContainsShellMetacharacters(ns) {
+				return fmt.Errorf("%w in remediation.allowed_k8s_namespaces[%d]", ErrShellMetacharDetected, i)
+			}
+			if !reK8sName.MatchString(ns) {
+				return fmt.Errorf("protocol: remediation.allowed_k8s_namespaces[%d]=%q invalid RFC 1123 label", i, ns)
+			}
+		}
+	}
+	if inv.Kubernetes != nil {
+		if ContainsShellMetacharacters(inv.Kubernetes.ClusterName) {
+			return fmt.Errorf("%w in kubernetes.cluster_name", ErrShellMetacharDetected)
+		}
+		if inv.Kubernetes.ClusterName == "" || inv.Kubernetes.NodeName == "" {
+			return fmt.Errorf("protocol: kubernetes.cluster_name and kubernetes.node_name are required")
+		}
+		if ContainsShellMetacharacters(inv.Kubernetes.NodeName) {
+			return fmt.Errorf("%w in kubernetes.node_name", ErrShellMetacharDetected)
+		}
+		if ContainsShellMetacharacters(inv.Kubernetes.K8sVersion) {
+			return fmt.Errorf("%w in kubernetes.k8s_version", ErrShellMetacharDetected)
+		}
+		for i, pod := range inv.Kubernetes.Pods {
+			if pod.Namespace == "" || pod.Name == "" {
+				return fmt.Errorf("protocol: kubernetes.pods[%d] requires namespace and name", i)
+			}
+			if ContainsShellMetacharacters(pod.Namespace) || ContainsShellMetacharacters(pod.Name) {
+				return fmt.Errorf("%w in kubernetes.pods[%d]", ErrShellMetacharDetected, i)
+			}
+		}
+		for i, svc := range inv.Kubernetes.Services {
+			if svc.Namespace == "" || svc.Name == "" {
+				return fmt.Errorf("protocol: kubernetes.services[%d] requires namespace and name", i)
+			}
+			if ContainsShellMetacharacters(svc.Namespace) || ContainsShellMetacharacters(svc.Name) {
+				return fmt.Errorf("%w in kubernetes.services[%d]", ErrShellMetacharDetected, i)
+			}
+		}
+		for i, ing := range inv.Kubernetes.Ingresses {
+			if ing.Namespace == "" || ing.Name == "" {
+				return fmt.Errorf("protocol: kubernetes.ingresses[%d] requires namespace and name", i)
+			}
+			if ContainsShellMetacharacters(ing.Namespace) || ContainsShellMetacharacters(ing.Name) {
+				return fmt.Errorf("%w in kubernetes.ingresses[%d]", ErrShellMetacharDetected, i)
+			}
 		}
 	}
 	if inv.Hardening != nil {

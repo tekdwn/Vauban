@@ -13,17 +13,41 @@ import (
 type ActionType string
 
 const (
-	ActionReloadService      ActionType = "ACTION_RELOAD_SERVICE"
-	ActionUpdatePackage      ActionType = "ACTION_UPDATE_PACKAGE"
-	ActionApplyFirewallRule  ActionType = "ACTION_APPLY_FIREWALL_RULE"
-	ActionRevokeFirewallRule ActionType = "ACTION_REVOKE_FIREWALL_RULE"
-	ActionManageService      ActionType = "ACTION_MANAGE_SERVICE"
+	ActionReloadService         ActionType = "ACTION_RELOAD_SERVICE"
+	ActionUpdatePackage         ActionType = "ACTION_UPDATE_PACKAGE"
+	ActionApplyFirewallRule     ActionType = "ACTION_APPLY_FIREWALL_RULE"
+	ActionRevokeFirewallRule    ActionType = "ACTION_REVOKE_FIREWALL_RULE"
+	ActionManageService         ActionType = "ACTION_MANAGE_SERVICE"
+	ActionK8sRolloutRestart     ActionType = "ACTION_K8S_ROLLOUT_RESTART"
+	ActionK8sScaleWorkload      ActionType = "ACTION_K8S_SCALE_WORKLOAD"
+	ActionK8sApplyNetworkPolicy ActionType = "ACTION_K8S_APPLY_NETWORK_POLICY"
 )
 
 // IsValid reports whether a belongs to the compiled allowlist of starfort actions.
 func (a ActionType) IsValid() bool {
 	switch a {
-	case ActionReloadService, ActionUpdatePackage, ActionApplyFirewallRule, ActionRevokeFirewallRule, ActionManageService:
+	case ActionReloadService, ActionUpdatePackage, ActionApplyFirewallRule,
+		ActionRevokeFirewallRule, ActionManageService,
+		ActionK8sRolloutRestart, ActionK8sScaleWorkload, ActionK8sApplyNetworkPolicy:
+		return true
+	default:
+		return false
+	}
+}
+
+// K8sWorkloadKind enumerates supported Kubernetes workload controllers for Blue remediation actions.
+type K8sWorkloadKind string
+
+const (
+	K8sKindDeployment  K8sWorkloadKind = "Deployment"
+	K8sKindDaemonSet   K8sWorkloadKind = "DaemonSet"
+	K8sKindStatefulSet K8sWorkloadKind = "StatefulSet"
+)
+
+// IsValid reports whether k is a supported K8sWorkloadKind.
+func (k K8sWorkloadKind) IsValid() bool {
+	switch k {
+	case K8sKindDeployment, K8sKindDaemonSet, K8sKindStatefulSet:
 		return true
 	default:
 		return false
@@ -182,43 +206,181 @@ func (p *ManageServiceParams) Validate() error {
 	return nil
 }
 
+// K8sRolloutRestartParams holds strictly validated parameters for ACTION_K8S_ROLLOUT_RESTART.
+type K8sRolloutRestartParams struct {
+	Namespace string          `json:"namespace"`
+	Kind      K8sWorkloadKind `json:"kind"`
+	Name      string          `json:"name"`
+}
+
+// Validate enforces strict RFC 1123 Kubernetes names and supported workload kinds.
+func (p *K8sRolloutRestartParams) Validate() error {
+	if p == nil {
+		return fmt.Errorf("%w: k8s_rollout_restart parameters required", ErrInvalidActionParams)
+	}
+	if ContainsShellMetacharacters(p.Namespace) || ContainsShellMetacharacters(p.Name) {
+		return fmt.Errorf("%w in k8s_rollout_restart", ErrShellMetacharDetected)
+	}
+	if !reK8sName.MatchString(p.Namespace) {
+		return fmt.Errorf("%w: invalid kubernetes namespace %q", ErrInvalidActionParams, p.Namespace)
+	}
+	if !p.Kind.IsValid() {
+		return fmt.Errorf("%w: invalid kubernetes workload kind %q", ErrInvalidActionParams, p.Kind)
+	}
+	if !reK8sName.MatchString(p.Name) {
+		return fmt.Errorf("%w: invalid kubernetes workload name %q", ErrInvalidActionParams, p.Name)
+	}
+	return nil
+}
+
+// K8sScaleWorkloadParams holds strictly validated parameters for ACTION_K8S_SCALE_WORKLOAD.
+type K8sScaleWorkloadParams struct {
+	Namespace string          `json:"namespace"`
+	Kind      K8sWorkloadKind `json:"kind"` // Deployment or StatefulSet only
+	Name      string          `json:"name"`
+	Replicas  int             `json:"replicas"` // 0..100
+}
+
+// Validate enforces scalable workload kinds, RFC 1123 names, and bounded replica counts (0..100).
+func (p *K8sScaleWorkloadParams) Validate() error {
+	if p == nil {
+		return fmt.Errorf("%w: k8s_scale_workload parameters required", ErrInvalidActionParams)
+	}
+	if ContainsShellMetacharacters(p.Namespace) || ContainsShellMetacharacters(p.Name) {
+		return fmt.Errorf("%w in k8s_scale_workload", ErrShellMetacharDetected)
+	}
+	if !reK8sName.MatchString(p.Namespace) {
+		return fmt.Errorf("%w: invalid kubernetes namespace %q", ErrInvalidActionParams, p.Namespace)
+	}
+	if p.Kind != K8sKindDeployment && p.Kind != K8sKindStatefulSet {
+		return fmt.Errorf("%w: k8s_scale_workload supports Deployment or StatefulSet only (got %q)", ErrInvalidActionParams, p.Kind)
+	}
+	if !reK8sName.MatchString(p.Name) {
+		return fmt.Errorf("%w: invalid kubernetes workload name %q", ErrInvalidActionParams, p.Name)
+	}
+	if p.Replicas < 0 || p.Replicas > 100 {
+		return fmt.Errorf("%w: replicas must be in range 0..100 (got %d)", ErrInvalidActionParams, p.Replicas)
+	}
+	return nil
+}
+
+// K8sApplyNetworkPolicyParams holds strictly validated parameters for ACTION_K8S_APPLY_NETWORK_POLICY.
+type K8sApplyNetworkPolicyParams struct {
+	Namespace        string `json:"namespace"`
+	PolicyName       string `json:"policy_name"`
+	PodSelectorKey   string `json:"pod_selector_key"`
+	PodSelectorValue string `json:"pod_selector_value"`
+	DenyIngress      bool   `json:"deny_ingress"`
+	DenyEgress       bool   `json:"deny_egress"`
+}
+
+// Validate enforces RFC 1123 names, label syntax, and at least one deny rule.
+func (p *K8sApplyNetworkPolicyParams) Validate() error {
+	if p == nil {
+		return fmt.Errorf("%w: k8s_apply_network_policy parameters required", ErrInvalidActionParams)
+	}
+	if ContainsShellMetacharacters(p.Namespace) || ContainsShellMetacharacters(p.PolicyName) ||
+		ContainsShellMetacharacters(p.PodSelectorKey) || ContainsShellMetacharacters(p.PodSelectorValue) {
+		return fmt.Errorf("%w in k8s_apply_network_policy", ErrShellMetacharDetected)
+	}
+	if !reK8sName.MatchString(p.Namespace) {
+		return fmt.Errorf("%w: invalid kubernetes namespace %q", ErrInvalidActionParams, p.Namespace)
+	}
+	if !reK8sName.MatchString(p.PolicyName) {
+		return fmt.Errorf("%w: invalid network policy name %q", ErrInvalidActionParams, p.PolicyName)
+	}
+	if !reK8sLabelKey.MatchString(p.PodSelectorKey) {
+		return fmt.Errorf("%w: invalid pod_selector_key %q", ErrInvalidActionParams, p.PodSelectorKey)
+	}
+	if !reK8sLabelValue.MatchString(p.PodSelectorValue) {
+		return fmt.Errorf("%w: invalid pod_selector_value %q", ErrInvalidActionParams, p.PodSelectorValue)
+	}
+	if !p.DenyIngress && !p.DenyEgress {
+		return fmt.Errorf("%w: at least one of deny_ingress or deny_egress must be true", ErrInvalidActionParams)
+	}
+	return nil
+}
+
 // ActionParameters is a tagged parameter union matching exactly one ActionType.
 type ActionParameters struct {
-	ReloadService      *ReloadServiceParams     `json:"reload_service,omitempty"`
-	UpdatePackage      *UpdatePackageParams     `json:"update_package,omitempty"`
-	ApplyFirewallRule  *ApplyFirewallRuleParams `json:"apply_firewall_rule,omitempty"`
-	RevokeFirewallRule *ApplyFirewallRuleParams `json:"revoke_firewall_rule,omitempty"`
-	ManageService      *ManageServiceParams     `json:"manage_service,omitempty"`
+	ReloadService         *ReloadServiceParams         `json:"reload_service,omitempty"`
+	UpdatePackage         *UpdatePackageParams         `json:"update_package,omitempty"`
+	ApplyFirewallRule     *ApplyFirewallRuleParams     `json:"apply_firewall_rule,omitempty"`
+	RevokeFirewallRule    *ApplyFirewallRuleParams     `json:"revoke_firewall_rule,omitempty"`
+	ManageService         *ManageServiceParams         `json:"manage_service,omitempty"`
+	K8sRolloutRestart     *K8sRolloutRestartParams     `json:"k8s_rollout_restart,omitempty"`
+	K8sScaleWorkload      *K8sScaleWorkloadParams      `json:"k8s_scale_workload,omitempty"`
+	K8sApplyNetworkPolicy *K8sApplyNetworkPolicyParams `json:"k8s_apply_network_policy,omitempty"`
 }
 
 // ValidateFor verifies that exactly the parameter struct corresponding to action is populated and valid.
 func (ap ActionParameters) ValidateFor(action ActionType) error {
+	count := 0
+	if ap.ReloadService != nil {
+		count++
+	}
+	if ap.UpdatePackage != nil {
+		count++
+	}
+	if ap.ApplyFirewallRule != nil {
+		count++
+	}
+	if ap.RevokeFirewallRule != nil {
+		count++
+	}
+	if ap.ManageService != nil {
+		count++
+	}
+	if ap.K8sRolloutRestart != nil {
+		count++
+	}
+	if ap.K8sScaleWorkload != nil {
+		count++
+	}
+	if ap.K8sApplyNetworkPolicy != nil {
+		count++
+	}
 	switch action {
 	case ActionReloadService:
-		if ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil || ap.RevokeFirewallRule != nil || ap.ManageService != nil {
-			return fmt.Errorf("%w: unexpected non-reload_service fields populated", ErrInvalidActionParams)
+		if count != 1 || ap.ReloadService == nil {
+			return fmt.Errorf("%w: expected only reload_service parameters", ErrInvalidActionParams)
 		}
 		return ap.ReloadService.Validate()
 	case ActionUpdatePackage:
-		if ap.ReloadService != nil || ap.ApplyFirewallRule != nil || ap.RevokeFirewallRule != nil || ap.ManageService != nil {
-			return fmt.Errorf("%w: unexpected non-update_package fields populated", ErrInvalidActionParams)
+		if count != 1 || ap.UpdatePackage == nil {
+			return fmt.Errorf("%w: expected only update_package parameters", ErrInvalidActionParams)
 		}
 		return ap.UpdatePackage.Validate()
 	case ActionApplyFirewallRule:
-		if ap.ReloadService != nil || ap.UpdatePackage != nil || ap.RevokeFirewallRule != nil || ap.ManageService != nil {
-			return fmt.Errorf("%w: unexpected non-apply_firewall_rule fields populated", ErrInvalidActionParams)
+		if count != 1 || ap.ApplyFirewallRule == nil {
+			return fmt.Errorf("%w: expected only apply_firewall_rule parameters", ErrInvalidActionParams)
 		}
 		return ap.ApplyFirewallRule.Validate()
 	case ActionRevokeFirewallRule:
-		if ap.ReloadService != nil || ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil || ap.ManageService != nil {
-			return fmt.Errorf("%w: unexpected non-revoke_firewall_rule fields populated", ErrInvalidActionParams)
+		if count != 1 || ap.RevokeFirewallRule == nil {
+			return fmt.Errorf("%w: expected only revoke_firewall_rule parameters", ErrInvalidActionParams)
 		}
 		return ap.RevokeFirewallRule.Validate()
 	case ActionManageService:
-		if ap.ReloadService != nil || ap.UpdatePackage != nil || ap.ApplyFirewallRule != nil || ap.RevokeFirewallRule != nil {
-			return fmt.Errorf("%w: unexpected non-manage_service fields populated", ErrInvalidActionParams)
+		if count != 1 || ap.ManageService == nil {
+			return fmt.Errorf("%w: expected only manage_service parameters", ErrInvalidActionParams)
 		}
 		return ap.ManageService.Validate()
+	case ActionK8sRolloutRestart:
+		if count != 1 || ap.K8sRolloutRestart == nil {
+			return fmt.Errorf("%w: expected only k8s_rollout_restart parameters", ErrInvalidActionParams)
+		}
+		return ap.K8sRolloutRestart.Validate()
+	case ActionK8sScaleWorkload:
+		if count != 1 || ap.K8sScaleWorkload == nil {
+			return fmt.Errorf("%w: expected only k8s_scale_workload parameters", ErrInvalidActionParams)
+		}
+		return ap.K8sScaleWorkload.Validate()
+	case ActionK8sApplyNetworkPolicy:
+		if count != 1 || ap.K8sApplyNetworkPolicy == nil {
+			return fmt.Errorf("%w: expected only k8s_apply_network_policy parameters", ErrInvalidActionParams)
+		}
+		return ap.K8sApplyNetworkPolicy.Validate()
 	default:
 		return fmt.Errorf("%w: %q", ErrInvalidActionType, action)
 	}

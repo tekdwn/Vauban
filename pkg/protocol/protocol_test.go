@@ -919,3 +919,115 @@ func TestPurpleTeamControlModelsValidate(t *testing.T) {
 		t.Fatalf("expected ErrInvalidPort when static schedule has empty ports, got %v", err)
 	}
 }
+
+func TestKubernetesAndEnrollmentModelsValidate(t *testing.T) {
+	now := time.Date(2026, 12, 28, 2, 0, 0, 0, time.UTC)
+
+	inv := HostInventory{
+		AgentID:     "k8s-prod-node-01",
+		Hostname:    "node-01.k8s.internal",
+		CollectedAt: now,
+		OS:          OSMetadata{Family: "linux", Architecture: "amd64"},
+		Remediation: &HostRemediationCapabilities{
+			ReadOnly:             false,
+			AllowedK8sNamespaces: []string{"apps", "ingress-nginx"},
+		},
+		Kubernetes: &KubernetesPosture{
+			ClusterName: "prod-eu",
+			NodeName:    "node-01",
+			K8sVersion:  "v1.31.2",
+			Pods: []K8sPodSummary{
+				{Namespace: "apps", Name: "api-7f9d", Privileged: true, RunAsRoot: true},
+			},
+			Services: []K8sServiceExposure{
+				{Namespace: "apps", Name: "api", Type: "NodePort", NodePorts: []uint16{30080}},
+			},
+			Ingresses: []K8sIngressExposure{
+				{Namespace: "apps", Name: "api-ing", Hosts: []string{"api.example.com"}, HasTLS: false},
+			},
+		},
+	}
+	if err := inv.Validate(); err != nil {
+		t.Fatalf("valid K8s HostInventory failed Validate(): %v", err)
+	}
+	badInv := inv
+	badInv.Remediation = &HostRemediationCapabilities{AllowedK8sNamespaces: []string{"BAD_NS"}}
+	if err := badInv.Validate(); err == nil {
+		t.Fatalf("expected error for invalid k8s namespace")
+	}
+
+	dummySig := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	k8sTasks := []SignedRemediationTask{
+		{
+			TaskID: "task-k8s-1", TargetAgentID: "k8s-prod-node-01",
+			Nonce: "0123456789abcdef0123456789abcdef", Action: ActionK8sRolloutRestart,
+			Parameters: ActionParameters{K8sRolloutRestart: &K8sRolloutRestartParams{Namespace: "apps", Kind: K8sKindDeployment, Name: "api"}},
+			IssuedAt:   now, ExpiresAt: now.Add(5 * time.Minute), Signature: dummySig,
+		},
+		{
+			TaskID: "task-k8s-2", TargetAgentID: "k8s-prod-node-01",
+			Nonce: "0123456789abcdef0123456789abcdef", Action: ActionK8sScaleWorkload,
+			Parameters: ActionParameters{K8sScaleWorkload: &K8sScaleWorkloadParams{Namespace: "apps", Kind: K8sKindStatefulSet, Name: "worker", Replicas: 0}},
+			IssuedAt:   now, ExpiresAt: now.Add(5 * time.Minute), Signature: dummySig,
+		},
+		{
+			TaskID: "task-k8s-3", TargetAgentID: "k8s-prod-node-01",
+			Nonce: "0123456789abcdef0123456789abcdef", Action: ActionK8sApplyNetworkPolicy,
+			Parameters: ActionParameters{K8sApplyNetworkPolicy: &K8sApplyNetworkPolicyParams{
+				Namespace: "apps", PolicyName: "isolate-api", PodSelectorKey: "app.kubernetes.io/name", PodSelectorValue: "api", DenyIngress: true,
+			}},
+			IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Signature: dummySig,
+		},
+	}
+	for _, tk := range k8sTasks {
+		if err := tk.Validate(); err != nil {
+			t.Fatalf("valid K8s task %s failed Validate(): %v", tk.TaskID, err)
+		}
+	}
+	badScale := k8sTasks[1]
+	badScale.Parameters = ActionParameters{K8sScaleWorkload: &K8sScaleWorkloadParams{Namespace: "apps", Kind: K8sKindDaemonSet, Name: "agent", Replicas: 0}}
+	if err := badScale.Validate(); !errors.Is(err, ErrInvalidActionParams) {
+		t.Fatalf("expected ErrInvalidActionParams scaling DaemonSet, got %v", err)
+	}
+	badNP := k8sTasks[2]
+	badNP.Parameters = ActionParameters{K8sApplyNetworkPolicy: &K8sApplyNetworkPolicyParams{
+		Namespace: "apps", PolicyName: "noop", PodSelectorKey: "app", PodSelectorValue: "api",
+	}}
+	if err := badNP.Validate(); !errors.Is(err, ErrInvalidActionParams) {
+		t.Fatalf("expected ErrInvalidActionParams for netpol with no deny flags, got %v", err)
+	}
+
+	req := CreateEnrollmentTokenRequest{
+		Role: "role:starfort", Platform: EnrollPlatformKubernetes,
+		ClusterName: "prod-eu", AllowedK8sNamespaces: []string{"apps"},
+		TTLSeconds: 3600, MaxUses: 10,
+	}
+	if err := req.Validate(); err != nil {
+		t.Fatalf("valid CreateEnrollmentTokenRequest failed Validate(): %v", err)
+	}
+	badReq := req
+	badReq.Role = "role:admin"
+	if err := badReq.Validate(); err == nil {
+		t.Fatalf("expected error for invalid enrollment role")
+	}
+	badReq = req
+	badReq.MaxUses = 5000
+	if err := badReq.Validate(); err == nil {
+		t.Fatalf("expected error for excessive max_uses")
+	}
+
+	csrReq := EnrollCSRRequest{
+		Token:    "tok-0123456789abcdef",
+		AgentID:  "k8s-node-01",
+		CSRPEM:   "-----BEGIN CERTIFICATE REQUEST-----\nMII=\n-----END CERTIFICATE REQUEST-----\n",
+		Platform: EnrollPlatformKubernetes,
+	}
+	if err := csrReq.Validate(); err != nil {
+		t.Fatalf("valid EnrollCSRRequest failed Validate(): %v", err)
+	}
+	badCSR := csrReq
+	badCSR.CSRPEM = "not-a-csr"
+	if err := badCSR.Validate(); err == nil {
+		t.Fatalf("expected error for invalid CSR PEM")
+	}
+}

@@ -48,6 +48,13 @@ var (
 
 	// Strict CIDR syntax pre-check before netip.ParsePrefix validation.
 	reCIDR = regexp.MustCompile(`^[0-9a-fA-F:.]+/[0-9]{1,3}$`)
+
+	// Strict Kubernetes RFC 1123 label (namespaces, workloads, policy names).
+	reK8sName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+	// Strict Kubernetes label selector key and value.
+	reK8sLabelKey   = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._/-]{0,126}[a-zA-Z0-9])?$`)
+	reK8sLabelValue = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,61}[a-zA-Z0-9])?$`)
 )
 
 // shellMetachars lists characters that must never appear in protocol identifiers or action parameters.
