@@ -760,6 +760,186 @@ input[type="file"]::file-selector-button {
   color: var(--ink);
 }
 
+/* Dropdowns: the native select stays in the page, hidden, and keeps the value. */
+.cselect {
+  position: relative;
+  min-width: 0;
+}
+
+.cselect > select.sr-only {
+  width: 1px;
+  min-width: 0;
+  height: 1px;
+  padding: 0;
+  border: 0;
+}
+
+.cselect-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 10px;
+  color: var(--ink);
+  text-align: left;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cselect.is-open .cselect-trigger {
+  border-color: var(--violet);
+  box-shadow: 0 0 0 3px rgba(168, 85, 247, 0.2);
+}
+
+.cselect-trigger:disabled {
+  opacity: 0.5;
+}
+
+.cselect-value {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 9px;
+  min-width: 0;
+}
+
+.cselect-value > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* When space runs out the hint gives way before the name does. */
+.cselect-value .cselect-name {
+  flex: 0 1 auto;
+}
+
+.cselect-value .cselect-sub {
+  flex: 0 1000 auto;
+  min-width: 0;
+}
+
+.cselect-sub {
+  color: var(--soft);
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+
+.cselect-chevron {
+  flex: none;
+  color: var(--soft);
+  transition: transform 0.18s var(--ease), color 0.14s;
+}
+
+.cselect-trigger:hover .cselect-chevron {
+  color: var(--ink);
+}
+
+.cselect.is-open .cselect-chevron {
+  color: var(--violet-ink);
+  transform: rotate(180deg);
+}
+
+.cselect-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  width: 100%;
+  max-height: 296px;
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-margin: 8px;
+  scroll-padding: 5px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  border: 1px solid color-mix(in srgb, var(--violet) 26%, rgba(255, 255, 255, 0.1));
+  border-radius: 10px;
+  background: var(--raised);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4), 0 18px 44px rgba(0, 0, 0, 0.6);
+  user-select: none;
+  -webkit-user-select: none;
+  animation: cselect-down 0.15s var(--ease);
+}
+
+.cselect-menu.is-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+  animation-name: cselect-up;
+}
+
+@keyframes cselect-down {
+  from { opacity: 0; transform: translateY(-5px); }
+}
+
+@keyframes cselect-up {
+  from { opacity: 0; transform: translateY(5px); }
+}
+
+.cselect-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+/* Rows wrap rather than cut, so every machine stays readable in a narrow field. */
+.cselect-text {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 9px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cselect-text > span {
+  min-width: 0;
+}
+
+.cselect-option + .cselect-option {
+  margin-top: 1px;
+}
+
+.cselect-option .i {
+  color: var(--violet-ink);
+  visibility: hidden;
+}
+
+.cselect-option.is-active {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.cselect-option[aria-selected="true"] {
+  background: rgba(168, 85, 247, 0.16);
+}
+
+.cselect-option[aria-selected="true"].is-active {
+  background: rgba(168, 85, 247, 0.27);
+}
+
+.cselect-option[aria-selected="true"] .i {
+  visibility: visible;
+}
+
+.cselect-option[aria-disabled="true"] {
+  color: var(--mute);
+  cursor: not-allowed;
+}
+
+.cselect-sep {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--line);
+}
+
 .check {
   display: flex;
   align-items: flex-start;
@@ -3718,6 +3898,10 @@ dialog::backdrop {
   .palette-field input,
   .port-add input {
     font-size: 16px;
+  }
+  .cselect-option {
+    min-height: 42px;
+    font-size: 15px;
   }
   .port-add input {
     width: 88px;

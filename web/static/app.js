@@ -71,6 +71,7 @@
     table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/>',
     activity: '<path d="M2.5 12H7l3-8 4.5 16 2.5-8h4.5"/>',
     chevron: '<path d="m6 15 6-6 6 6"/>',
+    caret: '<path d="m6 9 6 6 6-6"/>',
     target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/><path d="M12 1.5V6M12 18v4.5M1.5 12H6M18 12h4.5"/>',
     repeat: '<path d="M4 11.5V10a4 4 0 0 1 4-4h12M16.5 2.5 20 6l-3.5 3.5"/><path d="M20 12.5V14a4 4 0 0 1-4 4H4M7.5 21.5 4 18l3.5-3.5"/>',
     undo: '<path d="M8.5 14.5 3.5 9.5l5-5"/><path d="M3.5 9.5h11a5.5 5.5 0 0 1 0 11H11"/>',
@@ -258,6 +259,7 @@
     }
     el.innerHTML = html;
     rendered.set(el, html);
+    initCustomSelects(el);
     if (scrolled.some(Boolean)) {
       el.querySelectorAll(".table-wrap").forEach(function (w, i) {
         w.scrollLeft = scrolled[i] || 0;
@@ -370,6 +372,329 @@
 
   function empty(ico, title, text, action) {
     return h`<div class="empty">${icon(ico)}<b>${title}</b><p>${text}</p>${action || ""}</div>`;
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Dropdowns: every <select> stays in the page as the source of truth,
+   * hidden behind a trigger and a listbox the console can draw itself.
+   * Focus never leaves the trigger; aria-activedescendant marks the row.
+   * ---------------------------------------------------------------- */
+
+  const cselects = new WeakMap(); // select -> { sel, wrap, trigger, menu, active, activeValue }
+  const typeahead = { text: "", at: 0 };
+  const nativeValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  let openMenu = null;
+  let cselectCount = 0;
+
+  function newEl(tag, className, attrs) {
+    const el = document.createElement(tag);
+    el.className = className;
+    Object.keys(attrs).forEach(function (k) {
+      el.setAttribute(k, attrs[k]);
+    });
+    return el;
+  }
+
+  function initCustomSelects(root) {
+    root.querySelectorAll("select").forEach(function (sel) {
+      if (!cselects.has(sel)) {
+        enhanceSelect(sel);
+      }
+    });
+  }
+
+  function enhanceSelect(sel) {
+    const id = sel.id || "cselect-" + ++cselectCount;
+    const label = sel.labels[0];
+    const caption = label && (label.querySelector("span") || label);
+    if (caption && !caption.id) {
+      caption.id = id + "-label";
+    }
+    const name = caption ? { "aria-labelledby": caption.id } : { "aria-label": sel.getAttribute("aria-label") || "" };
+    const wrap = newEl("div", "cselect", {});
+    const trigger = newEl("button", "input cselect-trigger", Object.assign({ type: "button", id: id + "-trigger", role: "combobox", "aria-haspopup": "listbox", "aria-expanded": "false", "aria-controls": id + "-menu" }, name));
+    const menu = newEl("div", "cselect-menu", Object.assign({ id: id + "-menu", role: "listbox" }, name));
+    const c = { sel: sel, wrap: wrap, trigger: trigger, menu: menu, active: -1, activeValue: null };
+    menu.hidden = true;
+    sel.before(wrap);
+    wrap.append(sel, trigger, menu);
+    sel.classList.add("sr-only");
+    sel.tabIndex = -1;
+    sel.setAttribute("aria-hidden", "true");
+    cselects.set(sel, c);
+
+    // Scripts set sel.value directly and that fires no event, so the setter redraws the trigger.
+    Object.defineProperty(sel, "value", {
+      configurable: true,
+      get: function () {
+        return nativeValue.get.call(sel);
+      },
+      set: function (v) {
+        nativeValue.set.call(sel, v);
+        syncCustomSelect(sel);
+      },
+    });
+    const refresh = function () {
+      syncCustomSelect(sel);
+    };
+    new MutationObserver(refresh).observe(sel, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["disabled", "label", "value", "selected"] });
+    sel.addEventListener("change", refresh);
+    // The label and scripts still focus the select: pass it on.
+    sel.addEventListener("focus", function () {
+      trigger.focus({ preventScroll: true });
+    });
+
+    trigger.addEventListener("click", function () {
+      if (openMenu === c) {
+        closeSelect();
+      } else {
+        openSelect(c);
+      }
+    });
+    trigger.addEventListener("keydown", function (ev) {
+      selectKey(c, ev);
+    });
+    trigger.addEventListener("keyup", function (ev) {
+      if (ev.key === " ") {
+        ev.preventDefault(); // Firefox clicks the button on release even when keydown was handled
+      }
+    });
+    trigger.addEventListener("blur", function () {
+      if (openMenu === c) {
+        closeSelect();
+      }
+    });
+    menu.addEventListener("mousedown", function (ev) {
+      ev.preventDefault(); // keeps focus on the trigger
+    });
+    menu.addEventListener("pointermove", function (ev) {
+      const row = ev.target.closest("[role=option]");
+      if (row && row.getAttribute("aria-disabled") !== "true") {
+        setActive(c, Number(attr(row, "index")), false);
+      }
+    });
+    menu.addEventListener("click", function (ev) {
+      ev.preventDefault(); // the menu sits inside the field's label
+      const row = ev.target.closest("[role=option]");
+      if (row) {
+        chooseOption(c, Number(attr(row, "index")));
+      }
+    });
+    syncCustomSelect(sel);
+  }
+
+  // "name · detail" reads as a name with a quiet monospace hint.
+  function optionFace(text) {
+    const cut = text.indexOf(" · ");
+    return cut === -1 ? h`<span class="cselect-name">${text}</span>` : h`<span class="cselect-name">${text.slice(0, cut)}</span> <span class="cselect-sub">${text.slice(cut + 3)}</span>`;
+  }
+
+  // The way out of a list ("Custom host / IP…") is set apart from the choices above it.
+  function isSpecial(o) {
+    return o.value === "" || o.value === "__custom__";
+  }
+
+  // Redraws trigger and menu from the select. Safe to call at any time, even while open.
+  function syncCustomSelect(sel) {
+    const c = cselects.get(sel);
+    if (!c) {
+      return;
+    }
+    const options = Array.from(sel.options);
+    const chosen = options[sel.selectedIndex];
+    setHTML(c.trigger, h`<span class="cselect-value">${chosen ? optionFace(chosen.label) : ""}</span><span class="cselect-chevron">${icon("caret")}</span>`);
+    c.trigger.disabled = sel.disabled;
+    setHTML(
+      c.menu,
+      options.map(function (o, i) {
+        return h`${i > 0 && isSpecial(o) ? h`<div class="cselect-sep" role="presentation"></div>` : ""}<div id="${c.menu.id}-${i}" class="cselect-option" role="option" data-index="${i}" aria-selected="${String(o === chosen)}" ${optionOff(o) ? h`aria-disabled="true"` : ""}><span class="cselect-text">${optionFace(o.label)}</span>${icon("check")}</div>`;
+      })
+    );
+    if (openMenu !== c) {
+      return;
+    }
+    if (sel.disabled || !options.length) {
+      closeSelect();
+    } else {
+      // Options can change under an open menu; stay on the same choice where it still exists.
+      const same = options.findIndex(function (o) {
+        return o.value === c.activeValue;
+      });
+      setActive(c, same === -1 ? sel.selectedIndex : same, false);
+    }
+  }
+
+  function setActive(c, index, reveal) {
+    const rows = c.menu.querySelectorAll("[role=option]");
+    rows.forEach(function (row, i) {
+      row.classList.toggle("is-active", i === index);
+    });
+    c.active = index;
+    c.activeValue = rows[index] ? c.sel.options[index].value : null;
+    if (!rows[index]) {
+      c.trigger.removeAttribute("aria-activedescendant");
+      return;
+    }
+    setAttr(c.trigger, "aria-activedescendant", rows[index].id);
+    if (reveal) {
+      rows[index].scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  // The part of the page the menu can show in: the viewport less every scrolling ancestor's edge.
+  function visibleSpan(el) {
+    let top = 0;
+    let bottom = window.innerHeight;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      if (window.getComputedStyle(p).overflowY !== "visible") {
+        const r = p.getBoundingClientRect();
+        top = Math.max(top, r.top);
+        bottom = Math.min(bottom, r.bottom);
+      }
+    }
+    return { top: top, bottom: bottom };
+  }
+
+  function openSelect(c) {
+    if (c.sel.disabled || !c.sel.options.length) {
+      return;
+    }
+    closeSelect();
+    openMenu = c;
+    typeahead.text = "";
+    c.trigger.focus({ preventScroll: true }); // Safari does not focus a clicked button
+    c.menu.hidden = false;
+    const span = visibleSpan(c.wrap);
+    const at = c.trigger.getBoundingClientRect();
+    const need = c.menu.offsetHeight + 14; // the gap to the trigger and some air
+    const below = span.bottom - at.bottom >= need;
+    c.menu.classList.toggle("is-up", !below && at.top - span.top >= need);
+    c.wrap.classList.add("is-open");
+    setAttr(c.trigger, "aria-expanded", "true");
+    if (!below) {
+      c.menu.scrollIntoView({ block: "nearest" }); // fits neither way: bring it into view instead
+    }
+    setActive(c, c.sel.selectedIndex, true);
+  }
+
+  function closeSelect() {
+    const c = openMenu;
+    if (!c) {
+      return;
+    }
+    openMenu = null;
+    c.menu.hidden = true;
+    c.wrap.classList.remove("is-open");
+    setAttr(c.trigger, "aria-expanded", "false");
+    setActive(c, -1, false);
+  }
+
+  function optionOff(o) {
+    return !o || o.disabled || (o.parentElement.localName === "optgroup" && o.parentElement.disabled);
+  }
+
+  // Picking the current choice again changes nothing, exactly like a native select.
+  function chooseOption(c, index) {
+    if (optionOff(c.sel.options[index])) {
+      return;
+    }
+    const changed = index !== c.sel.selectedIndex;
+    closeSelect();
+    c.trigger.focus({ preventScroll: true });
+    if (changed) {
+      c.sel.selectedIndex = index;
+      syncCustomSelect(c.sel);
+      c.sel.dispatchEvent(new Event("input", { bubbles: true })); // browsers send both, and forms listen for either
+      c.sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  // First enabled option from index on, walking by step.
+  function enabledFrom(c, index, step) {
+    const options = c.sel.options;
+    let i = index;
+    while (i >= 0 && i < options.length && optionOff(options[i])) {
+      i += step;
+    }
+    return i >= 0 && i < options.length ? i : c.active;
+  }
+
+  function typeTo(c, key) {
+    const now = Date.now();
+    typeahead.text = (now - typeahead.at > 600 ? "" : typeahead.text) + key.toLowerCase();
+    typeahead.at = now;
+    const options = Array.from(c.sel.options);
+    // One letter steps through its matches, a longer word narrows from where it is.
+    const from = c.active + (typeahead.text.length === 1 ? 1 : 0);
+    for (let n = 0; n < options.length; n++) {
+      const i = (from + n) % options.length;
+      if (!optionOff(options[i]) && lower(options[i].label).indexOf(typeahead.text) === 0) {
+        setActive(c, i, true);
+        return;
+      }
+    }
+  }
+
+  function selectKey(c, ev) {
+    if (ev.ctrlKey || ev.metaKey) {
+      return;
+    }
+    const open = openMenu === c;
+    const last = c.sel.options.length - 1;
+    const letter = ev.key.length === 1 && ev.key !== " " && !ev.altKey;
+    if (ev.key === "Tab") {
+      closeSelect(); // and let focus move on
+      return;
+    }
+    if (ev.key === "Escape" && !open) {
+      return; // belongs to the dialog or the page
+    }
+    if (letter) {
+      if (!open) {
+        openSelect(c);
+      }
+      typeTo(c, ev.key);
+    } else if (["Enter", " ", "ArrowDown", "ArrowUp"].indexOf(ev.key) !== -1 && !open) {
+      openSelect(c);
+    } else if (ev.key === "Escape") {
+      closeSelect();
+    } else if (ev.key === "Enter" || ev.key === " ") {
+      chooseOption(c, c.active);
+    } else if (ev.key === "ArrowDown") {
+      setActive(c, enabledFrom(c, c.active + 1, 1), true);
+    } else if (ev.key === "ArrowUp") {
+      setActive(c, enabledFrom(c, c.active - 1, -1), true);
+    } else if (ev.key === "Home" && open) {
+      setActive(c, enabledFrom(c, 0, 1), true);
+    } else if (ev.key === "End" && open) {
+      setActive(c, enabledFrom(c, last, -1), true);
+    } else {
+      return;
+    }
+    // Handled here: an enclosing dialog must not close, nor a page shortcut fire.
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+
+  function bindSelects() {
+    initCustomSelects(document);
+    document.addEventListener(
+      "pointerdown",
+      function (ev) {
+        if (openMenu && !openMenu.wrap.contains(ev.target)) {
+          closeSelect();
+        }
+      },
+      true
+    );
+    // "close" and "reset" say nothing to the select itself.
+    document.addEventListener("close", closeSelect, true);
+    document.addEventListener("reset", function (ev) {
+      window.setTimeout(function () {
+        ev.target.querySelectorAll("select").forEach(syncCustomSelect);
+      }, 0);
+    });
+    window.addEventListener("resize", closeSelect);
   }
 
   /* ---------------------------------------------------------------- *
@@ -1826,6 +2151,7 @@
   }
 
   function setView(view, keepHash) {
+    closeSelect();
     state.view = VIEWS.indexOf(view) === -1 ? "topology" : view;
     if (state.view !== "topology") {
       state.selected = "";
@@ -5455,6 +5781,7 @@
     document.addEventListener("focusin", tip);
     window.addEventListener("scroll", hideTip, true);
 
+    bindSelects();
     bindAuth();
     bindInspector();
     bindSearch();
