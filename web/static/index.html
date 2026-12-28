@@ -171,10 +171,17 @@
               </button>
             </div>
             <div class="launch-grid">
-              <label class="field" for="cmp-target"><span>Target host or IP</span><input id="cmp-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
-              <label class="field" for="cmp-agent"><span>Machine</span><select id="cmp-agent" class="input"></select></label>
-              <label class="field" for="cmp-ports"><span>Ports, optional</span><input id="cmp-ports" class="input mono" placeholder="Playbook defaults" spellcheck="false" /></label>
+              <label class="field" for="cmp-machine"><span>Machine</span><select id="cmp-machine" class="input" data-scope="cmp"></select></label>
+              <div id="cmp-reach" class="field" hidden></div>
+              <label id="cmp-target-field" class="field" for="cmp-target"><span>Target host or IP</span><input id="cmp-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
+              <label id="cmp-ports-field" class="field" for="cmp-ports"><span>Ports, optional</span><input id="cmp-ports" class="input mono" placeholder="Playbook defaults" spellcheck="false" /></label>
               <label class="field" for="cmp-name"><span>Name, optional</span><input id="cmp-name" class="input" maxlength="100" /></label>
+            </div>
+            <div id="cmp-picker" class="picker" role="group" aria-labelledby="cmp-picker-h" hidden>
+              <div class="picker-head"><span id="cmp-picker-h">Ports</span><span id="cmp-picker-n" class="push"></span></div>
+              <div id="cmp-presets"></div>
+              <div class="chips"><div id="cmp-chips" class="picks"></div><span class="port-add"><span data-icon="plus"></span><input id="cmp-extra" inputmode="numeric" maxlength="60" placeholder="Extra port" aria-label="Extra port" autocomplete="off" spellcheck="false" /><button type="button" data-act="port-add" data-scope="cmp">Add</button></span></div>
+              <p id="cmp-picker-note" class="hint" hidden></p>
             </div>
             <p class="form-error" role="alert" hidden></p>
             <div class="actions"><button id="cmp-launch" type="submit" class="btn btn-primary"><span data-icon="play"></span>Launch exercise</button><span id="cmp-note" class="hint"></span></div>
@@ -221,6 +228,7 @@
               </div>
               <div id="bld-service" class="form-grid" hidden>
                 <label class="field span-2" for="bld-unit"><span>systemd unit</span><input id="bld-unit" class="input mono" placeholder="nginx.service" spellcheck="false" autocapitalize="off" /></label>
+                <div id="bld-unit-chips" class="suggest span-2" role="group" aria-label="Services on this machine"></div>
                 <div id="bld-op-field" class="field span-2" hidden>
                   <span id="bld-op-label">Operation</span>
                   <div class="seg seg-fill" role="group" aria-labelledby="bld-op-label">
@@ -233,6 +241,7 @@
               <div id="bld-package" class="form-grid" hidden>
                 <label class="field" for="bld-pkg"><span>Package</span><input id="bld-pkg" class="input mono" placeholder="openssl" spellcheck="false" autocapitalize="off" /></label>
                 <label class="field" for="bld-ver"><span>Target version</span><input id="bld-ver" class="input mono" placeholder="3.0.15-1" spellcheck="false" autocapitalize="off" /></label>
+                <div id="bld-pkg-chips" class="suggest span-2" role="group" aria-label="Packages this machine may update"></div>
               </div>
               <div class="form-grid">
                 <label class="field" for="bld-ttl"><span>Expires after</span><select id="bld-ttl" class="input"><option value="60">1 minute</option><option value="300" selected>5 minutes</option><option value="900">15 minutes</option></select></label>
@@ -313,8 +322,16 @@
       <form id="audit-form" novalidate>
         <header class="sheet-head"><h2 id="sheet-audit-h">New perimeter audit</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
         <p class="hint">The next sapper to check in probes this target from outside. It must be on the sapper's own allowed list.</p>
-        <label class="field" for="audit-target"><span>Target host or IP</span><input id="audit-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
-        <label class="field" for="audit-ports"><span>Ports, up to 64</span><input id="audit-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
+        <label class="field" for="audit-machine"><span>Machine</span><select id="audit-machine" class="input" data-scope="audit"></select></label>
+        <div id="audit-reach" class="field" hidden></div>
+        <label id="audit-target-field" class="field" for="audit-target"><span>Target host or IP</span><input id="audit-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
+        <div id="audit-picker" class="picker" role="group" aria-labelledby="audit-picker-h" hidden>
+          <div class="picker-head"><span id="audit-picker-h">Ports</span><span id="audit-picker-n" class="push"></span></div>
+          <div id="audit-presets"></div>
+          <div class="chips"><div id="audit-chips" class="picks"></div><span class="port-add"><span data-icon="plus"></span><input id="audit-extra" inputmode="numeric" maxlength="60" placeholder="Extra port" aria-label="Extra port" autocomplete="off" spellcheck="false" /><button type="button" data-act="port-add" data-scope="audit">Add</button></span></div>
+          <p id="audit-picker-note" class="hint" hidden></p>
+        </div>
+        <label id="audit-ports-field" class="field" for="audit-ports"><span>Ports, up to 64</span><input id="audit-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
         <label class="check"><input id="audit-tls" type="checkbox" checked /><span>Check TLS version and certificate</span></label>
         <label class="check"><input id="audit-http" type="checkbox" checked /><span>Check HTTP security headers</span></label>
         <label class="check"><input id="audit-paths" type="checkbox" /><span>Sensitive paths<small>Requests well-known files such as /.env and /.git that should never be public</small></span></label>
@@ -330,7 +347,11 @@
         <header class="sheet-head"><h2 id="sheet-policy-h">Map target to a machine</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
         <label class="field" for="policy-agent"><span>Machine</span><select id="policy-agent" class="input"></select></label>
         <label class="field" for="policy-targets"><span>External targets</span><input id="policy-targets" class="input mono" spellcheck="false" autocapitalize="off" /></label>
-        <label class="field" for="policy-ports"><span>Ports allowed to be public</span><input id="policy-ports" class="input mono" placeholder="80, 443" spellcheck="false" /></label>
+        <div id="policy-picker" class="picker" role="group" aria-labelledby="policy-picker-h" hidden>
+          <div class="picker-head"><span id="policy-picker-h">Ports allowed to be public</span><span id="policy-picker-n" class="push"></span></div>
+          <div class="chips"><div id="policy-chips" class="picks"></div><span class="port-add"><span data-icon="plus"></span><input id="policy-extra" inputmode="numeric" maxlength="60" placeholder="Extra port" aria-label="Extra port" autocomplete="off" spellcheck="false" /><button type="button" data-act="port-add" data-scope="policy">Add</button></span></div>
+          <p id="policy-picker-note" class="hint" hidden></p>
+        </div>
         <p class="form-error" role="alert" hidden></p>
         <div class="actions"><button type="submit" class="btn btn-primary">Save policy</button><button type="button" class="btn" data-act="close-dialog">Cancel</button></div>
       </form>
@@ -352,8 +373,20 @@
     <dialog id="sheet-schedule" class="sheet" aria-labelledby="sheet-schedule-h">
       <form id="schedule-form" novalidate>
         <header class="sheet-head"><h2 id="sheet-schedule-h">New schedule</h2><button type="button" class="icon-btn" data-act="close-dialog" aria-label="Close" data-icon="close"></button></header>
-        <label class="field" for="sch-target"><span>Target host or IP</span><input id="sch-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
-        <label class="field" for="sch-ports"><span>Ports, up to 64</span><input id="sch-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
+        <label class="field" for="sch-machine"><span>Machine</span><select id="sch-machine" class="input" data-scope="sch"></select></label>
+        <div id="sch-reach" class="field" hidden></div>
+        <label id="sch-target-field" class="field" for="sch-target"><span>Target host or IP</span><input id="sch-target" class="input mono" list="audit-targets" spellcheck="false" autocapitalize="off" /></label>
+        <div id="sch-auto-row" class="auto-row" hidden>
+          <button type="button" id="sch-auto" class="switch" role="switch" aria-checked="true" aria-describedby="sch-auto-hint" data-act="sch-auto"><span></span></button>
+          <div><label for="sch-auto">Auto-track listening ports on this machine</label><p id="sch-auto-hint" class="hint"></p></div>
+        </div>
+        <div id="sch-picker" class="picker" role="group" aria-labelledby="sch-picker-h" hidden>
+          <div class="picker-head"><span id="sch-picker-h">Ports</span><span id="sch-picker-n" class="push"></span></div>
+          <div id="sch-presets"></div>
+          <div class="chips"><div id="sch-chips" class="picks"></div><span class="port-add"><span data-icon="plus"></span><input id="sch-extra" inputmode="numeric" maxlength="60" placeholder="Extra port" aria-label="Extra port" autocomplete="off" spellcheck="false" /><button type="button" data-act="port-add" data-scope="sch">Add</button></span></div>
+          <p id="sch-picker-note" class="hint" hidden></p>
+        </div>
+        <label id="sch-ports-field" class="field" for="sch-ports"><span>Ports, up to 64</span><input id="sch-ports" class="input mono" placeholder="22, 80, 443, 8080" spellcheck="false" /></label>
         <label class="field" for="sch-interval"><span>Repeat</span><select id="sch-interval" class="input"></select></label>
         <label class="check"><input id="sch-tls" type="checkbox" checked /><span>Check TLS version and certificate</span></label>
         <label class="check"><input id="sch-http" type="checkbox" checked /><span>Check HTTP security headers</span></label>

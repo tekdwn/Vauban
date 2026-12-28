@@ -371,6 +371,200 @@ code {
   border-color: var(--violet);
 }
 
+/* Port chips you can switch on and off: the icon keeps the posture tone, violet means selected. */
+.picker {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.picker-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--soft);
+  font-size: 13px;
+}
+
+.picks {
+  display: contents;
+}
+
+/* A busy machine scrolls its chips in place, so the rest of the form stays in reach. */
+.picks.is-long {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 232px;
+  margin: -3px;
+  padding: 3px;
+  overflow-y: auto;
+}
+
+.pick {
+  height: 28px;
+  padding: 0 9px 0 8px;
+  border-color: var(--line-strong);
+  background: var(--well);
+  color: var(--soft);
+}
+
+.pick .i {
+  color: var(--tone-ink);
+}
+
+.pick:hover {
+  border-color: rgba(255, 255, 255, 0.3);
+  background: var(--raised);
+}
+
+.pick.is-on {
+  border-color: rgba(168, 85, 247, 0.65);
+  background: rgba(168, 85, 247, 0.2);
+  color: var(--ink);
+}
+
+.pick.is-tracked,
+.pick.is-tracked:hover {
+  border-color: var(--line);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ink);
+}
+
+.pick-proc {
+  max-width: 15ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--soft);
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.pick-flag {
+  color: var(--soft);
+  font: 500 11px/1 var(--sans);
+}
+
+.pick.is-pinned {
+  border-style: dashed;
+  padding-right: 3px;
+}
+
+.pick.is-pinned button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.pick.is-pinned button .i {
+  color: var(--soft);
+}
+
+.pick.is-pinned button:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.port-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 6px;
+  color: var(--soft);
+  font-size: 12.5px;
+}
+
+.port-add .i {
+  width: 12px;
+  height: 12px;
+}
+
+.port-add:focus-within {
+  border-color: var(--violet);
+}
+
+.port-add input {
+  width: 72px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.port-add input.is-wide {
+  width: 112px;
+}
+
+.port-add input::placeholder {
+  color: var(--soft);
+  opacity: 1;
+}
+
+.port-add button {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--violet-fill);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.port-add input:placeholder-shown + button {
+  display: none;
+}
+
+.reach {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.reach .i {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--soft);
+}
+
+.auto-row {
+  display: flex;
+  gap: 12px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--well);
+}
+
+.auto-row .switch {
+  margin-top: 1px;
+}
+
+.auto-row label {
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.auto-row .hint {
+  margin-top: 3px;
+}
+
 .tag {
   display: inline-flex;
   align-items: center;
@@ -491,6 +685,10 @@ code {
 .seg-btn[aria-pressed="true"] {
   background: rgba(168, 85, 247, 0.2);
   color: var(--ink);
+}
+
+.seg-btn:disabled {
+  color: var(--mute);
 }
 
 .seg-num {
@@ -1880,6 +2078,13 @@ kbd {
   font-size: 12.5px;
 }
 
+.insp-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 20px 10px;
+}
+
 .insp-tabs {
   display: flex;
   gap: 2px;
@@ -2725,6 +2930,39 @@ kbd {
   grid-column: span 2;
 }
 
+.suggest {
+  display: grid;
+  gap: 10px;
+}
+
+.suggest:empty {
+  display: none;
+}
+
+.suggest-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.suggest-row .badge {
+  margin-right: 2px;
+}
+
+.chip-pick.is-restricted {
+  --tone: var(--mute);
+  --tone-ink: var(--soft);
+  padding-left: 7px;
+}
+
+.chip-pick.is-restricted.is-on {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--ink);
+}
+
 .code {
   padding: 12px 14px;
   border: 1px solid var(--line);
@@ -2775,7 +3013,8 @@ kbd {
 
 .launch-grid {
   display: grid;
-  grid-template-columns: 1.2fr 1.2fr 1fr 1.4fr;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  align-items: start;
   gap: 12px;
 }
 
@@ -3325,8 +3564,7 @@ dialog::backdrop {
 }
 
 @media (max-width: 1120px) {
-  .playbooks,
-  .launch-grid {
+  .playbooks {
     grid-template-columns: 1fr 1fr;
   }
 }
@@ -3477,8 +3715,24 @@ dialog::backdrop {
   }
   .input,
   .search-field input,
-  .palette-field input {
+  .palette-field input,
+  .port-add input {
     font-size: 16px;
+  }
+  .port-add input {
+    width: 88px;
+  }
+  .port-add input.is-wide {
+    width: 138px;
+  }
+  .pick,
+  .port-add,
+  .suggest .chip,
+  .field .chips .chip {
+    height: 34px;
+  }
+  .insp-quick {
+    padding-inline: 16px;
   }
   .mode-cards,
   .action-cards,

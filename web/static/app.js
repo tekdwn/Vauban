@@ -142,6 +142,7 @@
     note: null,
     pendingConfirm: null,
     editSchedule: "",
+    allUnits: false,
     searchIndex: 0,
     searchHits: [],
   };
@@ -518,6 +519,7 @@
     state.note = null;
     state.pendingConfirm = null;
     $("campaign-form").reset();
+    resetScopes();
     state.token = "";
     state.authed = false;
     state.loaded = false;
@@ -1617,12 +1619,12 @@
     return out;
   }
 
-  async function reaudit(targets) {
+  async function reaudit(targets, agent) {
     const ready = targets.filter(function (t) {
       return portsToAudit(t).length;
     });
     if (!ready.length) {
-      openAuditSheet(targets[0] || "");
+      openAuditSheet(targets[0] || "", agent);
       return;
     }
     try {
@@ -1779,6 +1781,7 @@
     renderShell();
     ({ topology: renderArchitecture, findings: renderFindings, campaigns: renderCampaigns, posture: renderEndpoints, remediation: renderOrders, automation: renderAutomation, access: renderAccess })[state.view]();
     renderInspector();
+    renderOpenSheets();
     tickAges();
   }
 
@@ -2968,7 +2971,11 @@
       "server",
       n.name,
       h`${presence(n.seen)} <span class="mono">${n.agentId}</span>`,
-      h`<div class="insp-tabs" role="tablist" aria-label="Machine details">${tabs.map(function (t) {
+      h`<div class="insp-quick">
+        <button type="button" class="btn btn-sm" data-act="audit-open" data-agent="${n.agentId}" data-fk="quick-audit">${icon("radar")}Audit now</button>
+        <button type="button" class="btn btn-sm" data-act="schedule-open" data-agent="${n.agentId}" data-fk="quick-schedule" ${state.unsupported.has("schedules") ? "disabled" : ""}>${icon("repeat")}Schedule</button>
+        <button type="button" class="btn btn-sm" data-act="campaign-open" data-agent="${n.agentId}" data-fk="quick-campaign" ${state.unsupported.has("campaigns") ? "disabled" : ""}>${icon("target")}Run campaign</button>
+      </div><div class="insp-tabs" role="tablist" aria-label="Machine details">${tabs.map(function (t) {
         const on = state.inspTab === t[0];
         return h`<button type="button" class="insp-tab ${on ? "is-active" : ""}" role="tab" id="insp-tab-${t[0]}" aria-selected="${String(on)}" aria-controls="insp-body" tabindex="${on ? "0" : "-1"}" data-act="insp-tab" data-tab="${t[0]}">${t[1]}${t[0] === "issues" && n.open.length ? h`<span class="count">${n.open.length}</span>` : ""}</button>`;
       })}</div>`
@@ -3466,6 +3473,372 @@
   }
 
   /* ---------------------------------------------------------------- *
+   * Scope picker: choose a machine starfort already reports, then its
+   * ports as chips. Shared by audits, schedules, campaigns and policy.
+   * The choice lives here, not in the page, so live updates can redraw
+   * the chips at any time without losing it.
+   * ---------------------------------------------------------------- */
+
+  function newScope() {
+    // picked: ports chosen from chips or presets. pinned: ports typed into "Extra port".
+    return { agent: "", target: "", picked: new Set(), pinned: new Set(), preset: "all", auto: false, touched: false };
+  }
+
+  const scopes = { audit: newScope(), sch: newScope(), cmp: newScope(), policy: newScope() };
+
+  function resetScopes() {
+    Object.keys(scopes).forEach(function (k) {
+      scopes[k] = newScope();
+    });
+  }
+
+  // The same rule the server applies each time an auto-tracking schedule runs:
+  // TCP sockets bound beyond loopback, plus what the policy allows.
+  function trackedPorts(host) {
+    if (!host) {
+      return [];
+    }
+    const set = new Set(currentPolicy(host.agentId).ports);
+    host.ports.forEach(function (p) {
+      if (
+        p.proto === "tcp" &&
+        p.sockets.some(function (s) {
+          return !isLoopback(s.local_address);
+        })
+      ) {
+        set.add(p.port);
+      }
+    });
+    return sortNums(set);
+  }
+
+  function findingPorts(host) {
+    return sortNums(
+      new Set(
+        (host ? host.open : [])
+          .map(function (f) {
+            return f.port;
+          })
+          .filter(validPort)
+      )
+    );
+  }
+
+  // Ports where sapper got an answer of this kind: "tls_findings" or "http_findings".
+  function answeringPorts(host, field) {
+    const set = new Set();
+    (host ? host.reports : []).forEach(function (r) {
+      (r[field] || []).forEach(function (x) {
+        set.add(Number(x.port));
+      });
+    });
+    return set;
+  }
+
+  // Every port worth a chip: reported by starfort, open from outside, in policy or with an open finding.
+  function portOptions(host, publicOnly) {
+    if (!host) {
+      return [];
+    }
+    const issues = new Set(findingPorts(host));
+    const list = host.ports.filter(function (p) {
+      if (p.proto !== "tcp") {
+        return false;
+      }
+      const wanted = p.allowed || issues.has(p.port) || Boolean(p.outside && p.outside.reachable);
+      return wanted || (p.sockets.length > 0 && !(publicOnly && p.kind === "loopback"));
+    });
+    const allowed = currentPolicy(host.agentId).ports;
+    new Set(allowed.concat(Array.from(issues))).forEach(function (port) {
+      if (!tcpPort(host, port)) {
+        list.push({ key: String(port), port: port, proto: "tcp", sockets: [], outside: null, process: "", kind: "unprobed", allowed: allowed.indexOf(port) !== -1 });
+      }
+    });
+    const local = function (p) {
+      return p.kind === "loopback" ? 1 : 0;
+    };
+    return list.sort(function (a, b) {
+      return local(a) - local(b) || comparePorts(a, b);
+    });
+  }
+
+  function presetPorts(name, host) {
+    const ports =
+      name === "drift" ? findingPorts(host) : name === "web" ? sortNums(new Set([22, 80, 443, ...answeringPorts(host, "tls_findings"), ...answeringPorts(host, "http_findings")])) : trackedPorts(host);
+    return ports.slice(0, MAX_PORTS);
+  }
+
+  function chosenPorts(p) {
+    return sortNums(new Set([...p.picked, ...p.pinned]));
+  }
+
+  function defaultMachine() {
+    const hosts = state.model.hosts;
+    const mapped = hosts.find(function (n) {
+      return hostTargets(n).length;
+    });
+    return mapped || hosts[0] ? (mapped || hosts[0]).agentId : "";
+  }
+
+  // Points a form at a machine ("" for a custom host) with everything it exposes selected.
+  function pickMachine(prefix, agent, target) {
+    const p = scopes[prefix];
+    const host = state.model.hostByAgent.get(agent);
+    p.agent = agent;
+    p.target = agent ? target || (host && hostTargets(host)[0]) || "" : "";
+    p.preset = "all";
+    p.picked = new Set(presetPorts("all", host));
+    p.pinned = new Set();
+    p.auto = prefix === "sch" && Boolean(agent);
+    $(prefix + "-extra").value = "";
+    if ($(prefix + "-target")) {
+      $(prefix + "-target").value = agent ? "" : target || "";
+    }
+  }
+
+  function machineOptions(selected) {
+    const hosts = state.model.hosts;
+    const names = hosts.map(function (n) {
+      return n.name;
+    });
+    const gone = selected && !state.model.hostByAgent.has(selected);
+    return h`${hosts.map(function (n) {
+      const targets = hostTargets(n);
+      const twin = names.indexOf(n.name) !== names.lastIndexOf(n.name);
+      const where = !targets.length ? "no target mapped" : targets.length > 2 ? targets[0] + " +" + (targets.length - 1) + " more" : targets.join(", ");
+      return h`<option value="${n.agentId}">${n.name}${twin ? " (" + n.agentId + ")" : ""} · ${where}</option>`;
+    })}${gone ? h`<option value="${selected}">${selected} · no longer reporting</option>` : ""}<option value="">Custom host / IP…</option>`;
+  }
+
+  // Where the probe goes: the machine's one mapped target, or a choice when it has several.
+  function reachHTML(prefix, p, targets) {
+    return h`<span id="${prefix}-reach-h">Target</span>${
+      targets.length === 1
+        ? h`<div class="reach mono">${icon("globe")}${targets[0]}</div>`
+        : h`<div class="chips" role="radiogroup" aria-labelledby="${prefix}-reach-h">${targets.map(function (t) {
+            const on = lower(t) === lower(p.target);
+            return h`<button type="button" class="chip chip-pick ${on ? "is-on" : ""}" role="radio" aria-checked="${String(on)}" tabindex="${on ? "0" : "-1"}" data-act="scope-target" data-scope="${prefix}" data-target="${t}" data-fk="reach-${t}">${t}</button>`;
+          })}</div>`
+    }`;
+  }
+
+  function portFace(o, tls) {
+    const k = PORT_KINDS[o.kind];
+    const secure = tls.has(o.port);
+    const tip = [k.label, o.allowed && o.kind !== "public" ? "allowed in policy" : "", o.process, secure ? "TLS" : ""].filter(Boolean).join(", ");
+    return {
+      tone: k.tone,
+      tip: tip,
+      body: h`${icon(k.icon)}<span>:${o.port}</span>${o.process ? h`<span class="pick-proc">${o.process}</span>` : ""}${secure ? h`<span class="pick-flag">TLS</span>` : ""}${o.kind === "loopback" ? h`<span class="pick-flag">local</span>` : ""}`,
+    };
+  }
+
+  function pinnedChip(prefix, port, option, tls) {
+    const f = option ? portFace(option, tls) : { tone: "muted", tip: "Not reported by starfort", body: h`${icon("plus")}<span>:${port}</span>` };
+    return h`<span class="chip pick is-on is-pinned tone-${f.tone}" title="${f.tip}">${f.body}<button type="button" data-act="port-unpin" data-scope="${prefix}" data-port="${port}" data-fk="unpin-${port}" aria-label="Remove extra port ${port}">${icon("close")}</button></span>`;
+  }
+
+  function presetsHTML(prefix, p, host) {
+    const same = function (name) {
+      const ports = presetPorts(name, host);
+      return (
+        ports.length > 0 &&
+        ports.length === p.picked.size &&
+        ports.every(function (x) {
+          return p.picked.has(x);
+        })
+      );
+    };
+    const names = ["all", "drift", "web"];
+    const on = same(p.preset) ? p.preset : names.find(same);
+    const labels = { all: "All exposed", drift: "Drift only", web: "Web + SSH" };
+    return h`<div class="seg" role="group" aria-label="Port presets">${names.map(function (name) {
+      const n = presetPorts(name, host).length;
+      const why = n ? "" : name === "drift" ? "No open findings on this machine" : "No ports reported yet";
+      return h`<button type="button" class="seg-btn" data-act="port-preset" data-scope="${prefix}" data-preset="${name}" data-fk="preset-${name}" aria-pressed="${String(name === on)}" ${why ? h`disabled title="${why}"` : ""}>${labels[name]} <span class="seg-num">${n}</span></button>`;
+    })}</div>`;
+  }
+
+  function pickerNote(prefix, p, host, total) {
+    if (prefix !== "policy" && total > MAX_PORTS) {
+      return p.auto ? "One audit probes up to " + MAX_PORTS + " ports, so the highest-numbered ones are left out." : "One audit probes up to " + MAX_PORTS + " ports. Turn some off.";
+    }
+    if (p.auto) {
+      return total ? "" : "No ports reported yet. Until they are, 22, 80 and 443 are probed.";
+    }
+    if (prefix === "cmp" && !total) {
+      return "None selected, so the playbook picks its own ports.";
+    }
+    return portOptions(host).length ? "" : "This machine has not reported any ports yet. Add the ones you need.";
+  }
+
+  function renderPorts(prefix, p, host) {
+    const options = portOptions(host, prefix === "policy");
+    const tls = answeringPorts(host, "tls_findings");
+    const byNumber = new Map(
+      options.map(function (o) {
+        return [o.port, o];
+      })
+    );
+    const tracked = trackedPorts(host);
+    const chosen = chosenPorts(p);
+    let chips;
+    let total;
+    if (p.auto) {
+      total = new Set([...tracked, ...p.pinned]).size;
+      chips = h`${tracked
+        .filter(function (port) {
+          return !p.pinned.has(port);
+        })
+        .map(function (port) {
+          const f = portFace(byNumber.get(port), tls);
+          return h`<span class="chip pick is-tracked tone-${f.tone}" title="${f.tip}">${f.body}</span>`;
+        })}${sortNums(p.pinned).map(function (port) {
+        return pinnedChip(prefix, port, byNumber.get(port), tls);
+      })}`;
+    } else {
+      total = chosen.length;
+      chips = h`${options.map(function (o) {
+        const f = portFace(o, tls);
+        const on = p.picked.has(o.port) || p.pinned.has(o.port);
+        return h`<button type="button" class="chip pick ${on ? "is-on" : ""} tone-${f.tone}" data-act="port-pick" data-scope="${prefix}" data-port="${o.port}" data-fk="pick-${o.port}" aria-pressed="${String(on)}" title="${f.tip}" aria-label="Port ${o.port}, ${f.tip}">${f.body}</button>`;
+      })}${chosen
+        .filter(function (port) {
+          return !byNumber.has(port);
+        })
+        .map(function (port) {
+          return pinnedChip(prefix, port, null, tls);
+        })}`;
+    }
+    setHTML($(prefix + "-chips"), chips);
+    $(prefix + "-chips").classList.toggle("is-long", $(prefix + "-chips").childElementCount > 30);
+    if ($(prefix + "-presets")) {
+      $(prefix + "-presets").hidden = p.auto;
+      setHTML($(prefix + "-presets"), presetsHTML(prefix, p, host));
+    }
+    setText($(prefix + "-picker-n"), p.auto ? plural(tracked.length, "port") + (p.pinned.size ? ", " + p.pinned.size + " pinned" : "") : total + (prefix === "policy" ? " allowed" : " selected"));
+    const note = pickerNote(prefix, p, host, total);
+    setText($(prefix + "-picker-note"), note);
+    $(prefix + "-picker-note").hidden = !note;
+  }
+
+  function renderScope(prefix) {
+    const p = scopes[prefix];
+    const host = state.model.hostByAgent.get(p.agent);
+    if (prefix === "policy") {
+      $("policy-picker").hidden = false;
+      renderPorts(prefix, p, host);
+      return;
+    }
+    const sel = $(prefix + "-machine");
+    setHTML(sel, machineOptions(p.agent));
+    if (sel.value !== p.agent) {
+      sel.value = p.agent;
+    }
+    const managed = Boolean(p.agent);
+    const targets = host ? hostTargets(host) : [];
+    // A target mapped while the form is open fills in, unless one is being typed.
+    if (managed && !p.target && targets.length && !$(prefix + "-target").value.trim()) {
+      p.target = targets[0];
+    }
+    if (managed && p.target && !includesTarget(targets, p.target)) {
+      targets.push(p.target);
+    }
+    const known = managed && Boolean(p.target);
+    $(prefix + "-reach").hidden = !known;
+    if (known) {
+      setHTML($(prefix + "-reach"), reachHTML(prefix, p, targets));
+    }
+    $(prefix + "-target-field").hidden = known;
+    $(prefix + "-ports-field").hidden = managed;
+    $(prefix + "-picker").hidden = !managed;
+    if (prefix === "sch") {
+      $("sch-auto-row").hidden = !managed;
+      setAttr($("sch-auto"), "aria-checked", p.auto);
+      const n = trackedPorts(host).length;
+      const name = host ? host.name : p.agent;
+      setText($("sch-auto-hint"), p.auto ? "Follows " + name + " · " + plural(n, "port") + " tracked now — newly opened ports are probed automatically." : "Off. Only the ports you select below are probed.");
+      setText($("sch-picker-h"), p.auto ? "Tracked now" : "Ports");
+      setAttr($("sch-extra"), "placeholder", p.auto ? "Extra pinned port" : "Extra port");
+      setAttr($("sch-extra"), "aria-label", p.auto ? "Extra pinned port" : "Extra port");
+      $("sch-extra").classList.toggle("is-wide", p.auto);
+    }
+    if (managed) {
+      renderPorts(prefix, p, host);
+    }
+  }
+
+  // Fresh data redraws the chips in an open sheet. The campaign form redraws with its view.
+  function renderOpenSheets() {
+    ["audit", "sch", "policy"].forEach(function (prefix) {
+      if ($(prefix + "-picker").closest("dialog").open) {
+        renderScope(prefix);
+      }
+    });
+  }
+
+  // Moves what was typed into "Extra port" into the selection. Throws when it is not a port.
+  function takeExtra(prefix) {
+    const input = $(prefix + "-extra");
+    const ports = parsePorts(input.value);
+    const p = scopes[prefix];
+    const known = portOptions(state.model.hostByAgent.get(p.agent), prefix === "policy").map(function (o) {
+      return o.port;
+    });
+    ports.forEach(function (port) {
+      (p.auto || known.indexOf(port) === -1 ? p.pinned : p.picked).add(port);
+    });
+    input.value = "";
+    if (ports.length) {
+      p.touched = true;
+      renderScope(prefix);
+    }
+  }
+
+  function addExtra(prefix) {
+    const form = $(prefix + "-extra").closest("form");
+    try {
+      takeExtra(prefix);
+      formError(form, "");
+    } catch (err) {
+      formError(form, err.message);
+    }
+    $(prefix + "-extra").focus();
+  }
+
+  // What a form will send. Ports may stay empty for a playbook or an auto-tracked machine.
+  function readScope(prefix, portsOptional) {
+    const p = scopes[prefix];
+    if (p.agent) {
+      takeExtra(prefix);
+    }
+    const targets = p.agent && p.target ? [p.target] : parseTargets($(prefix + "-target").value);
+    if (targets.length !== 1) {
+      throw new Error("Enter one hostname or IP address.");
+    }
+    const ports = !p.agent ? parsePorts($(prefix + "-ports").value) : p.auto ? sortNums(p.pinned) : chosenPorts(p);
+    if (ports.length > MAX_PORTS) {
+      throw new Error("One audit probes up to " + MAX_PORTS + " ports. " + (p.agent ? "Turn some off." : "Split this into several."));
+    }
+    if (!ports.length && !portsOptional && !p.auto) {
+      throw new Error(p.agent ? "Select at least one port." : "Enter at least one port.");
+    }
+    return { agent: p.agent, target: targets[0], ports: ports, auto: p.auto };
+  }
+
+  function touchScope(el, work) {
+    const prefix = attr(el, "scope");
+    const p = scopes[prefix];
+    p.touched = true;
+    work(p, state.model.hostByAgent.get(p.agent));
+    if (prefix === "cmp") {
+      renderLauncher(); // the suggested name follows the target
+    } else {
+      renderScope(prefix);
+    }
+  }
+
+  /* ---------------------------------------------------------------- *
    * Campaigns
    * ---------------------------------------------------------------- */
 
@@ -3562,10 +3935,15 @@
 
   function renderLauncher() {
     fillTargetList();
-    const sel = $("cmp-agent");
-    const target = $("cmp-target").value.trim();
-    const owner = state.model.hostByAgent.get(state.model.owners.get(lower(target)));
-    keepValue(sel, h`<option value="">${owner ? "Match from policy (" + owner.name + ")" : "Match from policy"}</option>${state.model.hosts.length ? hostOptions() : ""}`);
+    // Until someone chooses, follow the fleet: machines arrive after the first render.
+    const typed = ["target", "ports", "extra"].some(function (f) {
+      return $("cmp-" + f).value.trim();
+    });
+    if (!scopes.cmp.touched && !typed) {
+      pickMachine("cmp", defaultMachine());
+    }
+    renderScope("cmp");
+    const target = scopes.cmp.target || $("cmp-target").value.trim();
     document.querySelectorAll(".playbook").forEach(function (c) {
       const on = c.getAttribute("data-template") === state.playbook;
       c.setAttribute("aria-checked", String(on));
@@ -3596,27 +3974,19 @@
   }
 
   async function submitCampaign() {
-    const form = $("campaign-form");
-    const targets = parseTargets($("cmp-target").value);
-    if (targets.length !== 1) {
-      throw new Error("Enter one hostname or IP address.");
+    const t = readScope("cmp", true);
+    const body = { name: $("cmp-name").value.trim() || PLAYBOOKS[state.playbook] + " on " + t.target, template: state.playbook, target_host: t.target };
+    if (t.agent) {
+      body.agent_id = t.agent;
     }
-    const ports = parsePorts($("cmp-ports").value);
-    if (ports.length > MAX_PORTS) {
-      throw new Error("One exercise probes up to " + MAX_PORTS + " ports.");
-    }
-    const body = { name: $("cmp-name").value.trim() || PLAYBOOKS[state.playbook] + " on " + targets[0], template: state.playbook, target_host: targets[0] };
-    if ($("cmp-agent").value) {
-      body.agent_id = $("cmp-agent").value;
-    }
-    if (ports.length) {
-      body.ports = ports;
+    if (t.ports.length) {
+      body.ports = t.ports;
     }
     const res = await api(API + "/campaigns", { method: "POST", body: body });
     if (res.campaign_id) {
       state.openCampaigns.add(res.campaign_id);
     }
-    form.reset();
+    $("cmp-name").value = ""; // the machine stays, ready for the next playbook
     toast(body.name + " launched");
     await sync({ fresh: true });
   }
@@ -3684,14 +4054,16 @@
     const id = x.schedule_id;
     const ports = x.ports || [];
     const busy = state.busy.has("schedule:" + id);
+    const host = x.sync_from_inventory ? state.model.hostByAgent.get(x.agent_id) : null;
+    const tracked = trackedPorts(host);
     return h`<li class="rule ${x.enabled ? "" : "is-paused"}">
       <button type="button" class="switch" role="switch" aria-checked="${String(Boolean(x.enabled))}" aria-label="Audit ${x.target_host} on a timer" data-act="schedule-toggle" data-id="${id}" data-fk="sw-${id}" ${busy ? "disabled" : ""}><span></span></button>
       <div class="rule-main">
-        <div class="rule-top"><b class="mono">${x.target_host}</b><span>${intervalText(x.interval_seconds)}</span></div>
+        <div class="rule-top"><b class="mono">${x.target_host}</b><span>${intervalText(x.interval_seconds)}</span>${x.sync_from_inventory ? badge("violet", "Auto-sync · " + (host ? host.name : x.agent_id), "Newly opened ports on this machine are probed automatically", "repeat") : ""}</div>
         <div class="chips">${checkNames(x).map(function (c) {
           return badge("violet", c);
-        })}${ports.slice(0, 12).map(function (p) {
-          return h`<span class="tag mono">${p}</span>`;
+        })}${x.sync_from_inventory ? h`<span class="tag" title="${tracked.join(", ")}">${plural(tracked.length, "port")} tracked</span>` : ""}${ports.slice(0, 12).map(function (p) {
+          return h`<span class="tag mono" ${x.sync_from_inventory ? h`title="Pinned: probed even when the machine does not report it"` : ""}>${x.sync_from_inventory ? "+ " + p + " pinned" : p}</span>`;
         })}${ports.length > 12 ? h`<span class="tag" title="${ports.join(", ")}">+${ports.length - 12} more</span>` : ""}</div>
       </div>
       <dl class="rule-times"><div><dt>Next run</dt><dd>${x.enabled ? until(x.next_run_at) : "Paused"}</dd></div><div><dt>Last run</dt><dd>${ago(x.last_run_at)}</dd></div></dl>
@@ -3766,6 +4138,8 @@
 
   function scheduleBody(x) {
     return {
+      agent_id: x.agent_id || "",
+      sync_from_inventory: Boolean(x.sync_from_inventory),
       target_host: x.target_host,
       ports: x.ports || [],
       interval_seconds: x.interval_seconds,
@@ -3821,7 +4195,33 @@
     };
   }
 
-  function openScheduleSheet(x) {
+  // Loads a saved schedule. One made before machines could be linked finds its machine by target.
+  function loadScheduleScope(x) {
+    const p = scopes.sch;
+    pickMachine("sch", x.agent_id || state.model.owners.get(lower(x.target_host)) || "", x.target_host);
+    p.touched = true;
+    if (!p.agent) {
+      $("sch-ports").value = (x.ports || []).join(", ");
+      return;
+    }
+    p.auto = Boolean(x.sync_from_inventory);
+    const saved = (x.ports || []).map(Number);
+    if (p.auto) {
+      p.pinned = new Set(saved);
+      return;
+    }
+    // Ports starfort does not report stay pinned, so switching auto-tracking on keeps them.
+    const known = portOptions(state.model.hostByAgent.get(p.agent)).map(function (o) {
+      return o.port;
+    });
+    p.picked = new Set();
+    saved.forEach(function (port) {
+      (known.indexOf(port) === -1 ? p.pinned : p.picked).add(port);
+    });
+  }
+
+  // x: the schedule to edit, or null for a new one on this machine.
+  function openScheduleSheet(x, agent) {
     const cur = x || { target_host: "", ports: [], interval_seconds: 3600, check_tls: true, check_http_headers: true, enabled: true };
     state.editSchedule = x ? x.schedule_id : "";
     fillTargetList();
@@ -3833,30 +4233,24 @@
       })
     );
     $("sch-interval").value = String(cur.interval_seconds);
-    $("sch-target").value = cur.target_host;
-    $("sch-ports").value = (cur.ports || []).join(", ");
+    $("sch-ports").value = "";
+    if (x) {
+      loadScheduleScope(x);
+    } else {
+      pickMachine("sch", agent || defaultMachine());
+    }
     $("sch-enabled").checked = Boolean(cur.enabled);
     setChecks("sch", cur);
     formError($("schedule-form"), "");
+    renderScope("sch");
     $("sheet-schedule").showModal();
-  }
-
-  function readTargetAndPorts(prefix) {
-    const targets = parseTargets($(prefix + "-target").value);
-    const ports = parsePorts($(prefix + "-ports").value);
-    if (targets.length !== 1) {
-      throw new Error("Enter one hostname or IP address.");
-    }
-    if (!ports.length || ports.length > MAX_PORTS) {
-      throw new Error(ports.length ? "One audit probes up to " + MAX_PORTS + " ports. Split this into several." : "Enter at least one port.");
-    }
-    return { target: targets[0], ports: ports };
   }
 
   async function submitSchedule() {
     const id = state.editSchedule;
-    const t = readTargetAndPorts("sch");
-    const body = Object.assign({ target_host: t.target, ports: t.ports, interval_seconds: Number($("sch-interval").value) }, readChecks("sch"), { enabled: $("sch-enabled").checked });
+    const t = readScope("sch");
+    const link = t.agent ? { agent_id: t.agent } : {};
+    const body = Object.assign(link, { target_host: t.target, sync_from_inventory: t.auto, ports: t.ports, interval_seconds: Number($("sch-interval").value) }, readChecks("sch"), { enabled: $("sch-enabled").checked });
     await api(API + "/schedules" + (id ? "/" + encodeURIComponent(id) : ""), { method: id ? "PUT" : "POST", body: body });
     toast(id ? "Schedule saved" : t.target + " is audited " + intervalText(body.interval_seconds).toLowerCase());
     await sync({ fresh: true });
@@ -4008,9 +4402,61 @@
     if (!caps[spec.list].length) {
       return h`<span class="faint">This machine allows no ${spec.noun}.</span>`;
     }
+    if (spec.list !== "ports") {
+      return ""; // services and packages get their chips beside their own field
+    }
     return h`<span class="caps-label">Allowed on this machine</span>${caps[spec.list].map(function (v) {
       return h`<button type="button" class="chip chip-pick ${v === r.subject ? "is-on" : ""}" data-act="bld-fill" data-field="${spec.field}" data-value="${v}" data-fk="cap-${v}" aria-pressed="${String(v === r.subject)}">${v}</button>`;
     })}`;
+  }
+
+  const MAX_UNITS = 10;
+
+  function fillChip(field, value, on, restricted, note, title) {
+    return h`<button type="button" class="chip chip-pick ${on ? "is-on" : ""} ${restricted ? "is-restricted" : ""}" data-act="bld-fill" data-field="${field}" data-value="${value}" data-fk="fill-${value}" aria-pressed="${String(on)}" ${title ? h`title="${title}"` : ""}>${restricted ? icon("lock") : ""}<span>${value}</span>${note ? h`<span class="pick-proc">${note}</span>` : ""}</button>`;
+  }
+
+  // Services the machine lets Vauban touch first, then the rest of what it runs.
+  function unitChips(r) {
+    const caps = r.host && r.host.caps;
+    const allowed = caps && !caps.readOnly ? caps.services : [];
+    const running = ((r.host && r.host.inventory && r.host.inventory.systemd_units) || [])
+      .filter(function (u) {
+        return u.active_state === "active" && RE_UNIT.test(u.name) && allowed.indexOf(u.name) === -1;
+      })
+      .map(function (u) {
+        return u.name;
+      })
+      .sort();
+    // Keep the chosen unit in view when the list is cut short.
+    const shown = running.filter(function (u, i) {
+      return state.allUnits || i < MAX_UNITS || u === r.subject;
+    });
+    const rest = running.length - shown.length;
+    const why = !caps ? "" : caps.readOnly ? "Host is read-only" : "Not in host allowlist. Add it to allowed_services in this machine's starfort config.";
+    return h`${allowed.length ? h`<div class="suggest-row">${badge("emerald", "Allowed", "This machine accepts orders for these services", "check")}${allowed.map(function (u) {
+      return fillChip("unit", u, u === r.subject, false, "", "");
+    })}</div>` : ""}${running.length ? h`<div class="suggest-row">${caps ? badge("muted", "Restricted", why, "lock") : badge("muted", "Running")}${shown.map(function (u) {
+      return fillChip("unit", u, u === r.subject, Boolean(caps), "", why);
+    })}${rest > 0 || (state.allUnits && running.length > MAX_UNITS) ? h`<button type="button" class="link" data-act="bld-units" data-fk="bld-units" aria-expanded="${String(state.allUnits)}">${state.allUnits ? "Show fewer" : "Show " + rest + " more"}</button>` : ""}</div>` : ""}`;
+  }
+
+  function installedVersion(host, name) {
+    const found = ((host && host.inventory && host.inventory.packages) || []).find(function (x) {
+      return x.name === name;
+    });
+    return found ? found.version : "";
+  }
+
+  function packageChips(r) {
+    const caps = r.host && r.host.caps;
+    if (!caps || !caps.packages.length) {
+      return "";
+    }
+    return h`<div class="suggest-row">${caps.readOnly ? badge("muted", "Restricted", "Host is read-only", "lock") : badge("emerald", "Allowed", "This machine accepts updates for these packages", "check")}${caps.packages.map(function (name) {
+      const v = installedVersion(r.host, name);
+      return fillChip("pkg", name, name === r.subject, caps.readOnly, v, v ? "Installed: " + v : "Not reported as installed");
+    })}</div>`;
   }
 
   function prefillRollback(o) {
@@ -4051,6 +4497,10 @@
 
     const r = readBuilder();
     setHTML($("bld-host-caps"), builderCaps(r));
+    setHTML($("bld-unit-chips"), $("bld-service").hidden ? "" : unitChips(r));
+    setHTML($("bld-pkg-chips"), $("bld-package").hidden ? "" : packageChips(r));
+    const installed = state.bldAction === UPDATE ? installedVersion(r.host, r.subject) : "";
+    setAttr($("bld-ver"), "placeholder", installed ? "Installed: " + installed : "3.0.15-1");
 
     const cmd = r.problem ? "" : cliCommand(r.payload, active ? "" : $("bld-key").value.trim());
     const note = r.refused || r.problem || (cmd ? r.warn : "Use a key path without spaces or shell characters.");
@@ -4167,15 +4617,21 @@
     );
   }
 
-  function openAuditSheet(target) {
+  // For a target, a machine, or neither: then the first mapped machine is offered.
+  function openAuditSheet(target, agent) {
     fillTargetList();
     $("audit-form").reset();
-    $("audit-target").value = target;
-    $("audit-ports").value = target ? portsToAudit(target).join(", ") : "";
-    if (target) {
-      setChecks("audit", checksFor(target));
+    pickMachine("audit", agent || state.model.owners.get(lower(target)) || (target ? "" : defaultMachine()), target);
+    const p = scopes.audit;
+    const at = p.target || target;
+    if (!p.agent && target) {
+      $("audit-ports").value = portsToAudit(target).join(", ");
+    }
+    if (at) {
+      setChecks("audit", checksFor(at));
     }
     formError($("audit-form"), "");
+    renderScope("audit");
     $("sheet-audit").showModal();
   }
 
@@ -4186,7 +4642,9 @@
       cur.targets.push(extra);
     }
     $("policy-targets").value = cur.targets.join(", ");
-    $("policy-ports").value = cur.ports.join(", ");
+    pickMachine("policy", $("policy-agent").value);
+    scopes.policy.picked = new Set(cur.ports);
+    renderScope("policy");
   }
 
   function openPolicySheet(target) {
@@ -4233,7 +4691,7 @@
   }
 
   async function submitAudit() {
-    const t = readTargetAndPorts("audit");
+    const t = readScope("audit");
     await postAudit(t.target, t.ports, readChecks("audit"));
     toast("Audit queued for " + t.target);
     await sync({ fresh: true });
@@ -4241,7 +4699,8 @@
 
   async function submitPolicy() {
     const agent = $("policy-agent").value;
-    await savePolicy(agent, parseTargets($("policy-targets").value), parsePorts($("policy-ports").value));
+    takeExtra("policy");
+    await savePolicy(agent, parseTargets($("policy-targets").value), chosenPorts(scopes.policy));
     toast("Policy saved");
     if (state.view === "topology") {
       select("host:" + agent);
@@ -4513,9 +4972,46 @@
       state.policyDraft = null;
       render();
     },
-    reaudit: (el) => reaudit(hostTargets(hostOf(el))),
+    reaudit: (el) => reaudit(hostTargets(hostOf(el)), attr(el, "agent")),
     "audit-target": (el) => reaudit([attr(el, "target")]),
-    "audit-open": () => openAuditSheet(""),
+    "audit-open": (el) => openAuditSheet("", attr(el, "agent")),
+    "campaign-open": function (el) {
+      pickMachine("cmp", attr(el, "agent"));
+      scopes.cmp.touched = true;
+      setView("campaigns");
+      $("campaign-form").scrollIntoView({ block: "start" });
+      $("cmp-machine").focus({ preventScroll: true });
+    },
+    "scope-target": (el) =>
+      touchScope(el, function (p) {
+        p.target = attr(el, "target");
+      }),
+    "port-preset": (el) =>
+      touchScope(el, function (p, host) {
+        p.preset = attr(el, "preset");
+        p.picked = new Set(presetPorts(p.preset, host));
+      }),
+    "port-pick": (el) =>
+      touchScope(el, function (p) {
+        const port = Number(attr(el, "port"));
+        const had = p.picked.delete(port);
+        if (!p.pinned.delete(port) && !had) {
+          p.picked.add(port);
+        }
+      }),
+    "port-unpin": function (el) {
+      const prefix = attr(el, "scope");
+      touchScope(el, function (p) {
+        p.picked.delete(Number(attr(el, "port")));
+        p.pinned.delete(Number(attr(el, "port")));
+      });
+      $(prefix + "-extra").focus();
+    },
+    "port-add": (el) => addExtra(attr(el, "scope")),
+    "sch-auto": function () {
+      scopes.sch.auto = !scopes.sch.auto;
+      renderScope("sch");
+    },
     "map-target": (el) => openPolicySheet(attr(el, "target")),
     "task-open": function () {
       formError($("task-form"), "");
@@ -4527,6 +5023,10 @@
     },
     "bld-fill": function (el) {
       $("bld-" + attr(el, "field")).value = attr(el, "value");
+      renderBuilder();
+    },
+    "bld-units": function () {
+      state.allUnits = !state.allUnits;
       renderBuilder();
     },
     "bld-op": function (el) {
@@ -4566,7 +5066,7 @@
       render();
     },
     "campaign-export": (el) => exportCampaign(attr(el, "id"), attr(el, "format")),
-    "schedule-open": () => openScheduleSheet(null),
+    "schedule-open": (el) => openScheduleSheet(null, attr(el, "agent")),
     "schedule-edit": (el) => openScheduleSheet(findSchedule(attr(el, "id"))),
     "schedule-toggle": function (el) {
       const x = findSchedule(attr(el, "id"));
@@ -4788,12 +5288,30 @@
     });
 
     $("campaign-form").addEventListener("input", renderLauncher);
-    $("cmp-agent").addEventListener("change", function () {
-      const host = state.model.hostByAgent.get(this.value);
-      if (host && !$("cmp-target").value.trim()) {
-        $("cmp-target").value = hostTargets(host)[0] || "";
-        renderLauncher();
-      }
+    ["audit", "sch", "cmp"].forEach(function (prefix) {
+      const choose = function () {
+        const agent = this.value;
+        if (agent === scopes[prefix].agent) {
+          return;
+        }
+        touchScope(this, function (p) {
+          const manual = Boolean(p.agent) && !p.auto;
+          pickMachine(prefix, agent);
+          p.auto = p.auto && !manual;
+        });
+        formError(this.form, "");
+      };
+      // "input" comes first and bubbles to the form, whose redraw would restore the old choice.
+      $(prefix + "-machine").addEventListener("input", choose);
+      $(prefix + "-machine").addEventListener("change", choose);
+    });
+    Object.keys(scopes).forEach(function (prefix) {
+      $(prefix + "-extra").addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault(); // adds the port, does not send the form
+          addExtra(prefix);
+        }
+      });
     });
     $("campaign-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
